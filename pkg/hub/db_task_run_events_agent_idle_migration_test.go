@@ -402,4 +402,5 @@ func TestRebuildTaskRunEventsAgentIdleV1AddsPRCIPassed(t *testing.T) {
 		VALUES('ev-ci','tenant','run-1','key-ci','pr_ci_passed',200,200,200)`); err != nil {
 		t.Fatalf("rebuilt schema rejects pr_ci_passed: %v", err)
 	}
+	assertCIPassedClaimUsesIndex(t, db)
 }

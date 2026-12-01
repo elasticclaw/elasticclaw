@@ -104,14 +104,19 @@ func (s *Server) recordWorkflowV2CIPassedEvent(ctx context.Context, tenantID, ru
 	return tx.Commit()
 }
 
+const workflowV2CIPassedClaimedQuery = `SELECT 1 FROM task_run_events
+	WHERE tenant_id=? AND event_type='pr_ci_passed' AND event_key=? LIMIT 1`
+
 type rowQueryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
+// workflowV2CIPassedClaimed names event_type as a literal so SQLite can use
+// the partial idx_task_run_events_pr_ci_passed index; a bound parameter would
+// not prove the index's WHERE clause and the lookup would scan the tenant.
 func workflowV2CIPassedClaimed(ctx context.Context, q rowQueryer, tenantID, key string) (bool, error) {
 	var found int
-	err := q.QueryRowContext(ctx, `SELECT 1 FROM task_run_events WHERE tenant_id=? AND event_type=? AND event_key=? LIMIT 1`,
-		tenantID, taskRunEventPRCIPassed, key).Scan(&found)
+	err := q.QueryRowContext(ctx, workflowV2CIPassedClaimedQuery, tenantID, key).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

@@ -890,6 +890,8 @@ func migrate(db *sql.DB) error {
 	CREATE INDEX IF NOT EXISTS idx_task_run_events_tenant_run_time ON task_run_events(tenant_id, run_id, event_time, observed_at, event_key);
 	CREATE INDEX IF NOT EXISTS idx_task_run_events_source_event ON task_run_events(tenant_id, source, source_event_id);
 	CREATE INDEX IF NOT EXISTS idx_task_run_events_observed ON task_run_events(tenant_id, observed_at);
+	-- pr_ci_passed is claimed once per tenant and PR head, across task runs.
+	CREATE INDEX IF NOT EXISTS idx_task_run_events_pr_ci_passed ON task_run_events(tenant_id, event_key) WHERE event_type='pr_ci_passed';
 
 	CREATE TABLE IF NOT EXISTS task_run_stages (
 		tenant_id  TEXT NOT NULL,
@@ -1636,7 +1638,8 @@ func rebuildTaskRunEventsAgentIdleV1(db *sql.DB) error {
 		CREATE INDEX idx_task_run_events_type_time ON task_run_events(event_type, event_time);
 		CREATE INDEX idx_task_run_events_tenant_run_time ON task_run_events(tenant_id, run_id, event_time, observed_at, event_key);
 		CREATE INDEX idx_task_run_events_source_event ON task_run_events(tenant_id, source, source_event_id);
-		CREATE INDEX idx_task_run_events_observed ON task_run_events(tenant_id, observed_at)`); err != nil {
+		CREATE INDEX idx_task_run_events_observed ON task_run_events(tenant_id, observed_at);
+		CREATE INDEX idx_task_run_events_pr_ci_passed ON task_run_events(tenant_id, event_key) WHERE event_type='pr_ci_passed'`); err != nil {
 		return fmt.Errorf("replace task run events agent_idle v1: %w", err)
 	}
 	return tx.Commit()

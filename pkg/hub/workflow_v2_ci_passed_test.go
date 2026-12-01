@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -226,4 +227,35 @@ func TestWorkflowV2CIPassedSkipsRunWithoutTaskRun(t *testing.T) {
 	if events := ciPassedEvents(t, db); len(events) != 0 {
 		t.Fatalf("run without a task run recorded %v", events)
 	}
+}
+
+// assertCIPassedClaimUsesIndex fails unless the claim lookup searches the
+// partial pr_ci_passed index instead of walking a tenant's events.
+func assertCIPassedClaimUsesIndex(t *testing.T, db *sql.DB) {
+	t.Helper()
+	rows, err := db.Query(`EXPLAIN QUERY PLAN `+workflowV2CIPassedClaimedQuery, "tenant", "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan) != 1 || !strings.Contains(plan[0], "USING COVERING INDEX idx_task_run_events_pr_ci_passed (tenant_id=? AND event_key=?)") {
+		t.Fatalf("claim lookup plan = %q, want a search on idx_task_run_events_pr_ci_passed", plan)
+	}
+}
+
+func TestWorkflowV2CIPassedClaimUsesIndex(t *testing.T) {
+	_, db := NewTestServerWithConfig(t, nil, "", "", "")
+	assertCIPassedClaimUsesIndex(t, db)
 }
