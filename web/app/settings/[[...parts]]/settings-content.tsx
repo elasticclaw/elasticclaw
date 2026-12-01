@@ -190,7 +190,9 @@ interface NotifierView {
 interface LifecycleRouteView {
   via: string
   // An empty (or absent) event list is an allow-all: the channel receives
-  // every lifecycle alert type.
+  // every enabled lifecycle alert type. pr_ci_passed reaches an allow-all
+  // route only when the global prCiPassed toggle is true; a route that names
+  // pr_ci_passed in its list receives it unless the toggle is explicitly false.
   events?: string[]
 }
 
