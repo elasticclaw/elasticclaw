@@ -4574,7 +4574,7 @@ function MCPServersSection({ settings, onSave, saving }: { settings: SettingsDat
 const LIFECYCLE_EVENT_LABELS: Record<string, string> = {
   agent_started: "Agent started",
   pr_opened: "PR opened",
-  pr_ci_passed: "CI passed (ready for review)",
+  pr_ci_passed: "CI passed (workflow v2 PRs with a CI policy)",
   agent_idle: "Agent stalled",
   stage_stalled: "Pipeline stage stalled",
   agent_stopped: "Agent died or failed",
@@ -4598,7 +4598,11 @@ const LIFECYCLE_EVENT_CATEGORY: Record<string, LifecycleCategory> = {
 const LIFECYCLE_CATEGORIES: { id: LifecycleCategory; label: string; description: string }[] = [
   { id: "agentStarted", label: "Agent started", description: "An agent picked up a ticket and started working" },
   { id: "prOpened", label: "PR opened", description: "An agent opened a pull request" },
-  { id: "prCiPassed", label: "CI passed (ready for review)", description: "CI passed on the current pull request head" },
+  {
+    id: "prCiPassed",
+    label: "CI passed (workflow v2 PRs with a CI policy)",
+    description: "Off: only channels that select it. On: every all-alerts channel too",
+  },
   { id: "failures", label: "Failures", description: "Crashes, timeouts, lost machines, finished without a PR" },
   { id: "agentIdle", label: "Agent stalled", description: "An agent stopped making progress" },
   { id: "stageStalled", label: "Pipeline stage stalled", description: "A pipeline stage stopped making meaningful progress" },
@@ -4875,7 +4879,12 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
   // length: a hand-written list of five names the hub no longer knows is not
   // "all alerts", and reading it as one would rewrite the route to receive-all
   // on the next save instead of dropping just the stale entries.
-  const isAllAlerts = (events?: string[]) => !events?.length || eventTypes.every((eventType) => events.includes(eventType))
+  // pr_ci_passed is opt-in: an empty allow-list carries it only while its
+  // toggle is on, so a list naming every type is "all alerts" only then.
+  const isAllAlerts = (events?: string[]) =>
+    !events?.length ||
+    (eventTypes.every((eventType) => events.includes(eventType)) &&
+      (categoryEnabled.prCiPassed || !eventTypes.includes("pr_ci_passed")))
   // A route whose notifier is gone. The hub deliberately accepts this on disk
   // while alerts are paused ("an operator who mutes alerts and then deletes the
   // notifier must not be left with a hub that refuses to load"), but it rejects
@@ -4916,6 +4925,8 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
   const secretMissing = (name?: string) => Boolean(name) && !secretNames.includes(name as string)
 
   const isEventMuted = (eventType: string) => {
+    // Unset, it still reaches the channels that select it; only false mutes it.
+    if (eventType === "pr_ci_passed") return lifecycle?.events?.prCiPassed === false
     const category = LIFECYCLE_EVENT_CATEGORY[eventType]
     return category ? !categoryEnabled[category] : false
   }
@@ -5060,10 +5071,13 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
     // save with nothing on screen announcing it.
     const clampActive = routes.length === 0 && readClampedPause()
     const wantEnabled = next.enabled ?? (enabled || clampActive || neverConfigured)
+    // An unset pr_ci_passed stays unset: false would also mute the channels
+    // that select it.
+    const outEvents = next.events ?? categoryEnabled
     const outLifecycle: Record<string, unknown> = {
       enabled: outRoutes.length > 0 && wantEnabled,
       routes: outRoutes,
-      events: next.events ?? categoryEnabled,
+      events: { ...outEvents, prCiPassed: outEvents.prCiPassed || undefined },
     }
     if (lifecycle?.pollInterval) outLifecycle.pollInterval = lifecycle.pollInterval
     if (lifecycle?.idleAfter) outLifecycle.idleAfter = lifecycle.idleAfter

@@ -171,9 +171,13 @@ func lifecycleClawRouteBaselineKey(notifier string) string {
 }
 
 // lifecycleRouteAccepts reports whether a route's allow-list covers an event
-// type. An empty allow-list means "every type".
+// type. An empty allow-list means "every type", except the opt-in
+// pr_ci_passed, which it carries only while that toggle is on.
 func lifecycleRouteAccepts(route lifecycleRouteDelivery, eventType string) bool {
-	return len(route.events) == 0 || route.events[eventType]
+	if len(route.events) == 0 {
+		return eventType != taskRunEventPRCIPassed || route.allCIPassed
+	}
+	return route.events[eventType]
 }
 
 // lifecycleClawPass is the claw-level counterpart of slackTaskRunPass, covering

@@ -196,7 +196,8 @@ func notifierCacheKey(name string, nc types.NotifierConfig, secrets notify.Secre
 }
 
 // enabledLifecycleEventTypes maps the config toggles onto concrete event
-// types. All categories default to enabled when the toggles block is absent.
+// types. Every category defaults to enabled when its toggle is absent, except
+// pr_ci_passed (see lifecyclePRCIPassedEnabled).
 func enabledLifecycleEventTypes(lc *types.LifecycleNotificationsConfig) map[string]bool {
 	agentStarted, prOpened, failures, agentIdle, stageStalled := lifecycleClawKindsEnabled(lc)
 	enabled := map[string]bool{}
@@ -206,11 +207,7 @@ func enabledLifecycleEventTypes(lc *types.LifecycleNotificationsConfig) map[stri
 	if prOpened {
 		enabled[taskRunEventPROpened] = true
 	}
-	prCIPassed := false
-	if lc != nil && lc.Events != nil && lc.Events.PRCIPassed != nil {
-		prCIPassed = *lc.Events.PRCIPassed
-	}
-	if prCIPassed {
+	if lifecyclePRCIPassedEnabled(lc) {
 		enabled[taskRunEventPRCIPassed] = true
 	}
 	if agentIdle {
@@ -225,6 +222,34 @@ func enabledLifecycleEventTypes(lc *types.LifecycleNotificationsConfig) map[stri
 		}
 	}
 	return enabled
+}
+
+// lifecyclePRCIPassedToggle reads the pr_ci_passed toggle and whether it is
+// set at all.
+func lifecyclePRCIPassedToggle(lc *types.LifecycleNotificationsConfig) (on, set bool) {
+	if lc == nil || lc.Events == nil || lc.Events.PRCIPassed == nil {
+		return false, false
+	}
+	return *lc.Events.PRCIPassed, true
+}
+
+// lifecyclePRCIPassedEnabled reports whether pr_ci_passed is delivered at all.
+// Unlike the other categories it is opt-in, so existing configurations do not
+// start sending a second message per PR: the toggle turns it on, and while
+// the toggle is unset a route whose events list names it opts in by itself.
+// An explicit false mutes it everywhere, as with every other toggle.
+func lifecyclePRCIPassedEnabled(lc *types.LifecycleNotificationsConfig) bool {
+	if on, set := lifecyclePRCIPassedToggle(lc); set {
+		return on
+	}
+	for _, route := range lc.EffectiveRoutes() {
+		for _, event := range route.Events {
+			if event == taskRunEventPRCIPassed {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) lifecyclePollInterval() time.Duration {
@@ -447,6 +472,9 @@ type lifecycleRouteDelivery struct {
 	notifier string
 	send     notify.Notifier
 	events   map[string]bool
+	// allCIPassed lets a route without an events list receive the opt-in
+	// pr_ci_passed; it is set only when the pr_ci_passed toggle is on.
+	allCIPassed bool
 }
 
 // effectiveRoutes is the route set to deliver through, translating the
@@ -521,7 +549,8 @@ func (s *Server) lifecycleNotifierTick() {
 		for _, event := range route.Events {
 			events[event] = true
 		}
-		routes = append(routes, lifecycleRouteDelivery{notifier: via, send: n, events: events})
+		ciPassedOn, _ := lifecyclePRCIPassedToggle(lc)
+		routes = append(routes, lifecycleRouteDelivery{notifier: via, send: n, events: events, allCIPassed: ciPassedOn})
 	}
 	if len(routes) == 0 {
 		return
@@ -1620,9 +1649,8 @@ func buildLifecycleMessage(ev lifecycleEventRow, runCtx lifecycleRunContext) not
 	switch ev.EventType {
 	case taskRunEventAgentStarted:
 		return buildAgentStartedMessage(ev, runCtx)
-	case taskRunEventPROpened:
-		return buildPROpenedMessage(ev, runCtx)
-	case taskRunEventPRCIPassed:
+	case taskRunEventPROpened, taskRunEventPRCIPassed:
+		// Same PR link and run context; the headline comes from the style.
 		return buildPROpenedMessage(ev, runCtx)
 	case taskRunEventAgentIdle:
 		return buildAgentIdleMessage(ev, runCtx)
