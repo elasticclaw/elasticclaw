@@ -645,6 +645,7 @@ type ScheduledNotificationConfig struct {
 var LifecycleEventTypes = []string{
 	"agent_started",
 	"pr_opened",
+	"pr_ci_passed",
 	"agent_stopped",
 	"agent_idle",
 	"stage_stalled",
@@ -771,6 +772,7 @@ func (c *LifecycleNotificationsConfig) EffectiveRoutes() []LifecycleRoute {
 type LifecycleEventToggles struct {
 	AgentStarted *bool `yaml:"agent_started,omitempty" json:"agentStarted,omitempty"`
 	PROpened     *bool `yaml:"pr_opened,omitempty" json:"prOpened,omitempty"`
+	PRCIPassed   *bool `yaml:"pr_ci_passed,omitempty" json:"prCiPassed,omitempty"`
 	Failures     *bool `yaml:"failures,omitempty" json:"failures,omitempty"`
 	AgentIdle    *bool `yaml:"agent_idle,omitempty" json:"agentIdle,omitempty"`
 	StageStalled *bool `yaml:"stage_stalled,omitempty" json:"stageStalled,omitempty"`

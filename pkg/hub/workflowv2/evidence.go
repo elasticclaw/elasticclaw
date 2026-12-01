@@ -43,15 +43,25 @@ type EvidenceScope struct {
 }
 
 type DeliveryPolicyResult struct {
-	Revision         string `json:"revision"`
-	PullRequestCount int    `json:"pull_request_count"`
-	MinimumMet       bool   `json:"minimum_met"`
-	CISatisfied      bool   `json:"ci_satisfied"`
-	CIStatus         string `json:"ci_status"`
-	ReviewSatisfied  bool   `json:"review_satisfied"`
-	ReviewStatus     string `json:"review_status"`
-	AllMerged        bool   `json:"all_merged"`
-	Satisfied        bool   `json:"satisfied"`
+	PullRequests     []DeliveryPolicyPullRequest `json:"pull_requests,omitempty"`
+	Revision         string                      `json:"revision"`
+	PullRequestCount int                         `json:"pull_request_count"`
+	MinimumMet       bool                        `json:"minimum_met"`
+	CISatisfied      bool                        `json:"ci_satisfied"`
+	CIStatus         string                      `json:"ci_status"`
+	ReviewSatisfied  bool                        `json:"review_satisfied"`
+	ReviewStatus     string                      `json:"review_status"`
+	AllMerged        bool                        `json:"all_merged"`
+	Satisfied        bool                        `json:"satisfied"`
+}
+
+type DeliveryPolicyPullRequest struct {
+	ID         string `json:"id"`
+	Repository string `json:"repository"`
+	Number     int    `json:"number"`
+	State      string `json:"state"`
+	HeadSHA    string `json:"head_sha"`
+	CIStatus   string `json:"ci_status"`
 }
 
 // RecordEvidence accepts only adapter-owned evidence for the current verified
@@ -495,6 +505,19 @@ func evaluateDeliveryPolicy(ctx context.Context, queryer policyQueryer, runID st
 	result := DeliveryPolicyResult{Revision: "sha256:" + hex.EncodeToString(revisionHash[:]), PullRequestCount: len(subjects),
 		CISatisfied: true, CIStatus: policySatisfied, ReviewSatisfied: true, ReviewStatus: policySatisfied,
 		AllMerged: len(subjects) == merged}
+	for _, subject := range subjects {
+		pr := DeliveryPolicyPullRequest{ID: subject.ID, Repository: subject.Repository, Number: subject.Number,
+			State: subject.State, HeadSHA: subject.HeadSHA}
+		if policy := workflow.Workflow.Delivery; policy != nil && policy.PullRequests != nil && policy.PullRequests.CIPolicy != "" {
+			definition := workflow.Workflow.CI.Policies[policy.PullRequests.CIPolicy]
+			status, err := evaluateEvidencePolicyStatus(definition, "ci", subject.Evidence)
+			if err != nil {
+				return DeliveryPolicyResult{}, fmt.Errorf("evaluate CI policy %s: %w", policy.PullRequests.CIPolicy, err)
+			}
+			pr.CIStatus = status
+		}
+		result.PullRequests = append(result.PullRequests, pr)
+	}
 	policy := workflow.Workflow.Delivery
 	if policy == nil || policy.PullRequests == nil {
 		result.MinimumMet = true

@@ -206,6 +206,13 @@ func enabledLifecycleEventTypes(lc *types.LifecycleNotificationsConfig) map[stri
 	if prOpened {
 		enabled[taskRunEventPROpened] = true
 	}
+	prCIPassed := false
+	if lc != nil && lc.Events != nil && lc.Events.PRCIPassed != nil {
+		prCIPassed = *lc.Events.PRCIPassed
+	}
+	if prCIPassed {
+		enabled[taskRunEventPRCIPassed] = true
+	}
 	if agentIdle {
 		enabled[taskRunEventAgentIdle] = true
 	}
@@ -1549,6 +1556,7 @@ type lifecycleEventStyle struct {
 var lifecycleEventStyles = map[string]lifecycleEventStyle{
 	taskRunEventAgentStarted:       {":rocket:", "Agent started", notify.SeverityInfo},
 	taskRunEventPROpened:           {":tada:", "PR opened", notify.SeveritySuccess},
+	taskRunEventPRCIPassed:         {":white_check_mark:", "CI passed — ready for review", notify.SeveritySuccess},
 	taskRunEventAgentStopped:       {":skull:", "Agent died", notify.SeverityError},
 	"creation_failed":              {":no_entry_sign:", "Couldn't create the agent", notify.SeverityError},
 	taskRunFailureProvisionFailed:  {":construction:", "Couldn't get a machine", notify.SeverityError},
@@ -1567,7 +1575,7 @@ var lifecycleEventStyles = map[string]lifecycleEventStyle{
 // still gets a readable humanized headline, never a raw snake_case string.
 func lifecycleEventStyleFor(ev lifecycleEventRow) lifecycleEventStyle {
 	key := ev.EventType
-	if key != taskRunEventAgentStarted && key != taskRunEventPROpened && key != taskRunEventAgentIdle && key != taskRunEventStageStalled {
+	if key != taskRunEventAgentStarted && key != taskRunEventPROpened && key != taskRunEventPRCIPassed && key != taskRunEventAgentIdle && key != taskRunEventStageStalled {
 		key = firstNonEmpty(ev.FailureType, ev.EventType)
 	}
 	if key == taskRunFailureUnknown {
@@ -1613,6 +1621,8 @@ func buildLifecycleMessage(ev lifecycleEventRow, runCtx lifecycleRunContext) not
 	case taskRunEventAgentStarted:
 		return buildAgentStartedMessage(ev, runCtx)
 	case taskRunEventPROpened:
+		return buildPROpenedMessage(ev, runCtx)
+	case taskRunEventPRCIPassed:
 		return buildPROpenedMessage(ev, runCtx)
 	case taskRunEventAgentIdle:
 		return buildAgentIdleMessage(ev, runCtx)
@@ -1902,7 +1912,7 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 		}
 		runCtx = lifecycleClawRunContext(claw)
 		switch body.EventType {
-		case taskRunEventPROpened:
+		case taskRunEventPROpened, taskRunEventPRCIPassed:
 			var repo, prURL string
 			var prNumber int
 			err := s.db.QueryRow(`SELECT repo, pr_number, pr_url FROM claw_prs WHERE claw_id=? ORDER BY rowid DESC LIMIT 1`,
@@ -2196,7 +2206,7 @@ func sampleLifecycleContext(eventType string) (lifecycleRunContext, lifecycleEve
 	}
 	ev := lifecycleEventRow{EventType: eventType}
 	switch eventType {
-	case taskRunEventPROpened:
+	case taskRunEventPROpened, taskRunEventPRCIPassed:
 		ev.TargetURL = "https://github.com/example/repo/pull/123"
 		ev.TargetLabel = "example/repo#123"
 	case taskRunEventAgentStarted:

@@ -197,6 +197,7 @@ interface LifecycleRouteView {
 interface LifecycleEventToggles {
   agentStarted?: boolean
   prOpened?: boolean
+  prCiPassed?: boolean
   failures?: boolean
   agentIdle?: boolean
   stageStalled?: boolean
@@ -4573,6 +4574,7 @@ function MCPServersSection({ settings, onSave, saving }: { settings: SettingsDat
 const LIFECYCLE_EVENT_LABELS: Record<string, string> = {
   agent_started: "Agent started",
   pr_opened: "PR opened",
+  pr_ci_passed: "CI passed (ready for review)",
   agent_idle: "Agent stalled",
   stage_stalled: "Pipeline stage stalled",
   agent_stopped: "Agent died or failed",
@@ -4586,6 +4588,7 @@ type LifecycleCategory = keyof LifecycleEventToggles
 const LIFECYCLE_EVENT_CATEGORY: Record<string, LifecycleCategory> = {
   agent_started: "agentStarted",
   pr_opened: "prOpened",
+  pr_ci_passed: "prCiPassed",
   agent_idle: "agentIdle",
   stage_stalled: "stageStalled",
   agent_stopped: "failures",
@@ -4595,6 +4598,7 @@ const LIFECYCLE_EVENT_CATEGORY: Record<string, LifecycleCategory> = {
 const LIFECYCLE_CATEGORIES: { id: LifecycleCategory; label: string; description: string }[] = [
   { id: "agentStarted", label: "Agent started", description: "An agent picked up a ticket and started working" },
   { id: "prOpened", label: "PR opened", description: "An agent opened a pull request" },
+  { id: "prCiPassed", label: "CI passed (ready for review)", description: "CI passed on the current pull request head" },
   { id: "failures", label: "Failures", description: "Crashes, timeouts, lost machines, finished without a PR" },
   { id: "agentIdle", label: "Agent stalled", description: "An agent stopped making progress" },
   { id: "stageStalled", label: "Pipeline stage stalled", description: "A pipeline stage stopped making meaningful progress" },
@@ -4837,6 +4841,7 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
   const categoryEnabled: Record<LifecycleCategory, boolean> = {
     agentStarted: lifecycle?.events?.agentStarted ?? true,
     prOpened: lifecycle?.events?.prOpened ?? true,
+    prCiPassed: lifecycle?.events?.prCiPassed ?? false,
     failures: lifecycle?.events?.failures ?? true,
     agentIdle: lifecycle?.events?.agentIdle ?? true,
     stageStalled: lifecycle?.events?.stageStalled ?? true,

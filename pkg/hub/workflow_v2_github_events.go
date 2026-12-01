@@ -340,13 +340,58 @@ func (s *Server) reconcileWorkflowV2GitHubChecks(ctx context.Context, store *wor
 			}
 		}
 		if len(evidenceScopes) > 0 {
-			if _, err := store.ReconcileEvidenceSnapshot(ctx, evidenceScopes, evidenceInputs,
+			if result, err := store.ReconcileEvidenceSnapshot(ctx, evidenceScopes, evidenceInputs,
 				workflowv2.ProducerCI); err != nil {
 				log.Printf("[workflow-v2 github] reconcile check snapshot for run %s: %v", target.RunID, err)
+			} else {
+				s.recordWorkflowV2CIPassedEvents(target.RunID, result)
 			}
 		}
 	}
 	return nil
+}
+
+func (s *Server) recordWorkflowV2CIPassedEvents(workflowRunID string, result workflowv2.DeliveryPolicyResult) {
+	var tenantID, runID string
+	if err := s.db.QueryRow(`SELECT tenant_id, COALESCE(task_run_id,'') FROM workflow_v2_runs WHERE id=?`, workflowRunID).Scan(&tenantID, &runID); err != nil || runID == "" {
+		return
+	}
+	for _, pr := range result.PullRequests {
+		if pr.CIStatus != "satisfied" || pr.State != "open" || pr.HeadSHA == "" {
+			continue
+		}
+		var state string
+		var merged int
+		var url string
+		if err := s.db.QueryRow(`SELECT state, merged, pr_url FROM task_run_prs WHERE run_id=? AND repo=? AND pr_number=?`, runID, pr.Repository, pr.Number).Scan(&state, &merged, &url); err != nil || state != taskRunPRStateOpen || merged != 0 {
+			continue
+		}
+		if url == "" {
+			url = fmt.Sprintf("https://github.com/%s/pull/%d", pr.Repository, pr.Number)
+		}
+		now := time.Now().UTC()
+		detail := map[string]any{"repo": pr.Repository, "prNumber": pr.Number, "url": url, "headSha": pr.HeadSHA}
+		err := func() error {
+			tx, err := s.db.Begin()
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if err := recordTaskRunEventTx(tx, TaskRunEvent{TenantID: tenantID, RunID: runID,
+				EventKey: "pr_ci_passed:" + sanitizeTaskRunEventKey(pr.Repository+"#"+strconv.Itoa(pr.Number)) + ":" + sanitizeTaskRunEventKey(pr.HeadSHA),
+				Source:   taskRunSourceGitHub, EventType: taskRunEventPRCIPassed, EventTime: now, ObservedAt: now,
+				ActorType: taskRunActorSystem, InteractionRole: taskRunInteractionNeutral, TargetType: "pull_request", TargetURL: url, Detail: detail}); err != nil {
+				return err
+			}
+			if err := materializeTaskRunTx(tx, runID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}()
+		if err != nil {
+			log.Printf("[workflow-v2 github] record CI passed event for run %s PR %s#%d: %v", workflowRunID, pr.Repository, pr.Number, err)
+		}
+	}
 }
 
 func workflowV2GitHubCheckNameMatches(pipeline typesv2.Pipeline, name, appSlug string) bool {
