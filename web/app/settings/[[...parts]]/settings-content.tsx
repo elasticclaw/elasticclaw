@@ -5071,13 +5071,17 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
     // save with nothing on screen announcing it.
     const clampActive = routes.length === 0 && readClampedPause()
     const wantEnabled = next.enabled ?? (enabled || clampActive || neverConfigured)
-    // An unset pr_ci_passed stays unset: false would also mute the channels
-    // that select it.
+    // pr_ci_passed has three states but its switch only two: on is true, off
+    // is unset (still sent to the channels that select it). An untouched
+    // switch writes back what is stored, so an explicit false, which also
+    // mutes those channels, survives unrelated saves.
     const outEvents = next.events ?? categoryEnabled
+    const outCIPassed =
+      outEvents.prCiPassed === categoryEnabled.prCiPassed ? lifecycle?.events?.prCiPassed : outEvents.prCiPassed || undefined
     const outLifecycle: Record<string, unknown> = {
       enabled: outRoutes.length > 0 && wantEnabled,
       routes: outRoutes,
-      events: { ...outEvents, prCiPassed: outEvents.prCiPassed || undefined },
+      events: { ...outEvents, prCiPassed: outCIPassed },
     }
     if (lifecycle?.pollInterval) outLifecycle.pollInterval = lifecycle.pollInterval
     if (lifecycle?.idleAfter) outLifecycle.idleAfter = lifecycle.idleAfter
@@ -5798,7 +5802,11 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
               <div key={category.id} className="flex items-start justify-between gap-3 rounded-md border border-border/60 bg-muted/20 px-3 py-2">
                 <div className="min-w-0">
                   <div className="text-sm">{category.label}</div>
-                  <p className="text-xs text-muted-foreground">{category.description}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {category.id === "prCiPassed" && lifecycle?.events?.prCiPassed === false
+                      ? "Muted everywhere, including channels that select it. On: every all-alerts channel too"
+                      : category.description}
+                  </p>
                 </div>
                 <Switch
                   className="mt-0.5"
