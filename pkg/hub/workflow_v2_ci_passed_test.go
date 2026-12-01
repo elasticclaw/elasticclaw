@@ -375,3 +375,39 @@ func TestWorkflowV2CIPassedAdoptedDraftWaits(t *testing.T) {
 		})
 	}
 }
+
+// The periodic reconciler repairs a draft flag a missed webhook left stale,
+// in both directions, so pr_ci_passed follows the PR's real draft state.
+func TestWorkflowV2CIPassedReconcilesMissedDraftChange(t *testing.T) {
+	s, db := NewTestServerWithConfig(t, nil, "", "", "")
+	store, pr := ciPassedTestRun(t, s, db, "run-ci-draft-drift", "head-1", true)
+	recordCICheck(t, store, "run-ci-draft-drift", pr, "lint", "success")
+	recordCICheck(t, store, "run-ci-draft-drift", pr, "unit", "success")
+	if events := ciPassedEvents(t, db); len(events) != 0 {
+		t.Fatalf("draft PR recorded %v", events)
+	}
+
+	targets, err := store.ActiveDeliveryTargets(context.Background(), "org/api", 10)
+	if err != nil || len(targets) != 1 || !targets[0].Draft {
+		t.Fatalf("delivery targets = %#v, %v, want one draft target", targets, err)
+	}
+	kind := workflowV2ReconciledPREventKind(targets[0], ciPassedTestPR("head-1", "open", false))
+	if kind != "pull_request.updated" {
+		t.Fatalf("event kind for a missed ready_for_review = %q, want pull_request.updated", kind)
+	}
+	reconcileCIPassedTestPR(t, store, kind, ciPassedTestPR("head-1", "open", false))
+	if events := ciPassedEvents(t, db); len(events) != 1 {
+		t.Fatalf("events after reconciling ready = %v, want one", events)
+	}
+
+	targets, err = store.ActiveDeliveryTargets(context.Background(), "org/api", 10)
+	if err != nil || len(targets) != 1 || targets[0].Draft {
+		t.Fatalf("delivery targets = %#v, %v, want one ready target", targets, err)
+	}
+	if kind := workflowV2ReconciledPREventKind(targets[0], ciPassedTestPR("head-1", "open", true)); kind != "pull_request.updated" {
+		t.Fatalf("event kind for a missed converted_to_draft = %q, want pull_request.updated", kind)
+	}
+	if kind := workflowV2ReconciledPREventKind(targets[0], ciPassedTestPR("head-1", "open", false)); kind != "" {
+		t.Fatalf("event kind for an unchanged PR = %q, want none", kind)
+	}
+}

@@ -192,6 +192,11 @@ func workflowV2ReconciledPREventKind(target workflowv2.DeliveryTarget,
 		if target.HeadSHA != verified.HeadSHA {
 			return "pull_request.head_changed"
 		}
+		// A missed ready_for_review or converted_to_draft webhook leaves the
+		// stored draft flag stale, and pr_ci_passed skips draft PRs.
+		if target.Draft != verified.Draft {
+			return "pull_request.updated"
+		}
 	default:
 	}
 	return ""
