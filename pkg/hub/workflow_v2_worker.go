@@ -34,7 +34,7 @@ func (s *Server) runWorkflowV2Worker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-expirationTicker.C:
-			if _, err := workflowv2.NewStore(s.db).ExpireAgentTasks(ctx); err != nil && ctx.Err() == nil {
+			if _, err := s.workflowV2Store().ExpireAgentTasks(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("[workflow-v2] expire agent tasks: %v", err)
 			}
 		case <-effectTicker.C:
@@ -43,7 +43,7 @@ func (s *Server) runWorkflowV2Worker(ctx context.Context) {
 }
 
 func (s *Server) drainWorkflowV2Effects(ctx context.Context, worker string) error {
-	store := workflowv2.NewStore(s.db)
+	store := s.workflowV2Store()
 	for i := 0; i < 100 && ctx.Err() == nil; i++ {
 		claim, err := store.ClaimEffect(ctx, worker, workflowV2EffectLease)
 		if err != nil {

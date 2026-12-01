@@ -27,7 +27,7 @@ func (s *Server) runWorkflowV2GitHubReconciler(ctx context.Context) {
 		if !defaultGitHubClient.allowLowPriority() {
 			// Replaying persisted deferrals needs no GitHub calls, so an
 			// exhausted budget must not stall recovered runs.
-			if err := workflowv2.NewStore(s.db).ReplayDeferredEvents(ctx); err != nil && ctx.Err() == nil {
+			if err := s.workflowV2Store().ReplayDeferredEvents(ctx); err != nil && ctx.Err() == nil {
 				log.Printf("[workflow-v2 github] replay deferred events: %v", err)
 			}
 			return
@@ -50,7 +50,7 @@ func (s *Server) runWorkflowV2GitHubReconciler(ctx context.Context) {
 }
 
 func (s *Server) reconcileWorkflowV2GitHub(ctx context.Context) error {
-	store := workflowv2.NewStore(s.db)
+	store := s.workflowV2Store()
 	if err := store.ReplayDeferredEvents(ctx); err != nil {
 		log.Printf("[workflow-v2 github] replay deferred events: %v", err)
 	}

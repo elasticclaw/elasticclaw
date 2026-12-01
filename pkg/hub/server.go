@@ -39,7 +39,6 @@ import (
 	"github.com/elasticclaw/elasticclaw/pkg/hub/artifact"
 	"github.com/elasticclaw/elasticclaw/pkg/hub/notify"
 	"github.com/elasticclaw/elasticclaw/pkg/hub/pipeline"
-	"github.com/elasticclaw/elasticclaw/pkg/hub/workflowv2"
 	daytona "github.com/elasticclaw/elasticclaw/pkg/provider/daytona"
 	exedevProvider "github.com/elasticclaw/elasticclaw/pkg/provider/exedev"
 	replicatedpkg "github.com/elasticclaw/elasticclaw/pkg/provider/replicated"
@@ -445,7 +444,7 @@ func (s *Server) workflowV2OwnsExecution(cc *clawConn) bool {
 	if owned {
 		return true
 	}
-	owned, err := workflowv2.NewStore(s.db).OwnsClawExecution(context.Background(), tenantID, clawID)
+	owned, err := s.workflowV2Store().OwnsClawExecution(context.Background(), tenantID, clawID)
 	if err != nil {
 		log.Printf("[workflow-v2] ownership lookup for %s failed; blocking legacy execution: %v", shortID(clawID), err)
 		return true
@@ -2895,7 +2894,7 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 	var workflowControl *workflowV2ControlBinding
 	workflowV2Controlled := false
 	if !isStatusChannel {
-		workflowStore := workflowv2.NewStore(s.db)
+		workflowStore := s.workflowV2Store()
 		var ownershipErr error
 		workflowV2Controlled, ownershipErr = workflowStore.OwnsClawExecution(ctx, tenantID, clawID)
 		if ownershipErr != nil {

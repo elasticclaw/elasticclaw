@@ -20,7 +20,7 @@ import (
 )
 
 func (s *Server) processWorkflowV2GitHubPREvent(payload githubPRPayload) {
-	targets, err := workflowv2.NewStore(s.db).ActiveDeliveryTargets(context.Background(),
+	targets, err := s.workflowV2Store().ActiveDeliveryTargets(context.Background(),
 		payload.Repository.FullName, payload.Number)
 	if err != nil {
 		log.Printf("[workflow-v2 github] find PR targets: %v", err)
@@ -46,7 +46,7 @@ func (s *Server) processWorkflowV2GitHubPREvent(payload githubPRPayload) {
 			eventID := workflowV2GitHubEventID(target.RunID, "pull_request", payload.Action,
 				verified.Repository, strconv.Itoa(verified.Number), verified.HeadSHA, verified.State,
 				payload.PullRequest.UpdatedAt)
-			if err := s.reconcileWorkflowV2PullRequest(context.Background(), workflowv2.NewStore(s.db), target, eventID, kind, verified); err != nil {
+			if err := s.reconcileWorkflowV2PullRequest(context.Background(), s.workflowV2Store(), target, eventID, kind, verified); err != nil {
 				log.Printf("[workflow-v2 github] reconcile %s#%d for run %s: %v",
 					payload.Repository.FullName, payload.Number, target.RunID, err)
 				continue
@@ -57,7 +57,7 @@ func (s *Server) processWorkflowV2GitHubPREvent(payload githubPRPayload) {
 			continue
 		}
 		target.HeadSHA, target.State = verified.HeadSHA, verified.State
-		if _, err := workflowv2.NewStore(s.db).ReconcileMergeability(context.Background(), target, verified); err != nil {
+		if _, err := s.workflowV2Store().ReconcileMergeability(context.Background(), target, verified); err != nil {
 			log.Printf("[workflow-v2 github] reconcile mergeability for run %s: %v", target.RunID, err)
 		}
 	}
@@ -123,7 +123,7 @@ func (s *Server) processWorkflowV2GitHubCheckEvent(event string, payload githubC
 	}
 	targets := make([]workflowv2.DeliveryTarget, 0)
 	seen := map[string]bool{}
-	store := workflowv2.NewStore(s.db)
+	store := s.workflowV2Store()
 	for _, number := range numbers {
 		matched, err := store.ActiveDeliveryTargets(context.Background(), payload.Repository.FullName, number)
 		if err != nil {
@@ -340,58 +340,13 @@ func (s *Server) reconcileWorkflowV2GitHubChecks(ctx context.Context, store *wor
 			}
 		}
 		if len(evidenceScopes) > 0 {
-			if result, err := store.ReconcileEvidenceSnapshot(ctx, evidenceScopes, evidenceInputs,
+			if _, err := store.ReconcileEvidenceSnapshot(ctx, evidenceScopes, evidenceInputs,
 				workflowv2.ProducerCI); err != nil {
 				log.Printf("[workflow-v2 github] reconcile check snapshot for run %s: %v", target.RunID, err)
-			} else {
-				s.recordWorkflowV2CIPassedEvents(target.RunID, result)
 			}
 		}
 	}
 	return nil
-}
-
-func (s *Server) recordWorkflowV2CIPassedEvents(workflowRunID string, result workflowv2.DeliveryPolicyResult) {
-	var tenantID, runID string
-	if err := s.db.QueryRow(`SELECT tenant_id, COALESCE(task_run_id,'') FROM workflow_v2_runs WHERE id=?`, workflowRunID).Scan(&tenantID, &runID); err != nil || runID == "" {
-		return
-	}
-	for _, pr := range result.PullRequests {
-		if pr.CIStatus != "satisfied" || pr.State != "open" || pr.HeadSHA == "" {
-			continue
-		}
-		var state string
-		var merged int
-		var url string
-		if err := s.db.QueryRow(`SELECT state, merged, pr_url FROM task_run_prs WHERE run_id=? AND repo=? AND pr_number=?`, runID, pr.Repository, pr.Number).Scan(&state, &merged, &url); err != nil || state != taskRunPRStateOpen || merged != 0 {
-			continue
-		}
-		if url == "" {
-			url = fmt.Sprintf("https://github.com/%s/pull/%d", pr.Repository, pr.Number)
-		}
-		now := time.Now().UTC()
-		detail := map[string]any{"repo": pr.Repository, "prNumber": pr.Number, "url": url, "headSha": pr.HeadSHA}
-		err := func() error {
-			tx, err := s.db.Begin()
-			if err != nil {
-				return err
-			}
-			defer tx.Rollback()
-			if err := recordTaskRunEventTx(tx, TaskRunEvent{TenantID: tenantID, RunID: runID,
-				EventKey: "pr_ci_passed:" + sanitizeTaskRunEventKey(pr.Repository+"#"+strconv.Itoa(pr.Number)) + ":" + sanitizeTaskRunEventKey(pr.HeadSHA),
-				Source:   taskRunSourceGitHub, EventType: taskRunEventPRCIPassed, EventTime: now, ObservedAt: now,
-				ActorType: taskRunActorSystem, InteractionRole: taskRunInteractionNeutral, TargetType: "pull_request", TargetURL: url, Detail: detail}); err != nil {
-				return err
-			}
-			if err := materializeTaskRunTx(tx, runID); err != nil {
-				return err
-			}
-			return tx.Commit()
-		}()
-		if err != nil {
-			log.Printf("[workflow-v2 github] record CI passed event for run %s PR %s#%d: %v", workflowRunID, pr.Repository, pr.Number, err)
-		}
-	}
 }
 
 func workflowV2GitHubCheckNameMatches(pipeline typesv2.Pipeline, name, appSlug string) bool {
@@ -457,7 +412,7 @@ func (s *Server) processWorkflowV2GitHubReviewEvent(payload githubPRReviewPayloa
 		return
 	}
 	observed = observed.UTC()
-	targets, err := workflowv2.NewStore(s.db).ActiveDeliveryTargets(context.Background(),
+	targets, err := s.workflowV2Store().ActiveDeliveryTargets(context.Background(),
 		payload.Repository.FullName, payload.PullRequest.Number)
 	if err != nil {
 		log.Printf("[workflow-v2 github] find review targets: %v", err)
@@ -475,7 +430,7 @@ func (s *Server) processWorkflowV2GitHubReviewEvent(payload githubPRReviewPayloa
 		}
 		connections := workflowV2GitHubReviewConnections(target)
 		for _, connection := range connections {
-			_, err := workflowv2.NewStore(s.db).RecordEvidence(context.Background(), workflowv2.EvidenceInput{
+			_, err := s.workflowV2Store().RecordEvidence(context.Background(), workflowv2.EvidenceInput{
 				RunID: target.RunID, PRID: target.PRID, HeadSHA: target.HeadSHA, Domain: "review",
 				Connection: connection, ExternalID: login, Kind: "approval", Status: status,
 				ObservedAt: observed, Payload: map[string]interface{}{"review_id": payload.Review.ID,
@@ -513,7 +468,7 @@ func (s *Server) processWorkflowV2GitHubIssueCommentEvent(payload githubIssueCom
 
 func (s *Server) processWorkflowV2GitHubFeedbackTargets(repository string, number int, kind, externalID string,
 	author, body, url, path string, line int, headSHA string, observed time.Time) {
-	targets, err := workflowv2.NewStore(s.db).ActiveDeliveryTargets(context.Background(), repository, number)
+	targets, err := s.workflowV2Store().ActiveDeliveryTargets(context.Background(), repository, number)
 	if err != nil {
 		log.Printf("[workflow-v2 github] find feedback targets: %v", err)
 		return
@@ -540,7 +495,7 @@ func (s *Server) applyWorkflowV2GitHubFeedback(target workflowv2.DeliveryTarget,
 		feedback["line"] = line
 	}
 	eventID := workflowV2GitHubFeedbackEventID(target, kind, externalID)
-	_, err := workflowv2.NewStore(s.db).ReconcileReviewFeedback(context.Background(), target, eventID, feedback,
+	_, err := s.workflowV2Store().ReconcileReviewFeedback(context.Background(), target, eventID, feedback,
 		typesv2.EvidenceProvenance{Producer: string(workflowv2.ProducerReview), Principal: author,
 			ExternalID: kind + ":" + externalID, ObservedAt: observed})
 	if err != nil {

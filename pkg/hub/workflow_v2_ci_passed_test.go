@@ -1,0 +1,229 @@
+package hub
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/elasticclaw/elasticclaw/pkg/hub/workflowv2"
+	typesv2 "github.com/elasticclaw/elasticclaw/pkg/types/v2"
+)
+
+const ciPassedTestPRURL = "https://github.com/org/api/pull/10"
+
+// ciPassedTestRun creates a workflow v2 run linked to its own task run and
+// delivers PR org/api#10 at head through the hub's observed store.
+func ciPassedTestRun(t *testing.T, s *Server, db *sql.DB, runID, head string, draft bool) (*workflowv2.Store, typesv2.VerifiedPullRequest) {
+	t.Helper()
+	taskRunID := "task-" + runID
+	insertTaskRunAnalyticsAPIRun(t, db, apiRunFixture{RunID: taskRunID, AttemptID: "attempt-" + taskRunID,
+		ClawID: "claw-" + runID, TenantID: "test-tenant-id", OwnerType: taskRunOwnerWorkflow, StartedAt: 1760000000000})
+	store := s.workflowV2Store()
+	run, err := store.CreateRun(context.Background(), workflowv2.CreateRunRequest{
+		ID: runID, TenantID: "test-tenant-id", InitialClawID: "claw-" + runID, TaskRunID: taskRunID,
+		WorkspaceYAML: []byte(workflowV2GitHubWorkspaceYAML), WorkflowYAML: []byte(workflowV2GitHubWorkflowYAML),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := store.SubmitDelivery(context.Background(), run.ID, run.CurrentAttemptID, typesv2.DeliveryManifest{
+		PullRequests: []typesv2.PullRequestClaim{{URL: ciPassedTestPRURL}},
+	}, workflowv2.PullRequestVerifierFunc(func(context.Context, workflowv2.Run, *typesv2.Workspace,
+		typesv2.PullRequestClaim) (typesv2.VerifiedPullRequest, error) {
+		return ciPassedTestPR(head, "open", draft), nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store, verified[0]
+}
+
+func ciPassedTestPR(head, state string, draft bool) typesv2.VerifiedPullRequest {
+	observed := time.Date(2026, 8, 9, 11, 59, 0, 0, time.UTC)
+	return typesv2.VerifiedPullRequest{URL: ciPassedTestPRURL, RepositoryName: "api", Repository: "org/api", Number: 10,
+		SourceBranch: "feature", BaseBranch: "main", HeadSHA: head, State: state, Draft: draft, VerifiedAt: observed,
+		Provenance: typesv2.EvidenceProvenance{Producer: string(workflowv2.ProducerSourceControl),
+			Connection: "github", ObservedAt: observed}}
+}
+
+// recordCICheck records one CI check result for the PR's current head
+// through the webhook evidence path.
+func recordCICheck(t *testing.T, store *workflowv2.Store, runID string, pr typesv2.VerifiedPullRequest, check, status string) {
+	t.Helper()
+	observed := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
+	if _, err := store.RecordEvidence(context.Background(), workflowv2.EvidenceInput{
+		RunID: runID, PRID: pr.ID, HeadSHA: pr.HeadSHA, Domain: "ci", Connection: "github-actions",
+		ExternalID: check + "-" + pr.HeadSHA, Kind: check, Status: status,
+		Payload: map[string]interface{}{"pipeline": "github-pr"}, ObservedAt: observed,
+		Provenance: typesv2.EvidenceProvenance{Producer: string(workflowv2.ProducerCI), Connection: "github-actions", ObservedAt: observed},
+	}, workflowv2.ProducerCI); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ciPassedEvents(t *testing.T, db *sql.DB) map[string]string {
+	t.Helper()
+	rows, err := db.Query(`SELECT event_key, run_id FROM task_run_events WHERE event_type=?`, taskRunEventPRCIPassed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	events := map[string]string{}
+	for rows.Next() {
+		var key, runID string
+		if err := rows.Scan(&key, &runID); err != nil {
+			t.Fatal(err)
+		}
+		events[key] = runID
+	}
+	return events
+}
+
+func reconcileCIPassedTestPR(t *testing.T, store *workflowv2.Store, kind string, pr typesv2.VerifiedPullRequest) typesv2.VerifiedPullRequest {
+	t.Helper()
+	targets, err := store.ActiveDeliveryTargets(context.Background(), "org/api", 10)
+	if err != nil || len(targets) != 1 {
+		t.Fatalf("delivery targets = %#v, %v", targets, err)
+	}
+	pr.ID = targets[0].PRID
+	pr.Provenance.ObservedAt = time.Date(2026, 8, 9, 12, 30, 0, 0, time.UTC)
+	if _, err := store.ReconcilePullRequest(context.Background(), targets[0], "", kind, pr); err != nil {
+		t.Fatal(err)
+	}
+	return pr
+}
+
+func TestWorkflowV2CIPassedRecordedOncePerHead(t *testing.T) {
+	s, db := NewTestServerWithConfig(t, nil, "", "", "")
+	store, pr := ciPassedTestRun(t, s, db, "run-ci-passed", "head-1", false)
+
+	recordCICheck(t, store, "run-ci-passed", pr, "lint", "success")
+	if events := ciPassedEvents(t, db); len(events) != 0 {
+		t.Fatalf("pending CI recorded %v", events)
+	}
+	recordCICheck(t, store, "run-ci-passed", pr, "unit", "success")
+	recordCICheck(t, store, "run-ci-passed", pr, "unit", "success")
+	events := ciPassedEvents(t, db)
+	if len(events) != 1 || events["pr_ci_passed:org:api#10:head-1"] != "task-run-ci-passed" {
+		t.Fatalf("events after satisfied CI = %v, want one for head-1", events)
+	}
+	var detail string
+	if err := db.QueryRow(`SELECT detail FROM task_run_events WHERE event_type=?`, taskRunEventPRCIPassed).Scan(&detail); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(detail), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["repo"] != "org/api" || got["prNumber"] != float64(10) || got["url"] != ciPassedTestPRURL || got["headSha"] != "head-1" {
+		t.Fatalf("detail = %s, want repo, prNumber, url and headSha", detail)
+	}
+
+	// A new head supersedes the old evidence; passing again is a new event.
+	pr = reconcileCIPassedTestPR(t, store, "pull_request.head_changed", ciPassedTestPR("head-2", "open", false))
+	recordCICheck(t, store, "run-ci-passed", pr, "lint", "success")
+	recordCICheck(t, store, "run-ci-passed", pr, "unit", "success")
+	events = ciPassedEvents(t, db)
+	if len(events) != 2 || events["pr_ci_passed:org:api#10:head-2"] == "" {
+		t.Fatalf("events after new head = %v, want head-1 and head-2", events)
+	}
+}
+
+func TestWorkflowV2CIPassedSkipsUnsatisfiedCI(t *testing.T) {
+	s, db := NewTestServerWithConfig(t, nil, "", "", "")
+	store, pr := ciPassedTestRun(t, s, db, "run-ci-failed", "head-1", false)
+	recordCICheck(t, store, "run-ci-failed", pr, "lint", "success")
+	recordCICheck(t, store, "run-ci-failed", pr, "unit", "failure")
+	if events := ciPassedEvents(t, db); len(events) != 0 {
+		t.Fatalf("unsatisfied CI recorded %v", events)
+	}
+}
+
+// A draft PR is not ready for review; the event waits for ready_for_review,
+// which reconciles the PR as verified_open.
+func TestWorkflowV2CIPassedWaitsForDraftToBeReady(t *testing.T) {
+	s, db := NewTestServerWithConfig(t, nil, "", "", "")
+	store, pr := ciPassedTestRun(t, s, db, "run-ci-draft", "head-1", true)
+	recordCICheck(t, store, "run-ci-draft", pr, "lint", "success")
+	recordCICheck(t, store, "run-ci-draft", pr, "unit", "success")
+	if events := ciPassedEvents(t, db); len(events) != 0 {
+		t.Fatalf("draft PR recorded %v", events)
+	}
+	reconcileCIPassedTestPR(t, store, "pull_request.verified_open", ciPassedTestPR("head-1", "open", false))
+	if events := ciPassedEvents(t, db); len(events) != 1 {
+		t.Fatalf("events after ready_for_review = %v, want one", events)
+	}
+}
+
+func TestWorkflowV2CIPassedSkipsClosedPullRequests(t *testing.T) {
+	s, db := NewTestServerWithConfig(t, nil, "", "", "")
+	store, pr := ciPassedTestRun(t, s, db, "run-ci-closed", "head-1", false)
+	// The task run already knows the PR closed: the delivery row lags behind.
+	if err := s.associateTaskRunPR(TaskRunPR{RunID: "task-run-ci-closed", Repo: "org/api", PRNumber: 10,
+		URL: ciPassedTestPRURL, State: taskRunPRStateClosed, Merged: true}); err != nil {
+		t.Fatal(err)
+	}
+	recordCICheck(t, store, "run-ci-closed", pr, "lint", "success")
+	recordCICheck(t, store, "run-ci-closed", pr, "unit", "success")
+	if events := ciPassedEvents(t, db); len(events) != 0 {
+		t.Fatalf("PR closed in the task run recorded %v", events)
+	}
+
+	for _, state := range []string{"closed", "merged"} {
+		s.recordWorkflowV2CIPassedEvents(context.Background(), "run-ci-closed", workflowv2.DeliveryPolicyResult{
+			PullRequests: []workflowv2.DeliveryPolicyPullRequest{{Repository: "org/api", Number: 11,
+				State: state, HeadSHA: "head-1", CIStatus: "satisfied"}},
+		})
+	}
+	if events := ciPassedEvents(t, db); len(events) != 0 {
+		t.Fatalf("closed or merged delivery recorded %v", events)
+	}
+}
+
+// A cron run that adopts an open PR whose head did not move must not
+// announce it again, even though it is a different task run.
+func TestWorkflowV2CIPassedDedupesAcrossRuns(t *testing.T) {
+	s, db := NewTestServerWithConfig(t, nil, "", "", "")
+	store, pr := ciPassedTestRun(t, s, db, "run-ci-first", "head-1", false)
+	recordCICheck(t, store, "run-ci-first", pr, "lint", "success")
+	recordCICheck(t, store, "run-ci-first", pr, "unit", "success")
+	if err := store.CancelActivation(context.Background(), "run-ci-first", "finished"); err != nil {
+		t.Fatal(err)
+	}
+
+	store, pr = ciPassedTestRun(t, s, db, "run-ci-second", "head-1", false)
+	recordCICheck(t, store, "run-ci-second", pr, "lint", "success")
+	recordCICheck(t, store, "run-ci-second", pr, "unit", "success")
+	events := ciPassedEvents(t, db)
+	if len(events) != 1 || events["pr_ci_passed:org:api#10:head-1"] != "task-run-ci-first" {
+		t.Fatalf("events = %v, want only the first run's", events)
+	}
+}
+
+func TestWorkflowV2CIPassedSkipsRunWithoutTaskRun(t *testing.T) {
+	s, db := NewTestServerWithConfig(t, nil, "", "", "")
+	store := s.workflowV2Store()
+	run, err := store.CreateRun(context.Background(), workflowv2.CreateRunRequest{
+		ID: "run-ci-orphan", TenantID: "test-tenant-id", InitialClawID: "claw-orphan",
+		WorkspaceYAML: []byte(workflowV2GitHubWorkspaceYAML), WorkflowYAML: []byte(workflowV2GitHubWorkflowYAML),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := store.SubmitDelivery(context.Background(), run.ID, run.CurrentAttemptID, typesv2.DeliveryManifest{
+		PullRequests: []typesv2.PullRequestClaim{{URL: ciPassedTestPRURL}},
+	}, workflowv2.PullRequestVerifierFunc(func(context.Context, workflowv2.Run, *typesv2.Workspace,
+		typesv2.PullRequestClaim) (typesv2.VerifiedPullRequest, error) {
+		return ciPassedTestPR("head-1", "open", false), nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordCICheck(t, store, run.ID, verified[0], "lint", "success")
+	recordCICheck(t, store, run.ID, verified[0], "unit", "success")
+	if events := ciPassedEvents(t, db); len(events) != 0 {
+		t.Fatalf("run without a task run recorded %v", events)
+	}
+}

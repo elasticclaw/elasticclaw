@@ -72,7 +72,7 @@ func (s *Server) handleWorkflowV2ControlWS(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	store := workflowv2.NewStore(s.db)
+	store := s.workflowV2Store()
 	if err := store.AuthorizeControlAttempt(ctx, registration.RunID, registration.AttemptID, registration.ClawID, tenantID); err != nil {
 		_ = conn.Close(websocket.StatusPolicyViolation, "workflow attempt is not authorized")
 		return
