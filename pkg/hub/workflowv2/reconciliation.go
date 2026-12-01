@@ -253,9 +253,9 @@ func (s *Store) ReconcilePullRequest(ctx context.Context, target DeliveryTarget,
 			return err
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE workflow_v2_delivery_prs SET url=?,source_branch=?,base_branch=?,
-			current_head_sha=?,state=?,provenance_json=?,verified_at=?,updated_at=?
+			current_head_sha=?,state=?,draft=?,provenance_json=?,verified_at=?,updated_at=?
 			WHERE id=? AND run_id=? AND active=1 AND registered_only=0`, verified.URL, verified.SourceBranch, verified.BaseBranch,
-			verified.HeadSHA, verified.State, provenanceJSON, verified.VerifiedAt.UnixMilli(), observed.UnixMilli(),
+			verified.HeadSHA, verified.State, verified.Draft, provenanceJSON, verified.VerifiedAt.UnixMilli(), observed.UnixMilli(),
 			target.PRID, target.RunID)
 		if err != nil {
 			return err
