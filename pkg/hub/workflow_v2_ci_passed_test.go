@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -258,4 +259,119 @@ func assertCIPassedClaimUsesIndex(t *testing.T, db *sql.DB) {
 func TestWorkflowV2CIPassedClaimUsesIndex(t *testing.T) {
 	_, db := NewTestServerWithConfig(t, nil, "", "", "")
 	assertCIPassedClaimUsesIndex(t, db)
+}
+
+const ciPassedAdoptionWorkspace = `
+schema_version: 2
+name: adoption
+repositories:
+  repo:
+    provider: github
+    repository: owner/repo
+    source_control: github
+source_control:
+  connections:
+    github:
+      provider: github
+ci:
+  connections:
+    github-actions:
+      provider: github_actions
+      source_control: github
+  pipelines:
+    github-pr:
+      connection: github-actions
+      repository: repo
+      workflow: ci.yml
+`
+
+const ciPassedAdoptionWorkflow = `
+schema_version: 2
+name: adoption
+enabled: true
+initial_state: working
+states:
+  working:
+    phase: build
+  reviewing:
+    phase: review
+transitions:
+  adopted:
+    from: working
+    on: delivery.adopted
+    to: reviewing
+ci:
+  policies:
+    merge-ready:
+      all:
+        - pipeline: github-pr
+          checks: [lint, unit]
+      satisfied_for: current_pr_head
+delivery:
+  pull_requests:
+    ci_policy: merge-ready
+    branches:
+      - repository: repo
+        pattern: deps/ts-minor-*
+`
+
+// Adoption reads GitHub's draft flag: an adopted draft PR whose CI passes is
+// not announced as ready for review.
+func TestWorkflowV2CIPassedAdoptedDraftWaits(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		draft bool
+		want  int
+	}{
+		{name: "draft", draft: true, want: 0},
+		{name: "ready", draft: false, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			s, db := newTaskRunAnalyticsTestServer(t, "adoption-claw")
+			parent, _ := startTaskRunForTest(t, s, "adoption-claw", "adoption")
+			branchSweepTestToken(s)
+			oldClient := defaultGitHubClient
+			defaultGitHubClient = newGitHubClient()
+			t.Cleanup(func() { defaultGitHubClient = oldClient })
+			defaultGitHubClient.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != "/repos/owner/repo/pulls" {
+					return githubAppTokenResponse(404, `{}`), nil
+				}
+				body, _ := json.Marshal([]any{map[string]any{"number": 1, "html_url": "https://github.com/owner/repo/pull/1",
+					"state": "open", "draft": tc.draft, "user": map[string]string{"login": "factory-app[bot]", "type": "Bot"},
+					"head": map[string]any{"ref": "deps/ts-minor-1", "sha": "head", "repo": map[string]string{"full_name": "owner/repo"}},
+					"base": map[string]string{"ref": "main"}}})
+				return githubAppTokenResponse(200, string(body)), nil
+			})}
+
+			store := s.workflowV2Store()
+			run, err := store.CreateRun(ctx, workflowv2.CreateRunRequest{ID: "adoption-run", TenantID: "test-tenant-id",
+				InitialClawID: "adoption-claw", TaskRunID: parent, WorkspaceYAML: []byte(ciPassedAdoptionWorkspace),
+				WorkflowYAML: []byte(ciPassedAdoptionWorkflow), ActivationPending: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.AssembleOrganizationContext(ctx, run.ID, workspaceFileKnowledgeResolver(nil)); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.completeWorkflowV2Activation(ctx, store, run.ID); err != nil {
+				t.Fatal(err)
+			}
+			var pr typesv2.VerifiedPullRequest
+			var draft bool
+			if err := db.QueryRow(`SELECT id, current_head_sha, draft FROM workflow_v2_delivery_prs WHERE run_id=?`,
+				run.ID).Scan(&pr.ID, &pr.HeadSHA, &draft); err != nil {
+				t.Fatal(err)
+			}
+			if draft != tc.draft {
+				t.Fatalf("adopted draft = %v, want %v", draft, tc.draft)
+			}
+			recordCICheck(t, store, run.ID, pr, "lint", "success")
+			recordCICheck(t, store, run.ID, pr, "unit", "success")
+			if events := ciPassedEvents(t, db); len(events) != tc.want {
+				t.Fatalf("events = %v, want %d", events, tc.want)
+			}
+		})
+	}
 }
