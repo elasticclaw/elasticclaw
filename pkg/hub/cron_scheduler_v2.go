@@ -282,7 +282,7 @@ func (cs *cronSchedulerV2) runWorkflowTargets(sw *scheduledWorkflowV2, tenantID 
 		}
 	}
 
-	store := workflowv2.NewStore(cs.srv.db)
+	store := cs.srv.workflowV2Store()
 	now := time.Now().UTC()
 
 	overlapPolicy := strings.ToLower(strings.TrimSpace(sw.trigger.OverlapPolicy))
@@ -685,7 +685,7 @@ func (cs *cronSchedulerV2) getRunHistory(workspaceName, workflowName, tenantID s
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	history, err := workflowv2.NewStore(cs.srv.db).ListCronRunHistory(ctx, tenantID, workspaceName, workflowName, limit)
+	history, err := cs.srv.workflowV2Store().ListCronRunHistory(ctx, tenantID, workspaceName, workflowName, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -708,7 +708,7 @@ func (cs *cronSchedulerV2) getRunByID(workspaceName, workflowName, runID, tenant
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	h, err := workflowv2.NewStore(cs.srv.db).GetCronRun(ctx, tenantID, workspaceName, workflowName, runID)
+	h, err := cs.srv.workflowV2Store().GetCronRun(ctx, tenantID, workspaceName, workflowName, runID)
 	if err != nil || h == nil {
 		return nil, err
 	}
@@ -723,7 +723,7 @@ func (cs *cronSchedulerV2) finishRunByV2RunID(runID string, status workflowv2.Ru
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := workflowv2.NewStore(cs.srv.db).FinishCronRunByV2RunID(ctx, runID, status); err != nil {
+	if err := cs.srv.workflowV2Store().FinishCronRunByV2RunID(ctx, runID, status); err != nil {
 		log.Printf("[cron-v2] failed to finish cron run for v2 run %s: %v", runID, err)
 	}
 }
@@ -735,7 +735,7 @@ func (cs *cronSchedulerV2) finishRunByClawID(clawID string, status workflowv2.Ru
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := workflowv2.NewStore(cs.srv.db).FinishCronRunByClawID(ctx, clawID, status); err != nil {
+	if err := cs.srv.workflowV2Store().FinishCronRunByClawID(ctx, clawID, status); err != nil {
 		log.Printf("[cron-v2] failed to finish cron run for claw %s: %v", clawID, err)
 	}
 }

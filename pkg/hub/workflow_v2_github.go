@@ -70,6 +70,7 @@ func (s *Server) verifyWorkflowV2PullRequest(ctx context.Context, run workflowv2
 		mergeableState = ""
 	}
 	state, _ := data["state"].(string)
+	draft, _ := data["draft"].(bool)
 	merged, _ := data["merged"].(bool)
 	if merged {
 		state = "merged"
@@ -88,7 +89,7 @@ func (s *Server) verifyWorkflowV2PullRequest(ctx context.Context, run workflowv2
 	}
 	return typesv2.VerifiedPullRequest{
 		URL: canonicalURL, Repository: repository, RepositoryName: repositoryName, Number: number,
-		SourceBranch: headRef, BaseBranch: baseRef, HeadSHA: headSHA, BaseSHA: baseSHA, MergeableState: mergeableState, State: state, VerifiedAt: observed,
+		SourceBranch: headRef, BaseBranch: baseRef, HeadSHA: headSHA, BaseSHA: baseSHA, MergeableState: mergeableState, State: state, Draft: draft, VerifiedAt: observed,
 		Provenance: typesv2.EvidenceProvenance{Producer: string(workflowv2.ProducerSourceControl),
 			Connection: connection, ExternalID: externalID, ObservedAt: observed, Reconciled: true},
 	}, nil

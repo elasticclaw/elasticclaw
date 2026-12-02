@@ -5,8 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-
-	"github.com/elasticclaw/elasticclaw/pkg/hub/workflowv2"
 )
 
 // handleWorkflowV2Run exposes the durable state-machine record used for
@@ -35,7 +33,7 @@ func (s *Server) handleWorkflowV2Run(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	inspection, err := workflowv2.NewStore(s.db).InspectRun(r.Context(), runID)
+	inspection, err := s.workflowV2Store().InspectRun(r.Context(), runID)
 	if errors.Is(err, sql.ErrNoRows) {
 		jsonError(w, http.StatusNotFound, "workflow run not found")
 		return

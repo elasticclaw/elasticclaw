@@ -110,7 +110,7 @@ type taskRunAnalyticsTicketView struct {
 
 // agent_idle is intentionally unmapped because the kit has no user-facing idle story entry.
 var taskRunAnalyticsStoryLabels = map[string]string{
-	"run_queued": "Work queued", "agent_started": "Agent started working", "pr_opened": "Pull request opened",
+	"run_queued": "Work queued", "agent_started": "Agent started working", "pr_opened": "Pull request opened", "pr_ci_passed": "CI passed",
 	"ci_succeeded": "Checks passed", "ci_failed": "Blocked: tests would not pass", "human_review_comment": "Human reviewed", "human_dashboard_message": "Human stepped in",
 	"pr_merged": "Shipped", "pr_closed_unmerged": "Attempt discarded", "provision_failed": "Blocked: no sandbox available",
 	"context_exhausted": "Blocked: agent ran out of context",

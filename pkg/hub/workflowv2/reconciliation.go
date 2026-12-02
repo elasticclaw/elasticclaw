@@ -29,6 +29,7 @@ type DeliveryTarget struct {
 	HeadSHA        string
 	HeadObservedAt time.Time
 	State          string
+	Draft          bool
 	WorkspaceYAML  string
 	WorkflowYAML   string
 }
@@ -46,7 +47,7 @@ func (s *Store) ActiveDeliveryTargets(ctx context.Context, repository string, nu
 	// GitHub owner/repo names are case-insensitive; delivery rows store the
 	// workspace spelling, which may differ from the webhook's.
 	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.current_attempt_id,p.id,p.repository_name,p.repository,
-		p.pr_number,p.url,p.current_head_sha,p.state,r.workspace_yaml,r.workflow_yaml,
+		p.pr_number,p.url,p.current_head_sha,p.state,p.draft,r.workspace_yaml,r.workflow_yaml,
 		COALESCE((SELECT h.observed_at FROM workflow_v2_delivery_heads h WHERE h.pr_id=p.id
 			ORDER BY h.generation DESC LIMIT 1),p.verified_at)
 		FROM workflow_v2_delivery_prs p JOIN workflow_v2_runs r ON r.id=p.run_id
@@ -72,7 +73,7 @@ func (s *Store) ActiveDeliveryTargetsByHead(ctx context.Context, headSHA string)
 		return nil, fmt.Errorf("pull request head SHA is required")
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.current_attempt_id,p.id,p.repository_name,p.repository,
-		p.pr_number,p.url,p.current_head_sha,p.state,r.workspace_yaml,r.workflow_yaml,
+		p.pr_number,p.url,p.current_head_sha,p.state,p.draft,r.workspace_yaml,r.workflow_yaml,
 		COALESCE((SELECT h.observed_at FROM workflow_v2_delivery_heads h WHERE h.pr_id=p.id
 			ORDER BY h.generation DESC LIMIT 1),p.verified_at)
 		FROM workflow_v2_delivery_prs p JOIN workflow_v2_runs r ON r.id=p.run_id
@@ -93,7 +94,7 @@ func (s *Store) ActiveDeliveryTargetsAll(ctx context.Context) ([]DeliveryTarget,
 		return nil, fmt.Errorf("workflow v2 store is not configured")
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT r.id,r.current_attempt_id,p.id,p.repository_name,p.repository,
-		p.pr_number,p.url,p.current_head_sha,p.state,r.workspace_yaml,r.workflow_yaml,
+		p.pr_number,p.url,p.current_head_sha,p.state,p.draft,r.workspace_yaml,r.workflow_yaml,
 		COALESCE((SELECT h.observed_at FROM workflow_v2_delivery_heads h WHERE h.pr_id=p.id
 			ORDER BY h.generation DESC LIMIT 1),p.verified_at)
 		FROM workflow_v2_delivery_prs p JOIN workflow_v2_runs r ON r.id=p.run_id
@@ -113,7 +114,7 @@ func scanDeliveryTargets(rows *sql.Rows) ([]DeliveryTarget, error) {
 		var target DeliveryTarget
 		var headObservedAt int64
 		if err := rows.Scan(&target.RunID, &target.AttemptID, &target.PRID, &target.RepositoryName,
-			&target.Repository, &target.Number, &target.URL, &target.HeadSHA, &target.State,
+			&target.Repository, &target.Number, &target.URL, &target.HeadSHA, &target.State, &target.Draft,
 			&target.WorkspaceYAML, &target.WorkflowYAML, &headObservedAt); err != nil {
 			return nil, err
 		}
@@ -253,9 +254,9 @@ func (s *Store) ReconcilePullRequest(ctx context.Context, target DeliveryTarget,
 			return err
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE workflow_v2_delivery_prs SET url=?,source_branch=?,base_branch=?,
-			current_head_sha=?,state=?,provenance_json=?,verified_at=?,updated_at=?
+			current_head_sha=?,state=?,draft=?,provenance_json=?,verified_at=?,updated_at=?
 			WHERE id=? AND run_id=? AND active=1 AND registered_only=0`, verified.URL, verified.SourceBranch, verified.BaseBranch,
-			verified.HeadSHA, verified.State, provenanceJSON, verified.VerifiedAt.UnixMilli(), observed.UnixMilli(),
+			verified.HeadSHA, verified.State, verified.Draft, provenanceJSON, verified.VerifiedAt.UnixMilli(), observed.UnixMilli(),
 			target.PRID, target.RunID)
 		if err != nil {
 			return err
