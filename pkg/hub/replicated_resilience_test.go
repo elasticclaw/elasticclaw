@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -128,20 +127,13 @@ func TestShellDoubleQuoteExpandsHomeButQuotesPathMetacharacters(t *testing.T) {
 	}
 }
 
-func TestRemoteWriteFileCommandUsesBase64AndCreatesParentDir(t *testing.T) {
-	content := "line one\nELASTICCLAW_B64\n$(touch /tmp/should-not-run)\n"
-	cmd := remoteWriteFileCommand("$HOME/.openclaw/workspace", "dir/file name.md", content)
+func TestRemoteWriteFileCommandReadsContentFromStdin(t *testing.T) {
+	cmd := remoteWriteFileCommand("$HOME/.openclaw/workspace", "dir/file name.md")
 
 	if !strings.Contains(cmd, `mkdir -p -- "$HOME/.openclaw/workspace/dir"`) {
 		t.Fatalf("expected parent directory creation, got:\n%s", cmd)
 	}
-	if !strings.Contains(cmd, `> "$HOME/.openclaw/workspace/dir/file name.md"`) {
-		t.Fatalf("expected quoted target path, got:\n%s", cmd)
-	}
-	if strings.Contains(cmd, content) || strings.Contains(cmd, "$(touch") {
-		t.Fatalf("expected content to be base64 encoded, got:\n%s", cmd)
-	}
-	if !strings.Contains(cmd, base64.StdEncoding.EncodeToString([]byte(content))) {
-		t.Fatalf("expected base64 encoded content, got:\n%s", cmd)
+	if !strings.HasSuffix(cmd, `cat > "$HOME/.openclaw/workspace/dir/file name.md"`) {
+		t.Fatalf("expected stdin copied to the quoted target path, got:\n%s", cmd)
 	}
 }
