@@ -8708,8 +8708,10 @@ func (s *Server) sshWriteFiles(user, host, dir string, files map[string]string) 
 			sess.Close()
 			return fmt.Errorf("invalid template file path %q: %w", name, err)
 		}
-		cmd := remoteWriteFileCommand(dir, safeName, content)
-		out, err := sess.CombinedOutput(cmd)
+		// Stream the content over stdin: a payload inside the command itself is one
+		// argv string to the remote shell, which Linux caps at 128KB (E2BIG).
+		sess.Stdin = strings.NewReader(content)
+		out, err := sess.CombinedOutput(remoteWriteFileCommand(dir, safeName))
 		sess.Close()
 		if err != nil {
 			return fmt.Errorf("write %s: %w\n%s", name, err, string(out))
@@ -8761,24 +8763,11 @@ func workspaceFlakeStageCommand(dir string, files map[string]string) (string, []
 	return gitCmd, names
 }
 
-func remoteWriteFileCommand(dir, name, content string) string {
+func remoteWriteFileCommand(dir, name string) string {
 	remotePath := strings.TrimRight(dir, "/") + "/" + name
-	remoteDir := path.Dir(remotePath)
-	encoded := base64.StdEncoding.EncodeToString([]byte(content))
-
-	// Use collision-resistant random delimiter (same strategy as Daytona early/later writes)
-	// to prevent heredoc injection if the (base64) payload happens to contain the marker.
-	raw := make([]byte, 8)
-	if _, err := rand.Read(raw); err != nil {
-		// Extremely rare; use a timestamp-based unique fallback (still collision resistant for practical purposes).
-		raw = []byte(fmt.Sprintf("%x", time.Now().UnixNano()))
-	}
-	delim := "ELASTICCLAW_B64_" + hex.EncodeToString(raw)
-
-	return fmt.Sprintf("mkdir -p -- %s && base64 -d > %s << '%s'\n%s\n%s",
-		shellDoubleQuote(remoteDir),
+	return fmt.Sprintf("mkdir -p -- %s && cat > %s",
+		shellDoubleQuote(path.Dir(remotePath)),
 		shellDoubleQuote(remotePath),
-		delim, encoded, delim,
 	)
 }
 
