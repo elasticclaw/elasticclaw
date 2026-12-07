@@ -204,6 +204,14 @@ func llmProviderWarningReason(keys []*types.LLMKeyConfig, p, active string) stri
 	return ""
 }
 
+// llmProvidersArg binds a clawLLMProvidersForCreate value: SQL NULL for "".
+func llmProvidersArg(providersJSON string) any {
+	if providersJSON == "" {
+		return nil
+	}
+	return providersJSON
+}
+
 // publishLLMProviderWarnings logs each warning and posts it as a hub notice
 // on the claw. Called after the INSERT, without s.mu held: it queries the
 // database and broadcasts.
