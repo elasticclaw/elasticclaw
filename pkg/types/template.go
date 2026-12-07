@@ -656,6 +656,7 @@ type ScheduledNotificationConfig struct {
 var LifecycleEventTypes = []string{
 	"agent_started",
 	"pr_opened",
+	"pr_ci_passed",
 	"agent_stopped",
 	"agent_idle",
 	"stage_stalled",
@@ -695,7 +696,8 @@ func IsInfraEventType(event string) bool {
 }
 
 // LifecycleRoute sends lifecycle events through a named notifier. An empty
-// Events list receives all lifecycle event types.
+// Events list receives all lifecycle event types except pr_ci_passed, which
+// it receives only while events.pr_ci_passed is true.
 type LifecycleRoute struct {
 	Via    string   `yaml:"via" json:"via"`
 	Events []string `yaml:"events,omitempty" json:"events,omitempty"`
@@ -737,7 +739,7 @@ type LifecycleNotificationsConfig struct {
 	// compatibility and cannot be set with Routes.
 	Via string `yaml:"via" json:"via"`
 	// Routes maps lifecycle events to named notifiers. A route with no Events
-	// receives all lifecycle event types.
+	// receives all lifecycle event types except the opt-in pr_ci_passed.
 	Routes []LifecycleRoute `yaml:"routes,omitempty" json:"routes,omitempty"`
 	// PollInterval is how often the notifier scans for new events. Default "5s".
 	PollInterval string `yaml:"poll_interval,omitempty" json:"pollInterval,omitempty"`
@@ -745,11 +747,15 @@ type LifecycleNotificationsConfig struct {
 	// running, none finished recently) before an agent_idle notification
 	// fires. Default "5m", minimum "1m". Detection rides the 2-minute status
 	// watchdog tick, so the alert lands between IdleAfter and IdleAfter+2m.
+	// While liveness.idle_resume can still unstick the agent, the alert waits
+	// for it: it fires only after idle_resume_after + IdleAfter, or as soon as
+	// the resume is paused by the no-progress watchdog or out of attempts.
 	IdleAfter string `yaml:"idle_after,omitempty" json:"idleAfter,omitempty"`
 	// StageProgressAfter alerts when a pipeline stage receives no meaningful
 	// progress for this duration. Empty disables this opt-in alert.
 	StageProgressAfter string `yaml:"stage_progress_after,omitempty" json:"stageProgressAfter,omitempty"`
-	// Events toggles individual event categories. All default true when absent.
+	// Events toggles individual event categories. All default true when
+	// absent, except pr_ci_passed (see LifecycleEventToggles.PRCIPassed).
 	Events *LifecycleEventToggles `yaml:"events,omitempty" json:"events,omitempty"`
 }
 
@@ -775,10 +781,15 @@ func (c *LifecycleNotificationsConfig) EffectiveRoutes() []LifecycleRoute {
 }
 
 // LifecycleEventToggles enables/disables individual lifecycle notification
-// categories. All default true when the block is absent.
+// categories. All default true when absent, except PRCIPassed.
 type LifecycleEventToggles struct {
 	AgentStarted *bool `yaml:"agent_started,omitempty" json:"agentStarted,omitempty"`
 	PROpened     *bool `yaml:"pr_opened,omitempty" json:"prOpened,omitempty"`
+	// PRCIPassed is opt-in so existing configurations do not start sending a
+	// second message per PR. Unset, only routes whose events list names
+	// pr_ci_passed receive it; true also sends it to routes without an events
+	// list; false mutes it everywhere.
+	PRCIPassed   *bool `yaml:"pr_ci_passed,omitempty" json:"prCiPassed,omitempty"`
 	Failures     *bool `yaml:"failures,omitempty" json:"failures,omitempty"`
 	AgentIdle    *bool `yaml:"agent_idle,omitempty" json:"agentIdle,omitempty"`
 	StageStalled *bool `yaml:"stage_stalled,omitempty" json:"stageStalled,omitempty"`
@@ -839,21 +850,33 @@ type LivenessConfig struct {
 	// ever delivered one was a human typing "continue".
 	IdleResume *bool `yaml:"idle_resume,omitempty" json:"idleResume,omitempty"`
 	// IdleResumeAfter is how long an eligible claw must sit with no turn
-	// running before the hub injects the resume prompt. Deliberately longer
-	// than the agent_idle alert threshold so the alert stays the early signal
-	// and the resume is the escalation.
+	// running before the hub injects the resume prompt. No ordering against
+	// the agent_idle alert's idle_after is required: while the resume can
+	// still help, the alert waits for it and fires only once the stretch
+	// outlives idle_resume_after + idle_after (see
+	// agentIdleAlertDeferredToResume in pkg/hub).
 	//
-	// Set it ABOVE the longest legitimate wait between turns for the factory
-	// it applies to. The hub cannot distinguish "stalled in a tool call that
-	// will never return" from "correctly waiting longer than this for
-	// something real": a claw that legitimately waits longer is poked and told
-	// to stop waiting, which is at best a wasted turn and at worst pushes the
-	// agent off a wait it should have kept. Because the attempt counter behind
-	// the runaway cap is a LIFETIME counter (it is not reset by a turn, or the
-	// cap could never be reached in the wake-do-nothing-idle loop it exists to
-	// bound), every premature poke permanently consumes part of that claw's
-	// recovery budget — a threshold set too low can exhaust the budget on
-	// healthy waits and leave nothing for the stall it was added for.
+	// Running subagents count as activity: a claw parked on sessions_yield is
+	// not idle while the bridge reports spawned work in flight, and the clock
+	// restarts at the last report that saw them. The hold has a fixed,
+	// non-configurable ceiling of 45 minutes (agentIdleResumeSubagentCeiling):
+	// past it, subagents still reported running are presumed hung and the
+	// parent is resumed once its own idle time passes this threshold, with a
+	// prompt to check whether they are still making progress rather than to
+	// abandon them. A factory whose subagents legitimately run longer gets
+	// one such prompt per stretch, which spends one resume attempt.
+	//
+	// Otherwise, set it ABOVE the longest legitimate wait between turns for
+	// the factory it applies to. The hub cannot distinguish "stalled in a tool
+	// call that will never return" from "correctly waiting longer than this
+	// for something real": a claw that legitimately waits longer is poked and
+	// told to stop waiting, which is at best a wasted turn and at worst pushes
+	// the agent off a wait it should have kept. Every poke also spends one of
+	// the claw's resume attempts for its current unit of work (the counter is
+	// not reset by a turn, or the cap could never be reached in the
+	// wake-do-nothing-idle loop it exists to bound), so a threshold set too
+	// low can exhaust the budget on healthy waits and leave nothing for the
+	// stall it was added for.
 	IdleResumeAfter string `yaml:"idle_resume_after,omitempty" json:"idleResumeAfter,omitempty"`
 }
 

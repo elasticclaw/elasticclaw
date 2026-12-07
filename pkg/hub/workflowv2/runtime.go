@@ -139,8 +139,9 @@ type Transition struct {
 }
 
 type Store struct {
-	db  *sql.DB
-	now func() time.Time
+	db             *sql.DB
+	now            func() time.Time
+	policyObserver DeliveryPolicyObserver
 }
 
 func NewStore(db *sql.DB) *Store {

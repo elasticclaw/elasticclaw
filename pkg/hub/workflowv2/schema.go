@@ -326,6 +326,11 @@ func Migrate(db *sql.DB) error {
 	if err := addColumnIfMissing(db, "workflow_v2_delivery_prs", "registered_only", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("workflow v2 migrate: %w", err)
 	}
+	// draft mirrors GitHub's draft flag so "CI passed — ready for review"
+	// waits until the pull request is actually ready for review.
+	if err := addColumnIfMissing(db, "workflow_v2_delivery_prs", "draft", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("workflow v2 migrate: %w", err)
+	}
 	if err := addColumnIfMissing(db, "workflow_v2_runs", "trigger_type", "TEXT NOT NULL DEFAULT 'manual'"); err != nil {
 		return fmt.Errorf("workflow v2 migrate: %w", err)
 	}
