@@ -200,6 +200,15 @@ func migrate(db *sql.DB) error {
 	if err := addColumn(db, "claws", "llm_limit_noticed_until", `INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return err
 	}
+	// llm_providers is the JSON array of LLM provider names a claw may use (its
+	// initial provider plus the providers of its workflow stage models),
+	// computed once at creation. Nullable on purpose: NULL means a claw from
+	// before this column, one registered by the bridge without a creation
+	// path, or one with no derivable provider, all read as "initial provider
+	// only". Existing rows are not backfilled.
+	if err := addColumn(db, "claws", "llm_providers", `TEXT`); err != nil {
+		return err
+	}
 	_, _ = db.Exec(`ALTER TABLE claw_prs ADD COLUMN last_comment_at TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE claw_prs ADD COLUMN pr_conditions_fired INTEGER NOT NULL DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE claw_prs ADD COLUMN permanent_failure_count INTEGER NOT NULL DEFAULT 0`)
@@ -629,7 +638,8 @@ func migrate(db *sql.DB) error {
 		session_loss_completed_turns INTEGER NOT NULL DEFAULT 0,
 		llm_limited_until INTEGER NOT NULL DEFAULT 0,
 		llm_limit_noticed_until INTEGER NOT NULL DEFAULT 0,
-		pending_session_loss_notice TEXT NOT NULL DEFAULT ''
+		pending_session_loss_notice TEXT NOT NULL DEFAULT '',
+		llm_providers TEXT
 	);
 
 	-- One row per LLM key that is currently out of allowance.
