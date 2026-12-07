@@ -1888,20 +1888,23 @@ func (s *Server) handleCreateClaw(w http.ResponseWriter, r *http.Request, tenant
 		s.mu.RUnlock()
 	}
 	req.DefaultModel = defaultModel
+	llmProvidersJSON, llmProviderWarnings := s.clawLLMProvidersForCreate(req.DefaultModel, req.LLMKey, nil)
 
 	tags := mergeTags(req.TemplateName, req.Tags, nil) // CLI tags already merged client-side
 	tagsJSON, _ := json.Marshal(tags)
 	color := resolveColor(req.Color, req.Name)
 
 	_, err := s.db.Exec(
-		`INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at, llm_providers) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		clawID, tenantID, req.Name, req.TemplateName, req.Provider, req.DefaultModel, string(filesJSON),
 		githubReposJSON, linearWorkspace, nixEnabled, dockerEnabled, string(tagsJSON), color, req.LLMKey, "provisioning", now(),
+		llmProvidersArg(llmProvidersJSON),
 	)
 	if err != nil {
 		http.Error(w, "db error", http.StatusInternalServerError)
 		return
 	}
+	s.publishLLMProviderWarnings(clawID, llmProviderWarnings)
 
 	// Convert string files to bytes for the provider
 	templateFiles := make(map[string][]byte, len(req.Files))
