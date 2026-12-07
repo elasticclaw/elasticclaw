@@ -219,8 +219,146 @@ func (s *Server) readTaskRunAnalyticsCostsWithOptions(filters taskRunAnalyticsFi
 		if err != nil {
 			return response, err
 		}
+		response.ByProvider, response.ByModel, err = s.readTaskRunAnalyticsCostBreakdown(filters, seriesStart, seriesEnd)
+		if err != nil {
+			return response, err
+		}
 	}
 	return response, nil
+}
+
+const (
+	// taskRunAnalyticsCostBreakdownLimit bounds each breakdown list: provider
+	// and model come from the VM, so their cardinality is not trusted.
+	taskRunAnalyticsCostBreakdownLimit = 20
+	taskRunAnalyticsCostBreakdownOther = "other"
+	taskRunAnalyticsUsageProviderExpr  = `COALESCE(NULLIF(u.model_provider,''),'unknown')`
+	taskRunAnalyticsUsageModelExpr     = `COALESCE(NULLIF(u.model,''),'unknown')`
+)
+
+type taskRunAnalyticsCostBreakdownRow struct {
+	provider, model string
+	cost, approx    float64
+	tokens          int64
+	runs            int
+}
+
+// readTaskRunAnalyticsCostBreakdown reads cost per provider and per
+// provider+model over the same run join and window as the non-ledger
+// readTaskRunAnalyticsCostSeriesByModel. Providers are grouped on their own
+// so a run that used two models counts once per provider. Each list keeps the
+// top taskRunAnalyticsCostBreakdownLimit rows by cost and folds the rest into
+// one "other" row whose runCount is the distinct runs of the folded rows.
+func (s *Server) readTaskRunAnalyticsCostBreakdown(f taskRunAnalyticsFilters, start, end time.Time) ([]taskRunAnalyticsProviderCost, []taskRunAnalyticsProviderModelCost, error) {
+	where, args := taskRunAnalyticsSummaryWhere(f)
+	from := ` FROM task_run_usage u JOIN (SELECT run_id FROM task_run_summaries ` + where + ` AND started_at>=? AND started_at<=?) s ON s.run_id=u.run_id WHERE u.tenant_id=?`
+	args = append(args, start.UnixMilli(), end.AddDate(0, 0, 1).Add(-time.Millisecond).UnixMilli(), f.TenantID)
+	const sums = `, COALESCE(SUM(u.committed_cost_usd),0), COALESCE(SUM(CASE WHEN u.cost_approximate=1 THEN u.committed_cost_usd ELSE 0 END),0), COALESCE(SUM(u.committed_total_tokens),0), COUNT(DISTINCT u.run_id)`
+
+	models, err := s.queryTaskRunAnalyticsCostBreakdown(`SELECT `+taskRunAnalyticsUsageProviderExpr+`, `+taskRunAnalyticsUsageModelExpr+sums+from+` GROUP BY 1, 2`, args)
+	if err != nil {
+		return nil, nil, err
+	}
+	models, otherModel := foldTaskRunAnalyticsCostBreakdown(models)
+	if otherModel != nil {
+		keys := make([]string, len(models))
+		keyArgs := append(make([]any, 0, len(args)+2*len(models)), args...)
+		for i, row := range models {
+			keys[i] = "(?,?)"
+			keyArgs = append(keyArgs, row.provider, row.model)
+		}
+		if otherModel.runs, err = s.countTaskRunAnalyticsCostBreakdownRuns(from+` AND (`+taskRunAnalyticsUsageProviderExpr+`, `+taskRunAnalyticsUsageModelExpr+`) NOT IN (VALUES `+strings.Join(keys, ",")+`)`, keyArgs); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	providers, err := s.queryTaskRunAnalyticsCostBreakdown(`SELECT `+taskRunAnalyticsUsageProviderExpr+`, ''`+sums+from+` GROUP BY 1`, args)
+	if err != nil {
+		return nil, nil, err
+	}
+	providers, otherProvider := foldTaskRunAnalyticsCostBreakdown(providers)
+	if otherProvider != nil {
+		keys := make([]string, len(providers))
+		keyArgs := append(make([]any, 0, len(args)+len(providers)), args...)
+		for i, row := range providers {
+			keys[i] = "?"
+			keyArgs = append(keyArgs, row.provider)
+		}
+		if otherProvider.runs, err = s.countTaskRunAnalyticsCostBreakdownRuns(from+` AND `+taskRunAnalyticsUsageProviderExpr+` NOT IN (`+strings.Join(keys, ",")+`)`, keyArgs); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	var byProvider []taskRunAnalyticsProviderCost
+	if len(providers) > 0 {
+		byProvider = make([]taskRunAnalyticsProviderCost, 0, len(providers)+1)
+	}
+	for _, row := range providers {
+		byProvider = append(byProvider, taskRunAnalyticsProviderCost{Provider: row.provider, CostUsd: row.cost, ApproximateCostUsd: row.approx, TotalTokens: row.tokens, RunCount: row.runs})
+	}
+	if otherProvider != nil {
+		byProvider = append(byProvider, taskRunAnalyticsProviderCost{Provider: taskRunAnalyticsCostBreakdownOther, CostUsd: otherProvider.cost, ApproximateCostUsd: otherProvider.approx, TotalTokens: otherProvider.tokens, RunCount: otherProvider.runs})
+	}
+	var byModel []taskRunAnalyticsProviderModelCost
+	if len(models) > 0 {
+		byModel = make([]taskRunAnalyticsProviderModelCost, 0, len(models)+1)
+	}
+	for _, row := range models {
+		byModel = append(byModel, taskRunAnalyticsProviderModelCost{Provider: row.provider, Model: row.model, CostUsd: row.cost, ApproximateCostUsd: row.approx, TotalTokens: row.tokens, RunCount: row.runs})
+	}
+	if otherModel != nil {
+		byModel = append(byModel, taskRunAnalyticsProviderModelCost{Provider: taskRunAnalyticsCostBreakdownOther, Model: taskRunAnalyticsCostBreakdownOther, CostUsd: otherModel.cost, ApproximateCostUsd: otherModel.approx, TotalTokens: otherModel.tokens, RunCount: otherModel.runs})
+	}
+	return byProvider, byModel, nil
+}
+
+func (s *Server) queryTaskRunAnalyticsCostBreakdown(query string, args []any) ([]taskRunAnalyticsCostBreakdownRow, error) {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []taskRunAnalyticsCostBreakdownRow
+	for rows.Next() {
+		var row taskRunAnalyticsCostBreakdownRow
+		if err := rows.Scan(&row.provider, &row.model, &row.cost, &row.approx, &row.tokens, &row.runs); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func (s *Server) countTaskRunAnalyticsCostBreakdownRuns(from string, args []any) (int, error) {
+	var runs int
+	err := s.db.QueryRow(`SELECT COUNT(DISTINCT u.run_id)`+from, args...).Scan(&runs)
+	return runs, err
+}
+
+// foldTaskRunAnalyticsCostBreakdown sorts rows by cost (ties by name) and
+// returns the top taskRunAnalyticsCostBreakdownLimit plus the summed
+// remainder, or nil when nothing was folded. The remainder's runs are left to
+// the caller, since distinct runs cannot be summed.
+func foldTaskRunAnalyticsCostBreakdown(rows []taskRunAnalyticsCostBreakdownRow) ([]taskRunAnalyticsCostBreakdownRow, *taskRunAnalyticsCostBreakdownRow) {
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].cost != rows[j].cost {
+			return rows[i].cost > rows[j].cost
+		}
+		if rows[i].provider != rows[j].provider {
+			return rows[i].provider < rows[j].provider
+		}
+		return rows[i].model < rows[j].model
+	})
+	if len(rows) <= taskRunAnalyticsCostBreakdownLimit {
+		return rows, nil
+	}
+	other := &taskRunAnalyticsCostBreakdownRow{}
+	for _, row := range rows[taskRunAnalyticsCostBreakdownLimit:] {
+		other.cost += row.cost
+		other.approx += row.approx
+		other.tokens += row.tokens
+	}
+	return rows[:taskRunAnalyticsCostBreakdownLimit], other
 }
 
 func (s *Server) readTaskRunAnalyticsUsageCost(f taskRunAnalyticsFilters, start, end time.Time, scope string) (float64, error) {
