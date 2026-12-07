@@ -37,6 +37,8 @@ import type {
   AnalyticsTicket,
   AnalyticsEffectiveness,
   CostOverview,
+  CostProviderBreakdown,
+  CostProviderModelBreakdown,
   GeneralStats,
   TaskRunAnalyticsFilters,
   TaskRunAnalyticsSummary,
@@ -688,6 +690,8 @@ function AnalyticsCommandCenterInner({ canViewCosts = false }: { canViewCosts?: 
             </ChartCard>
           </div>
 
+          <CostBreakdownTable costs={costs} />
+
           <div className="grid gap-5 lg:grid-cols-2">
             <ChartCard title="Workflow cost comparison" stat={{ left: `${drivers.length} workflows`, right: `${drivers.some((driver) => driver.approximate) ? "~" : ""}${usdWhole.format(drivers.reduce((sum, driver) => sum + driver.costUsd, 0))} total` }} info="Daily spend of the most expensive workflows in the selected period, compared side by side.">
               <WorkflowCostComparisonChart drivers={drivers} />
@@ -904,6 +908,134 @@ function TopTicketsByCostChart({ effect }: { effect?: AnalyticsEffectiveness }) 
 function CostPerMergedPrChart({ effect }: { effect?: AnalyticsEffectiveness }) { return <ChartContainer config={chartConfig} className="h-64 w-full"><LineChart data={effect?.costPerMergedPr.weekly ?? []}><CartesianGrid vertical={false} /><XAxis dataKey="weekStart" tickFormatter={formatDate} /><YAxis /><ChartTooltip content={<ChartTooltipContent />} /><ReferenceLine y={effect?.costPerMergedPr.average} stroke="var(--muted-foreground)" /><Line type="monotone" dataKey="costPerMergedPr" name="Cost per merged PR" stroke="var(--color-costPerMergedPr)" dot={false} /></LineChart></ChartContainer> }
 function CostDrivers({ drivers }: { drivers: AnalyticsCostDriver[] }) {
   return <ChartCard title="Top cost drivers" sub="By workflow" info="Where the money goes: total spend and efficiency per workflow in the selected period." stat={`${drivers.length} workflows · ${drivers.some((driver) => driver.approximate) ? "~" : ""}${usdWhole.format(drivers.reduce((sum, driver) => sum + driver.costUsd, 0))} total`}><Table className="[&_th]:h-auto [&_th]:px-2 [&_th]:pt-0 [&_th]:pb-2 [&_th]:text-xs [&_td]:px-2 [&_td]:py-[9px]"><TableHeader><TableRow><TableHead className="min-w-[35ch]">Workflow</TableHead><TableHead className="text-right">Runs</TableHead><TableHead className="text-right">Success</TableHead><TableHead className="text-right">Cost</TableHead><TableHead className="text-right">Cost / merged PR</TableHead></TableRow></TableHeader><TableBody>{drivers.slice(0, 10).map((driver) => <TableRow key={driver.name}><TableCell className="font-medium min-w-[35ch]"><WorkflowName name={driver.name} /></TableCell><TableCell className="text-right font-mono tabular-nums">{driver.runs}</TableCell><TableCell className="text-right font-mono tabular-nums">{formatPercent(driver.successRate)}</TableCell><TableCell className="text-right font-mono tabular-nums">{driver.approximate ? "~" : ""}{usd.format(driver.costUsd)}</TableCell><TableCell className="text-right font-mono tabular-nums">{driver.approximate ? "~" : ""}{usd.format(driver.costPerMergedPr)}</TableCell></TableRow>)}</TableBody></Table></ChartCard>
+}
+
+const allProvidersValue = "__all"
+// The costs API folds everything past its top rows into one row named "other"
+// (provider "other" in byProvider, provider and model "other" in byModel).
+const foldedCostRow = "other"
+const compactNumber = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 })
+
+interface ProviderCostGroup {
+  provider: string
+  subtotal?: CostProviderBreakdown
+  models: CostProviderModelBreakdown[]
+}
+
+// Run scope only: the ledger scope has no provider column, so the API omits
+// byModel there and the table is not rendered. The provider filter is applied
+// here, over the rows already fetched, rather than as an API filter shared with
+// the non-cost endpoints.
+function CostBreakdownTable({ costs }: { costs?: CostOverview }) {
+  const [provider, setProvider] = useState(allProvidersValue)
+  const breakdown = useMemo(() => {
+    const subtotals = new Map<string, CostProviderBreakdown>()
+    let foldedProviders: CostProviderBreakdown | undefined
+    for (const row of costs?.byProvider ?? []) {
+      if (row.provider === foldedCostRow) foldedProviders = row
+      else subtotals.set(row.provider, row)
+    }
+    const models = new Map<string, CostProviderModelBreakdown[]>()
+    let foldedModels: CostProviderModelBreakdown | undefined
+    for (const row of costs?.byModel ?? []) {
+      if (row.provider === foldedCostRow && row.model === foldedCostRow) { foldedModels = row; continue }
+      const list = models.get(row.provider)
+      if (list) list.push(row)
+      else models.set(row.provider, [row])
+    }
+    const providers = [...subtotals.keys(), ...[...models.keys()].filter((name) => !subtotals.has(name))]
+    const groups: ProviderCostGroup[] = providers.map((name) => ({ provider: name, subtotal: subtotals.get(name), models: models.get(name) ?? [] }))
+    const totalCost = (costs?.byProvider ?? []).reduce((sum, row) => sum + row.costUsd, 0)
+    const approximate = (costs?.byProvider ?? []).some((row) => (row.approximateCostUsd ?? 0) > 0)
+    return { groups, foldedProviders, foldedModels, totalCost, approximate }
+  }, [costs])
+
+  if (!costs?.byModel?.length) return null
+
+  const { groups, foldedProviders, foldedModels, totalCost, approximate } = breakdown
+  const selected = groups.some((group) => group.provider === provider) ? provider : allProvidersValue
+  const visible = selected === allProvidersValue ? groups : groups.filter((group) => group.provider === selected)
+  const showFolded = selected === allProvidersValue
+
+  return (
+    <ChartCard
+      title="Cost by provider and model"
+      info="Spend per LLM provider, with each provider's models below its subtotal. Only the costliest providers and models are listed; the rest are grouped into the Other rows."
+      extra={
+        <Select value={selected} onValueChange={setProvider}>
+          <SelectTrigger size="sm" className="w-44 bg-input/30 text-xs hover:bg-input/50">
+            <span className="truncate">
+              <span className="text-muted-foreground">Provider:</span>{" "}
+              <span className={selected === allProvidersValue ? "text-muted-foreground" : "text-foreground"}>{selected === allProvidersValue ? "All" : selected}</span>
+            </span>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value={allProvidersValue}>All providers</SelectItem>
+            {groups.map((group) => (
+              <SelectItem key={group.provider} value={group.provider}>{group.provider}</SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      }
+      stat={{ left: `${groups.length} providers`, right: `${approximate ? "~" : ""}${usdWhole.format(totalCost)} total` }}
+    >
+      <Table className="[&_th]:h-auto [&_th]:px-2 [&_th]:pt-0 [&_th]:pb-2 [&_th]:text-xs [&_td]:px-2 [&_td]:py-[9px]">
+        <TableHeader>
+          <TableRow>
+            <TableHead>Provider</TableHead>
+            <TableHead className="min-w-[30ch]">Model</TableHead>
+            <TableHead className="text-right">Cost</TableHead>
+            <TableHead className="text-right">Tokens</TableHead>
+            <TableHead className="text-right">Runs</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {visible.map((group) => (
+            <Fragment key={group.provider}>
+              {group.subtotal && (
+                <TableRow className="bg-muted/30 font-medium">
+                  <TableCell>{group.provider}</TableCell>
+                  <TableCell className="text-muted-foreground">All models</TableCell>
+                  <CostBreakdownCells row={group.subtotal} />
+                </TableRow>
+              )}
+              {group.models.map((row) => (
+                <TableRow key={row.model}>
+                  <TableCell className="text-muted-foreground">{group.provider}</TableCell>
+                  <TableCell className="font-mono text-xs">{row.model}</TableCell>
+                  <CostBreakdownCells row={row} />
+                </TableRow>
+              ))}
+            </Fragment>
+          ))}
+          {showFolded && foldedModels && (
+            <TableRow>
+              <TableCell className="text-muted-foreground">Other</TableCell>
+              <TableCell className="text-muted-foreground">Other models</TableCell>
+              <CostBreakdownCells row={foldedModels} />
+            </TableRow>
+          )}
+          {showFolded && foldedProviders && (
+            <TableRow className="font-medium">
+              <TableCell className="text-muted-foreground">Other providers</TableCell>
+              <TableCell className="text-muted-foreground">All models</TableCell>
+              <CostBreakdownCells row={foldedProviders} />
+            </TableRow>
+          )}
+        </TableBody>
+      </Table>
+    </ChartCard>
+  )
+}
+
+function CostBreakdownCells({ row }: { row: CostProviderBreakdown }) {
+  return (
+    <>
+      <TableCell className="text-right font-mono tabular-nums">{(row.approximateCostUsd ?? 0) > 0 ? "~" : ""}{usd.format(row.costUsd)}</TableCell>
+      <TableCell className="text-right font-mono tabular-nums">{compactNumber.format(row.totalTokens)}</TableCell>
+      <TableCell className="text-right font-mono tabular-nums">{row.runCount}</TableCell>
+    </>
+  )
 }
 const leadTimeSplit = [{ key: "factory", label: "Factory (first run → PR open)", short: "Factory", color: "var(--chart-1)" }, { key: "awaiting", label: "Awaiting merge", short: "Awaiting merge", color: "var(--chart-3)" }] as const
 function LeadTimeSplitLegend() { return <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">{leadTimeSplit.map((segment) => <span key={segment.key} className="flex items-center gap-1.5"><span className="size-2 shrink-0 rounded-[2px]" style={{ backgroundColor: segment.color }} />{segment.label}</span>)}</div> }
