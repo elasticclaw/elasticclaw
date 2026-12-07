@@ -916,6 +916,12 @@ func (s *Server) handleClawLLMLimit(w http.ResponseWriter, r *http.Request, claw
 				payload["regain_at"] = record.RegainAt.Format(time.RFC3339)
 			}
 		}
+		s.mu.RLock()
+		cfg := s.hubCfg
+		s.mu.RUnlock()
+		if limitedProviders := s.clawLimitedProviders(cfg, s.llmUsageLimitRecords(), keyID, s.clawLLMProviders(clawID)); len(limitedProviders) > 0 {
+			payload["limited_providers"] = limitedProviders
+		}
 		jsonOK(w, payload)
 	case http.MethodDelete:
 		keyID, _ := s.resolveClawLLMKey(clawID)
