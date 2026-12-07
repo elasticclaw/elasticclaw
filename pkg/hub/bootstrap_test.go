@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1827,6 +1828,77 @@ func TestBootstrapScriptGoldenSingleProvider(t *testing.T) {
 				if want := readBootstrapGolden(t, fx.name, field); value != want {
 					t.Errorf("%s differs from golden file %s.%s.golden", field, fx.name, field)
 				}
+			}
+		})
+	}
+}
+
+// ── Multi-provider bootstrap ─────────────────────────────────────────────────
+
+func multiProviderKeys() types.LLMKeysList {
+	return types.LLMKeysList{
+		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+		{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true},
+	}
+}
+
+func TestExtraLLMProviders(t *testing.T) {
+	keys := multiProviderKeys()
+	codexKeys := types.LLMKeysList{
+		{Name: "codex-main", Provider: "codex", AuthProfile: "codex-oauth", Default: true},
+		{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true},
+	}
+	allKeys := append(multiProviderKeys(),
+		&types.LLMKeyConfig{Name: "fireworks-main", Provider: "fireworks", APIKey: "sk-test-fireworks"},
+		&types.LLMKeyConfig{Name: "ollama-local", Provider: "ollama"},
+		&types.LLMKeyConfig{Name: "grok-main", Provider: "grok", APIKey: "sk-test-grok"},
+	)
+	ambiguousOpenAI := types.LLMKeysList{
+		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+		{Name: "openai-a", Provider: "openai", APIKey: "sk-test-a"},
+		{Name: "openai-b", Provider: "openai", APIKey: "sk-test-b"},
+	}
+	noAPIKeyOpenAI := types.LLMKeysList{
+		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+		{Name: "openai-profile", Provider: "openai", AuthProfile: "openai-oauth"},
+	}
+	anthropicOnly := types.LLMKeysList{
+		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+	}
+
+	cases := []struct {
+		name       string
+		keys       types.LLMKeysList
+		providers  []string
+		active     string
+		wantExtras []string
+		wantSeed   bool
+	}{
+		{name: "nil set", keys: keys, active: "anthropic"},
+		{name: "single provider", keys: keys, providers: []string{"anthropic"}, active: "anthropic"},
+		{name: "repeated single provider", keys: keys, providers: []string{"anthropic", "anthropic"}, active: "anthropic"},
+		{name: "single openai set on anthropic key", keys: keys, providers: []string{"openai"}, active: "anthropic"},
+		{name: "single openai set on openai key", keys: keys, providers: []string{"openai"}, active: "openai"},
+		{name: "anthropic active with openai", keys: keys, providers: []string{"anthropic", "openai"}, active: "anthropic", wantExtras: []string{"openai"}, wantSeed: true},
+		{name: "openai active with anthropic", keys: keys, providers: []string{"openai", "anthropic"}, active: "openai", wantExtras: []string{"anthropic"}, wantSeed: true},
+		{name: "codex active with openai shares the runtime", keys: codexKeys, providers: []string{"codex", "openai"}, active: "codex"},
+		{name: "unsupported providers dropped", keys: allKeys, providers: []string{"anthropic", "fireworks", "ollama", "grok"}, active: "anthropic", wantExtras: nil},
+		{name: "order stable and deduplicated", keys: allKeys, providers: []string{"fireworks", "openai", "anthropic", "openai", "anthropic"}, active: "fireworks", wantExtras: []string{"openai", "anthropic"}, wantSeed: true},
+		{name: "openai without key", keys: anthropicOnly, providers: []string{"anthropic", "openai"}, active: "anthropic"},
+		{name: "openai ambiguous", keys: ambiguousOpenAI, providers: []string{"anthropic", "openai"}, active: "anthropic"},
+		{name: "openai without api key", keys: noAPIKeyOpenAI, providers: []string{"anthropic", "openai"}, active: "anthropic"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			extras := extraLLMProviders(tc.keys, tc.providers, tc.active)
+			if !slices.Equal(extras, tc.wantExtras) {
+				t.Fatalf("extraLLMProviders = %q, want %q", extras, tc.wantExtras)
+			}
+			if distinctProviderCount(tc.providers) <= 1 && extras != nil {
+				t.Fatalf("extraLLMProviders = %#v, want nil for a single-provider set", extras)
+			}
+			if seed := seedOpenAIWildcard(tc.providers, tc.active, extras); seed != tc.wantSeed {
+				t.Fatalf("seedOpenAIWildcard = %v, want %v", seed, tc.wantSeed)
 			}
 		})
 	}

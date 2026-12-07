@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -108,6 +109,63 @@ func resolveActiveProvider(keys []*types.LLMKeyConfig, selectedKeyName string) s
 		return key.Provider
 	}
 	return ""
+}
+
+// distinctProviderCount returns how many distinct names providers holds.
+func distinctProviderCount(providers []string) int {
+	n := 0
+	for i, p := range providers {
+		if !slices.Contains(providers[:i], p) {
+			n++
+		}
+	}
+	return n
+}
+
+// openClawExtraAPIKeyProfiles is the closed table of providers a
+// multi-provider claw can register as extras in Stage A, with the auth
+// profile id their extra auth block writes.
+var openClawExtraAPIKeyProfiles = map[string]string{
+	"anthropic": "anthropic:default",
+	"openai":    "openai:default",
+}
+
+// extraLLMProviders returns the providers of a multi-provider claw that get
+// an extra OpenClaw auth block next to the active (initial) provider. It is
+// nil when providers has at most one distinct entry, so single-provider and
+// NULL claws keep today's bootstrap. Otherwise it keeps, in input order and
+// without duplicates, each provider that differs from active also after
+// canonicalization (codex and openai share a runtime), is anthropic or openai
+// (the Stage A registration scope) and has a usable P2 key (providerKey).
+func extraLLMProviders(keys []*types.LLMKeyConfig, providers []string, active string) []string {
+	if distinctProviderCount(providers) <= 1 {
+		return nil
+	}
+	var extras []string
+	for _, p := range providers {
+		if p == active || canonicalModelProvider(p) == canonicalModelProvider(active) || slices.Contains(extras, p) {
+			continue
+		}
+		if _, ok := openClawExtraAPIKeyProfiles[p]; !ok {
+			continue
+		}
+		if _, status := providerKey(keys, p); status != providerKeyOK {
+			continue
+		}
+		extras = append(extras, p)
+	}
+	return extras
+}
+
+// seedOpenAIWildcard reports whether a multi-provider claw needs the
+// agents.defaults.models["openai/*"] OpenClaw-runtime entry: openai is in the
+// set and is either the active provider or an extra. A codex active key never
+// seeds it because extraLLMProviders filters openai out next to codex.
+func seedOpenAIWildcard(providers []string, active string, extras []string) bool {
+	if distinctProviderCount(providers) <= 1 || !slices.Contains(providers, "openai") {
+		return false
+	}
+	return active == "openai" || slices.Contains(extras, "openai")
 }
 
 // buildOpenClawProviderConfig returns a python snippet that patches
