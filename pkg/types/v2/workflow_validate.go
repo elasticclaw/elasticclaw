@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/elasticclaw/elasticclaw/pkg/types"
 	"github.com/robfig/cron/v3"
 	"gopkg.in/yaml.v3"
 )
@@ -127,6 +128,14 @@ func ValidateWorkflow(wf *Workflow) (*ResolvedWorkflow, error) {
 		}
 		if err := validateNoTranscriptFacts(fmt.Sprintf("states.%s.invariant", name), st.Invariant); err != nil {
 			return nil, fmt.Errorf("workflow %q: %w", wf.Name, err)
+		}
+		if st.Model != nil {
+			if st.Terminal {
+				return nil, fmt.Errorf("workflow %q: states.%s.model %q: model is not allowed on terminal stages", wf.Name, name, *st.Model)
+			}
+			if _, err := types.ParseStageModel(*st.Model); err != nil {
+				return nil, fmt.Errorf("workflow %q: states.%s.model %q: %w", wf.Name, name, *st.Model, err)
+			}
 		}
 	}
 
