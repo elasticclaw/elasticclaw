@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +13,47 @@ import (
 )
 
 var unmatchedUsagePriceModels sync.Map
+
+const (
+	taskRunUsageUnknownLabel      = "unknown"
+	taskRunUsageProviderMaxLength = 32
+	taskRunUsageModelMaxLength    = 128
+)
+
+var (
+	taskRunUsageProviderPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	taskRunUsageModelPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$`)
+)
+
+// normalizeTaskRunUsageProvider and normalizeTaskRunUsageModel sanitize the
+// VM-reported (untrusted) provider and model before they are stored: values
+// outside the allowed charset or length become "unknown". An empty value means
+// "not reported" and stays empty, so a session keeps its earlier model and the
+// costs API reports it as "unknown".
+func normalizeTaskRunUsageProvider(provider string) string {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		return ""
+	}
+	if len(provider) > taskRunUsageProviderMaxLength {
+		return taskRunUsageUnknownLabel
+	}
+	if provider = strings.ToLower(provider); !taskRunUsageProviderPattern.MatchString(provider) {
+		return taskRunUsageUnknownLabel
+	}
+	return provider
+}
+
+func normalizeTaskRunUsageModel(model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return ""
+	}
+	if len(model) > taskRunUsageModelMaxLength || !taskRunUsageModelPattern.MatchString(model) {
+		return taskRunUsageUnknownLabel
+	}
+	return model
+}
 
 type taskRunUsageSnapshot struct {
 	SessionKey                             string
@@ -28,6 +70,8 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 	if snapshot.SessionKey == "" || (snapshot.InputTokens == nil && snapshot.OutputTokens == nil && snapshot.TotalTokens == nil) {
 		return nil
 	}
+	snapshot.ModelProvider = normalizeTaskRunUsageProvider(snapshot.ModelProvider)
+	snapshot.Model = normalizeTaskRunUsageModel(snapshot.Model)
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
