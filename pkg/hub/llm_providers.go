@@ -73,18 +73,7 @@ func clawLLMProvidersFromRow(cfg *types.HubConfig, raw sql.NullString, llmKey, d
 // the provider of its named key (the hub default key for an empty name), else
 // the provider of its default model, else that of the hub default model.
 func clawLLMKeyProvider(cfg *types.HubConfig, keyID, defaultModel string) string {
-	var provider string
-	if cfg != nil {
-		for _, key := range cfg.LLMKeys {
-			if key == nil {
-				continue
-			}
-			if (keyID != "" && key.Name == keyID) || (keyID == "" && key.Default) {
-				provider = strings.TrimSpace(key.Provider)
-				break
-			}
-		}
-	}
+	provider := llmKeyEntryProvider(cfg, keyID)
 	if provider == "" {
 		provider = providerFromModel(defaultModel)
 	}
@@ -92,6 +81,24 @@ func clawLLMKeyProvider(cfg *types.HubConfig, keyID, defaultModel string) string
 		provider = providerFromModel(cfg.DefaultModel)
 	}
 	return provider
+}
+
+// llmKeyEntryProvider is the provider of the llm_keys entry a claw's key name
+// selects (the first default key for an empty name), or "" when no entry
+// matches.
+func llmKeyEntryProvider(cfg *types.HubConfig, keyID string) string {
+	if cfg == nil {
+		return ""
+	}
+	for _, key := range cfg.LLMKeys {
+		if key == nil {
+			continue
+		}
+		if (keyID != "" && key.Name == keyID) || (keyID == "" && key.Default) {
+			return strings.TrimSpace(key.Provider)
+		}
+	}
+	return ""
 }
 
 // clawLLMProviders returns one claw's provider set as clawLLMProvidersFromRow
