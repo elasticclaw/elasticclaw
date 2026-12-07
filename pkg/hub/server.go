@@ -1655,8 +1655,20 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Everything the per-claw provider fields need is read before the cursor
+	// opens: no query may run while it is open (one connection in tests).
+	s.mu.RLock()
+	cfg := s.hubCfg
+	var accessCfg *types.AccessConfig
+	if cfg.Auth != nil {
+		accessCfg = cfg.Auth.Access
+	}
+	s.mu.RUnlock()
+	ghLogin := githubLoginFromContext(r.Context())
+	limitRecords := s.llmUsageLimitRecords()
+
 	rows, err := s.db.Query(
-		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0) FROM claws WHERE tenant_id = ? AND status != 'deleted' ORDER BY created_at DESC`,
+		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,'') FROM claws WHERE tenant_id = ? AND status != 'deleted' ORDER BY created_at DESC`,
 		tenantID,
 	)
 	if err != nil {
@@ -1666,22 +1678,16 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	// Resolve access config and GitHub login for tag-based filtering
-	s.mu.RLock()
-	var accessCfg *types.AccessConfig
-	if s.hubCfg.Auth != nil {
-		accessCfg = s.hubCfg.Auth.Access
-	}
-	s.mu.RUnlock()
-	ghLogin := githubLoginFromContext(r.Context())
-
 	var out []types.Claw
+	var llmKeys []string // llm_key of out[i], for limited_providers
 	for rows.Next() {
 		var c types.Claw
 		var lastSeen sql.NullTime
 		var tagsJSON string
 		var llmLimitedUntil int64
-		if err := rows.Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil); err != nil {
+		var llmProviders sql.NullString
+		var llmKey, defaultModel string
+		if err := rows.Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel); err != nil {
 			continue
 		}
 		c.LLMLimitedUntil = optionalTime(llmLimitedUntil)
@@ -1711,7 +1717,12 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 		if ghLogin != "" && !canViewClaw(accessCfg, ghLogin, c.Tags) {
 			continue
 		}
+		c.LLMProviders = clawLLMProvidersFromRow(cfg, llmProviders, llmKey, defaultModel)
 		out = append(out, c)
+		llmKeys = append(llmKeys, llmKey)
+	}
+	for i := range out {
+		out[i].LimitedProviders = s.clawLimitedProviders(cfg, limitRecords, llmKeys[i], out[i].LLMProviders)
 	}
 	if out == nil {
 		out = []types.Claw{}
@@ -2225,10 +2236,12 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 	var lastSeen sql.NullTime
 	var tagsJSON string
 	var llmLimitedUntil int64
+	var llmProviders sql.NullString
+	var llmKey, defaultModel string
 	err := s.db.QueryRow(
-		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0) FROM claws WHERE id = ? AND tenant_id = ? AND status != 'deleted'`,
+		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,'') FROM claws WHERE id = ? AND tenant_id = ? AND status != 'deleted'`,
 		clawID, tenantID,
-	).Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil)
+	).Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel)
 	_ = json.Unmarshal([]byte(tagsJSON), &c.Tags)
 	if err == sql.ErrNoRows {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -2245,6 +2258,11 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 	c.TenantID = tenantID
 	c.GitHubIssueURL = githubIssueURL(c.GitHubIssueID)
 	c.LLMLimitedUntil = optionalTime(llmLimitedUntil)
+	s.mu.RLock()
+	cfg := s.hubCfg
+	s.mu.RUnlock()
+	c.LLMProviders = clawLLMProvidersFromRow(cfg, llmProviders, llmKey, defaultModel)
+	c.LimitedProviders = s.clawLimitedProviders(cfg, s.llmUsageLimitRecords(), llmKey, c.LLMProviders)
 	if lastSeen.Valid {
 		c.LastSeen = lastSeen.Time
 	}
