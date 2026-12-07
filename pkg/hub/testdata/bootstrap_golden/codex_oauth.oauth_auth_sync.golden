@@ -1,0 +1,27 @@
+set -euo pipefail
+node <<'NODE'
+const fs = require('fs');
+const path = require('path');
+
+const authPath = path.join(process.env.HOME, '.codex', 'auth.json');
+const auth = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+const tokens = auth && typeof auth === 'object' ? auth.tokens : null;
+if (!tokens || typeof tokens.access_token !== 'string' || !tokens.access_token ||
+    typeof tokens.refresh_token !== 'string' || !tokens.refresh_token) {
+  throw new Error('restored Codex OAuth credential is missing access or refresh token');
+}
+NODE
+openclaw models auth list --provider openai --json | node -e '
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+  const result = JSON.parse(input);
+  if (!Array.isArray(result.profiles) || !result.profiles.some((profile) =>
+    profile.id === "openai:default" && profile.type === "oauth"
+  )) {
+    throw new Error("OpenClaw did not discover the restored Codex OAuth profile");
+  }
+});
+'
+openclaw config set 'auth.profiles["openai:default"]' '{"provider":"openai","mode":"oauth"}' --strict-json >/dev/null

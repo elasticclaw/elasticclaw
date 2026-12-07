@@ -1689,6 +1689,149 @@ bash /bootstrap.sh 2>&1
 	}
 }
 
+// ── Single-provider golden files ─────────────────────────────────────────────
+
+// bootstrapGoldenFixture is a single-provider claw whose OpenClaw bootstrap
+// output was captured in testdata/bootstrap_golden at the anchor sha, before
+// multi-provider support existed. providers lists the stored provider sets
+// that must keep producing exactly that output.
+type bootstrapGoldenFixture struct {
+	name         string
+	keys         types.LLMKeysList
+	keyName      string
+	defaultModel string
+	providers    [][]string
+}
+
+func bootstrapGoldenFixtures() []bootstrapGoldenFixture {
+	return []bootstrapGoldenFixture{
+		{
+			name:         "anthropic",
+			keys:         types.LLMKeysList{{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true}},
+			keyName:      "anthropic-main",
+			defaultModel: "anthropic/claude-sonnet-4-6",
+			providers:    [][]string{nil, {"anthropic"}, {"anthropic", "anthropic"}},
+		},
+		{
+			name: "anthropic_with_openai_key",
+			keys: types.LLMKeysList{
+				{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+				{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true},
+			},
+			keyName:      "",
+			defaultModel: "anthropic/claude-sonnet-4-6",
+			providers:    [][]string{nil, {"anthropic"}, {"anthropic", "anthropic"}},
+		},
+		{
+			name:         "openai",
+			keys:         types.LLMKeysList{{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true}},
+			keyName:      "openai-main",
+			defaultModel: "openai/gpt-5.5",
+			providers:    [][]string{nil, {"openai"}, {"openai", "openai"}},
+		},
+		{
+			name: "codex_oauth",
+			keys: types.LLMKeysList{
+				{Name: "codex-main", Provider: "codex", AuthProfile: "codex-oauth", Default: true},
+				{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai"},
+			},
+			keyName:      "codex-main",
+			defaultModel: defaultCodexModel,
+			providers:    [][]string{nil, {"codex"}, {"codex", "codex"}, {"codex", "openai"}},
+		},
+		{
+			name:         "grok",
+			keys:         types.LLMKeysList{{Name: "grok-main", Provider: "grok", APIKey: "sk-test-grok", Default: true}},
+			keyName:      "grok-main",
+			defaultModel: "grok/grok-4",
+			providers:    [][]string{nil, {"grok"}, {"grok", "grok"}},
+		},
+		{
+			name:         "grok_oauth",
+			keys:         types.LLMKeysList{{Name: "grok-oauth", Provider: "grok", AuthProfile: "grok-oauth", Default: true}},
+			keyName:      "grok-oauth",
+			defaultModel: "grok/grok-4",
+			providers:    [][]string{nil, {"grok"}, {"grok", "grok"}},
+		},
+		{
+			name:         "fireworks",
+			keys:         types.LLMKeysList{{Name: "fireworks-main", Provider: "fireworks", APIKey: "sk-test-fireworks", Default: true}},
+			keyName:      "fireworks-main",
+			defaultModel: "fireworks/accounts/fireworks/models/kimi-k2p7-code",
+			providers:    [][]string{nil, {"fireworks"}, {"fireworks", "fireworks"}},
+		},
+		{
+			name:         "ollama",
+			keys:         types.LLMKeysList{{Name: "ollama-local", Provider: "ollama", Default: true, DefaultModel: "ollama/qwen2.5-coder:1.5b"}},
+			keyName:      "ollama-local",
+			defaultModel: "ollama/qwen2.5-coder:1.5b",
+			providers:    [][]string{nil, {"ollama"}, {"ollama", "ollama"}},
+		},
+		{
+			// A template openai/... model on an Anthropic default key stores
+			// ["openai"]; a one-element set never changes bootstrap.
+			name: "mismatch_openai_model_on_anthropic_key",
+			keys: types.LLMKeysList{
+				{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+				{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true},
+			},
+			keyName:      "anthropic-main",
+			defaultModel: "openai/gpt-5.5",
+			providers:    [][]string{{"openai"}},
+		},
+	}
+}
+
+// bootstrapGoldenScript renders the replicated bootstrap script for the
+// golden files from baseParams and the OpenClaw LLM fields.
+func bootstrapGoldenScript(defaultModel, provider, providerConfig, apiKeyAuthSync, oauthAuthSync, onboardFlags string) string {
+	p := baseParams()
+	p.DefaultModel = defaultModel
+	p.LLMProvider = provider
+	p.ProviderConfig = providerConfig
+	p.APIKeyAuthSync = apiKeyAuthSync
+	p.OAuthAuthSync = oauthAuthSync
+	p.OnboardFlags = onboardFlags
+	return GenerateReplicatedBootstrapScript(p)
+}
+
+func readBootstrapGolden(t *testing.T, fixture, field string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("testdata", "bootstrap_golden", fixture+"."+field+".golden"))
+	if err != nil {
+		t.Fatalf("read golden %s.%s: %v", fixture, field, err)
+	}
+	return string(data)
+}
+
+// TestBootstrapScriptGoldenSingleProvider pins today's OpenClaw LLM builders and
+// the replicated bootstrap script to the output captured at the anchor sha, so
+// an accidental edit of an existing builder is caught (FR5, AC3).
+func TestBootstrapScriptGoldenSingleProvider(t *testing.T) {
+	for _, fx := range bootstrapGoldenFixtures() {
+		t.Run(fx.name, func(t *testing.T) {
+			provider := resolveActiveProvider(fx.keys, fx.keyName)
+			providerConfig := buildOpenClawProviderConfig(fx.keys, fx.keyName)
+			apiKeyAuthSync := buildOpenClawAPIKeyAuthSyncShell(fx.keys, fx.keyName)
+			oauthAuthSync := buildOpenClawOAuthAuthSyncShell(fx.keys, fx.keyName)
+			onboardFlags := buildOnboardFlags(fx.keys, fx.keyName, fx.defaultModel)
+			got := map[string]string{
+				"provider":          provider,
+				"provider_config":   providerConfig,
+				"api_key_auth_sync": apiKeyAuthSync,
+				"oauth_auth_sync":   oauthAuthSync,
+				"onboard_flags":     onboardFlags,
+				"script":            bootstrapGoldenScript(fx.defaultModel, provider, providerConfig, apiKeyAuthSync, oauthAuthSync, onboardFlags),
+			}
+			for field, value := range got {
+				if want := readBootstrapGolden(t, fx.name, field); value != want {
+					t.Errorf("%s differs from golden file %s.%s.golden", field, fx.name, field)
+				}
+			}
+		})
+	}
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 func assertContains(t *testing.T, s, substr, desc string) {
