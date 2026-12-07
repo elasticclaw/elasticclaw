@@ -168,6 +168,40 @@ func seedOpenAIWildcard(providers []string, active string, extras []string) bool
 	return active == "openai" || slices.Contains(extras, "openai")
 }
 
+// buildOpenClawExtraProviderConfig returns a python snippet that registers
+// every openai/* model on the OpenClaw runtime (without it OpenClaw requires
+// the codex harness for openai/* session models), or "" when seedOpenAI is
+// false. It touches only the openai/* entry, is idempotent and carries no
+// model id, key or workflow text. Anthropic needs no registration.
+func buildOpenClawExtraProviderConfig(seedOpenAI bool) string {
+	if !seedOpenAI {
+		return ""
+	}
+	return `python3 << 'PYEOF'
+import json, os
+path = os.path.expanduser('~/.openclaw/openclaw.json')
+os.makedirs(os.path.dirname(path), exist_ok=True)
+try:
+    with open(path) as f:
+        config = json.load(f)
+except Exception:
+    config = {}
+agent_defaults = config.setdefault('agents', {}).setdefault('defaults', {})
+agent_models = agent_defaults.get('models')
+if not isinstance(agent_models, dict):
+    agent_models = {}
+    agent_defaults['models'] = agent_models
+entry = agent_models.get('openai/*')
+if not isinstance(entry, dict):
+    entry = {}
+    agent_models['openai/*'] = entry
+entry['agentRuntime'] = {'id': 'openclaw'}
+with open(path, 'w') as f:
+    json.dump(config, f, indent=2)
+print('OpenClaw extra providers registered: openai')
+PYEOF`
+}
+
 // buildOpenClawProviderConfig returns a python snippet that patches
 // ~/.openclaw/openclaw.json with the agent default and gateway settings.
 // Credentials are synced separately; see buildOpenClawAPIKeyAuthSyncShell.

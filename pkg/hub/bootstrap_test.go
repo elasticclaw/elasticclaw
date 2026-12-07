@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -1902,6 +1903,102 @@ func TestExtraLLMProviders(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildOpenClawExtraProviderConfigRegistersOpenAIWildcard(t *testing.T) {
+	if got := buildOpenClawExtraProviderConfig(false); got != "" {
+		t.Fatalf("expected no snippet without openai, got %q", got)
+	}
+	snippet := buildOpenClawExtraProviderConfig(true)
+	for _, secret := range []string{"sk-test", "anthropic-main", "openai-main", "gpt-", "claude-"} {
+		assertNotContains(t, snippet, secret, "no model id, key name or key value")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not in PATH")
+	}
+
+	wildcard := map[string]any{"agentRuntime": map[string]any{"id": "openclaw"}}
+	run := func(t *testing.T, home string) []byte {
+		t.Helper()
+		cmd := exec.Command("bash", "-c", snippet)
+		cmd.Env = append(os.Environ(), "HOME="+home)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("run extra provider config: %v\n%s", err, out)
+		}
+		data, err := os.ReadFile(filepath.Join(home, ".openclaw", "openclaw.json"))
+		if err != nil {
+			t.Fatalf("read openclaw.json: %v", err)
+		}
+		return data
+	}
+	runWith := func(t *testing.T, initial map[string]any) map[string]any {
+		t.Helper()
+		home := t.TempDir()
+		if initial != nil {
+			if err := os.MkdirAll(filepath.Join(home, ".openclaw"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			data, _ := json.Marshal(initial)
+			if err := os.WriteFile(filepath.Join(home, ".openclaw", "openclaw.json"), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var got map[string]any
+		if err := json.Unmarshal(run(t, home), &got); err != nil {
+			t.Fatalf("parse openclaw.json: %v", err)
+		}
+		return got
+	}
+	defaultsOf := func(config map[string]any) map[string]any {
+		return config["agents"].(map[string]any)["defaults"].(map[string]any)
+	}
+
+	t.Run("anthropic initial keeps other entries", func(t *testing.T) {
+		got := runWith(t, map[string]any{"agents": map[string]any{"defaults": map[string]any{
+			"model":  "anthropic/claude-sonnet-4-6",
+			"models": map[string]any{"anthropic/claude-opus-5": map[string]any{}},
+		}}})
+		defaults := defaultsOf(got)
+		want := map[string]any{"anthropic/claude-opus-5": map[string]any{}, "openai/*": wildcard}
+		if !reflect.DeepEqual(defaults["models"], want) {
+			t.Fatalf("models = %#v, want %#v", defaults["models"], want)
+		}
+		if defaults["model"] != "anthropic/claude-sonnet-4-6" {
+			t.Fatalf("default model changed: %v", defaults["model"])
+		}
+	})
+	t.Run("openai initial keeps its default entry", func(t *testing.T) {
+		own := map[string]any{"agentRuntime": map[string]any{"id": "openclaw"}}
+		got := runWith(t, map[string]any{"agents": map[string]any{"defaults": map[string]any{
+			"model":  "openai/gpt-5.5",
+			"models": map[string]any{"openai/gpt-5.5": own},
+		}}})
+		want := map[string]any{"openai/gpt-5.5": own, "openai/*": wildcard}
+		if models := defaultsOf(got)["models"]; !reflect.DeepEqual(models, want) {
+			t.Fatalf("models = %#v, want %#v", models, want)
+		}
+	})
+	t.Run("no file creates only the wildcard", func(t *testing.T) {
+		got := runWith(t, nil)
+		want := map[string]any{"agents": map[string]any{"defaults": map[string]any{"models": map[string]any{"openai/*": wildcard}}}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("config = %#v, want %#v", got, want)
+		}
+	})
+	t.Run("models not a dict is replaced", func(t *testing.T) {
+		got := runWith(t, map[string]any{"agents": map[string]any{"defaults": map[string]any{"models": []any{"x"}}}})
+		want := map[string]any{"openai/*": wildcard}
+		if models := defaultsOf(got)["models"]; !reflect.DeepEqual(models, want) {
+			t.Fatalf("models = %#v, want %#v", models, want)
+		}
+	})
+	t.Run("rerun is idempotent", func(t *testing.T) {
+		home := t.TempDir()
+		first := run(t, home)
+		if second := run(t, home); string(second) != string(first) {
+			t.Fatalf("second run changed openclaw.json:\n%s\n---\n%s", first, second)
+		}
+	})
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
