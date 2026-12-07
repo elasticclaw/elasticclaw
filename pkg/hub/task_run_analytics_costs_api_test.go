@@ -2,7 +2,11 @@ package hub
 
 import (
 	"database/sql"
+	"encoding/json"
+	"fmt"
+	"math"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +34,26 @@ func TestTaskRunAnalyticsCostsAggregatesFiltersAndTenantScope(t *testing.T) {
 	}
 	if len(response.DailySeries) != 31 || response.DailySeries[0].Date != "2026-06-15" || response.DailySeries[0].CostUsd != 0 || response.DailySeries[30].CostUsd != 10 {
 		t.Fatalf("unexpected daily series: %#v", response.DailySeries)
+	}
+
+	// The provider breakdown reads run-scoped usage: runs outside the
+	// workspace/model filters and other tenants' runs must not be counted.
+	insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", "eng-gpt-5", "eng", "gpt-5", now)
+	insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", "other-workspace", "other", "gpt-5", now)
+	insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", "other-model", "eng", "claude-sonnet-4-6", now)
+	insertTaskRunAnalyticsCostRun(t, db, "other-tenant-id", "other-tenant", "eng", "gpt-5", now)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "eng-gpt-5", "s1", "openai", "gpt-5", now, 10, 100)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "other-workspace", "s1", "anthropic", "claude-sonnet-4-6", now, 20, 200)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "other-model", "s1", "anthropic", "claude-sonnet-4-6", now, 30, 300)
+	seedTaskRunAnalyticsProviderUsage(t, db, "other-tenant-id", "other-tenant", "s1", "openai", "gpt-5", now, 1000, 10000)
+	response, err = s.readTaskRunAnalyticsCostsWithOptions(taskRunAnalyticsFilters{TenantID: "test-tenant-id", Workspace: []string{"eng"}, Model: []string{"gpt-5"}}, now, 30, "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantProviders := []taskRunAnalyticsProviderCost{{Provider: "openai", CostUsd: 10, TotalTokens: 100, RunCount: 1}}
+	wantModels := []taskRunAnalyticsProviderModelCost{{Provider: "openai", Model: "gpt-5", CostUsd: 10, TotalTokens: 100, RunCount: 1}}
+	if !reflect.DeepEqual(response.ByProvider, wantProviders) || !reflect.DeepEqual(response.ByModel, wantModels) {
+		t.Fatalf("filtered breakdown = %+v / %+v, want only the eng gpt-5 run", response.ByProvider, response.ByModel)
 	}
 }
 
@@ -365,5 +389,252 @@ func TestTaskRunAnalyticsCostsApproximateLedger(t *testing.T) {
 	}
 	if modelApprox != response.ApproximateCostUsd {
 		t.Fatalf("model total = %v", modelApprox)
+	}
+}
+
+func insertTaskRunAnalyticsCostRun(t *testing.T, db *sql.DB, tenant, runID, workspace, model string, startedAt time.Time) {
+	t.Helper()
+	insertTaskRunAnalyticsAPIRun(t, db, apiRunFixture{RunID: runID, AttemptID: runID + "-attempt", ClawID: runID + "-claw", TenantID: tenant, OwnerType: taskRunOwnerFactory, Workspace: workspace, Factory: "factory", Model: model, StartedAt: startedAt.UnixMilli()})
+}
+
+func seedTaskRunAnalyticsProviderUsage(t *testing.T, db *sql.DB, tenant, runID, sessionKey, provider, model string, day time.Time, cost float64, tokens int64) {
+	t.Helper()
+	_, err := db.Exec(`INSERT INTO task_run_usage(id, tenant_id, run_id, session_key, model, model_provider, committed_total_tokens, committed_cost_usd, usage_day, first_seen_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`, "usage-"+runID+"-"+sessionKey, tenant, runID, sessionKey, model, provider, tokens, cost, day.UTC().Format("2006-01-02"), day.UnixMilli(), day.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func decodeTaskRunAnalyticsCostsFields(t *testing.T, s *Server, path, token string) map[string]json.RawMessage {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	decodeTaskRunAnalyticsAPI(t, requestTaskRunAnalyticsAPI(t, s, http.MethodGet, path, token), &fields)
+	return fields
+}
+
+func TestTaskRunAnalyticsCostsByProviderAndModel(t *testing.T) {
+	s, db := newTaskRunAnalyticsAPITestServer(t)
+	now := time.Date(2026, time.July, 15, 12, 0, 0, 0, time.UTC)
+	for _, runID := range []string{"anthropic-1", "anthropic-2", "openai-1", "unreported-1"} {
+		insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", runID, "eng", "", now)
+	}
+	// Two sessions of one run on the same model must count that run once.
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "anthropic-1", "s1", "anthropic", "claude-sonnet-4-6", now, 3, 30)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "anthropic-1", "s2", "anthropic", "claude-sonnet-4-6", now, 2, 20)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "anthropic-2", "s1", "anthropic", "claude-sonnet-4-6", now, 4, 40)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "openai-1", "s1", "openai", "gpt-5.5", now, 6, 60)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "unreported-1", "s1", "", "", now, 1, 10)
+
+	response, err := s.readTaskRunAnalyticsCostsWithOptions(taskRunAnalyticsFilters{TenantID: "test-tenant-id"}, now, 30, "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantProviders := []taskRunAnalyticsProviderCost{
+		{Provider: "anthropic", CostUsd: 9, TotalTokens: 90, RunCount: 2},
+		{Provider: "openai", CostUsd: 6, TotalTokens: 60, RunCount: 1},
+		{Provider: "unknown", CostUsd: 1, TotalTokens: 10, RunCount: 1},
+	}
+	if !reflect.DeepEqual(response.ByProvider, wantProviders) {
+		t.Fatalf("byProvider = %+v, want %+v", response.ByProvider, wantProviders)
+	}
+	wantModels := []taskRunAnalyticsProviderModelCost{
+		{Provider: "anthropic", Model: "claude-sonnet-4-6", CostUsd: 9, TotalTokens: 90, RunCount: 2},
+		{Provider: "openai", Model: "gpt-5.5", CostUsd: 6, TotalTokens: 60, RunCount: 1},
+		{Provider: "unknown", Model: "unknown", CostUsd: 1, TotalTokens: 10, RunCount: 1},
+	}
+	if !reflect.DeepEqual(response.ByModel, wantModels) {
+		t.Fatalf("byModel = %+v, want %+v", response.ByModel, wantModels)
+	}
+	var providerCost, seriesCost float64
+	for _, item := range response.ByProvider {
+		providerCost += item.CostUsd
+	}
+	for _, day := range response.DailySeries {
+		seriesCost += day.CostUsd
+	}
+	if providerCost != seriesCost {
+		t.Fatalf("byProvider cost %v != dailySeries cost %v", providerCost, seriesCost)
+	}
+}
+
+func TestTaskRunAnalyticsCostsWithoutGroupByOmitsBreakdown(t *testing.T) {
+	s, db := newTaskRunAnalyticsAPITestServer(t)
+	now := time.Now().UTC()
+	insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", "run-1", "eng", "", now)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "run-1", "s1", "anthropic", "claude-sonnet-4-6", now, 5, 50)
+
+	fields := decodeTaskRunAnalyticsCostsFields(t, s, "/api/analytics/costs", "test-token")
+	for _, key := range []string{"byProvider", "byModel"} {
+		if raw, ok := fields[key]; ok {
+			t.Fatalf("%s present without groupBy: %s", key, raw)
+		}
+	}
+	fields = decodeTaskRunAnalyticsCostsFields(t, s, "/api/analytics/costs?groupBy=model", "test-token")
+	for _, key := range []string{"byProvider", "byModel"} {
+		if _, ok := fields[key]; !ok {
+			t.Fatalf("%s missing for groupBy=model: %v", key, fields)
+		}
+	}
+}
+
+func TestTaskRunAnalyticsCostsLedgerScopeOmitsProvider(t *testing.T) {
+	s, db := newTaskRunAnalyticsAPITestServer(t)
+	now := time.Now().UTC()
+	insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", "run-1", "eng", "", now)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "run-1", "s1", "anthropic", "claude-sonnet-4-6", now, 5, 50)
+	seedTaskRunAnalyticsUsage(t, db, "test-tenant-id", now, "eng", "claude-sonnet-4-6", 12.5, 125)
+
+	fields := decodeTaskRunAnalyticsCostsFields(t, s, "/api/analytics/costs?scope=ledger&groupBy=model", "test-token")
+	for _, key := range []string{"byProvider", "byModel"} {
+		if raw, ok := fields[key]; ok {
+			t.Fatalf("%s present in ledger scope: %s", key, raw)
+		}
+	}
+	var grouped, plain taskRunAnalyticsCostsResponse
+	decodeTaskRunAnalyticsAPI(t, requestTaskRunAnalyticsAPI(t, s, http.MethodGet, "/api/analytics/costs?scope=ledger&groupBy=model", "test-token"), &grouped)
+	decodeTaskRunAnalyticsAPI(t, requestTaskRunAnalyticsAPI(t, s, http.MethodGet, "/api/analytics/costs?scope=ledger", "test-token"), &plain)
+	if grouped.Today.CostUsd != 12.5 || grouped.Today.TotalTokens != 125 {
+		t.Fatalf("ledger today = %+v, want the usage_daily total", grouped.Today)
+	}
+	if !reflect.DeepEqual(grouped.Today, plain.Today) || !reflect.DeepEqual(grouped.Week, plain.Week) || !reflect.DeepEqual(grouped.Month, plain.Month) || !reflect.DeepEqual(grouped.DailySeries, plain.DailySeries) {
+		t.Fatalf("groupBy=model changed ledger totals: grouped=%+v plain=%+v", grouped, plain)
+	}
+}
+
+func TestTaskRunAnalyticsCostsByProviderApproximate(t *testing.T) {
+	s, db := newTaskRunAnalyticsAPITestServer(t)
+	now := time.Date(2026, time.July, 15, 12, 0, 0, 0, time.UTC)
+	insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", "anthropic-run", "eng", "", now)
+	insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", "openai-run", "eng", "", now)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "anthropic-run", "approx", "anthropic", "claude-sonnet-4-6", now, 4, 40)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "anthropic-run", "exact", "anthropic", "claude-opus-4-6", now, 6, 60)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "openai-run", "exact", "openai", "gpt-5.5", now, 5, 50)
+	if _, err := db.Exec(`UPDATE task_run_usage SET cost_approximate=1 WHERE session_key='approx'`); err != nil {
+		t.Fatal(err)
+	}
+
+	response, err := s.readTaskRunAnalyticsCostsWithOptions(taskRunAnalyticsFilters{TenantID: "test-tenant-id"}, now, 30, "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantProviders := []taskRunAnalyticsProviderCost{
+		{Provider: "anthropic", CostUsd: 10, ApproximateCostUsd: 4, TotalTokens: 100, RunCount: 1},
+		{Provider: "openai", CostUsd: 5, TotalTokens: 50, RunCount: 1},
+	}
+	if !reflect.DeepEqual(response.ByProvider, wantProviders) {
+		t.Fatalf("byProvider = %+v, want %+v", response.ByProvider, wantProviders)
+	}
+	wantModels := []taskRunAnalyticsProviderModelCost{
+		{Provider: "anthropic", Model: "claude-opus-4-6", CostUsd: 6, TotalTokens: 60, RunCount: 1},
+		{Provider: "openai", Model: "gpt-5.5", CostUsd: 5, TotalTokens: 50, RunCount: 1},
+		{Provider: "anthropic", Model: "claude-sonnet-4-6", CostUsd: 4, ApproximateCostUsd: 4, TotalTokens: 40, RunCount: 1},
+	}
+	if !reflect.DeepEqual(response.ByModel, wantModels) {
+		t.Fatalf("byModel = %+v, want %+v", response.ByModel, wantModels)
+	}
+	if response.ApproximateCostUsd != 4 {
+		t.Fatalf("response approximate = %v, want 4", response.ApproximateCostUsd)
+	}
+}
+
+// Provider and model come from the VM, so each list keeps the 20 costliest
+// rows and folds the rest into one "other" row whose runCount is the number of
+// distinct runs among the folded rows, not the sum of their run counts.
+func TestTaskRunAnalyticsCostsBreakdownFoldsTailIntoOther(t *testing.T) {
+	s, db := newTaskRunAnalyticsAPITestServer(t)
+	now := time.Date(2026, time.July, 15, 12, 0, 0, 0, time.UTC)
+	for _, runID := range []string{"head", "head-2", "tail-1", "tail-2"} {
+		insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", runID, "eng", "", now)
+	}
+	provider := func(i int) string { return fmt.Sprintf("p%02d", i) }
+	model := func(i int) string { return fmt.Sprintf("model-%02d", i) }
+	// p00 is split over two runs; p01..p19 cost 99..81 on run "head".
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "head", "s00", provider(0), model(0), now, 50, 1)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "head-2", "s00", provider(0), model(0), now, 50, 1)
+	for i := 1; i < 20; i++ {
+		seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "head", fmt.Sprintf("s%02d", i), provider(i), model(i), now, float64(100-i), 1)
+	}
+	// Folded tail: p20 (10) shares run "head"; p21 (9) and p22 (4+4) span
+	// runs "tail-1" and "tail-2". Distinct tail runs = 3; summed run counts = 4.
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "head", "s20", provider(20), model(20), now, 10, 1)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "tail-1", "s21", provider(21), model(21), now, 9, 1)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "tail-1", "s22", provider(22), model(22), now, 4, 1)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "tail-2", "s22", provider(22), model(22), now, 4, 1)
+	if _, err := db.Exec(`UPDATE task_run_usage SET cost_approximate=1 WHERE session_key='s21'`); err != nil {
+		t.Fatal(err)
+	}
+
+	response, err := s.readTaskRunAnalyticsCostsWithOptions(taskRunAnalyticsFilters{TenantID: "test-tenant-id"}, now, 30, "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.ByProvider) != 21 || len(response.ByModel) != 21 {
+		t.Fatalf("breakdown lengths = %d/%d, want 20 rows plus other", len(response.ByProvider), len(response.ByModel))
+	}
+	for i := range 20 {
+		wantRuns := 1
+		if i == 0 {
+			wantRuns = 2
+		}
+		wantProvider := taskRunAnalyticsProviderCost{Provider: provider(i), CostUsd: float64(100 - i), TotalTokens: 1, RunCount: wantRuns}
+		wantModel := taskRunAnalyticsProviderModelCost{Provider: provider(i), Model: model(i), CostUsd: float64(100 - i), TotalTokens: 1, RunCount: wantRuns}
+		if i == 0 {
+			wantProvider.TotalTokens, wantModel.TotalTokens = 2, 2
+		}
+		if response.ByProvider[i] != wantProvider || response.ByModel[i] != wantModel {
+			t.Fatalf("row %d = %+v / %+v, want %+v / %+v", i, response.ByProvider[i], response.ByModel[i], wantProvider, wantModel)
+		}
+	}
+	wantOtherProvider := taskRunAnalyticsProviderCost{Provider: "other", CostUsd: 27, ApproximateCostUsd: 9, TotalTokens: 4, RunCount: 3}
+	if got := response.ByProvider[20]; got != wantOtherProvider {
+		t.Fatalf("other provider = %+v, want %+v", got, wantOtherProvider)
+	}
+	wantOtherModel := taskRunAnalyticsProviderModelCost{Provider: "other", Model: "other", CostUsd: 27, ApproximateCostUsd: 9, TotalTokens: 4, RunCount: 3}
+	if got := response.ByModel[20]; got != wantOtherModel {
+		t.Fatalf("other model = %+v, want %+v", got, wantOtherModel)
+	}
+	var providerCost, seriesCost float64
+	for _, item := range response.ByProvider {
+		providerCost += item.CostUsd
+	}
+	for _, day := range response.DailySeries {
+		seriesCost += day.CostUsd
+	}
+	if math.Abs(providerCost-seriesCost) > 1e-9 {
+		t.Fatalf("byProvider cost %v != dailySeries cost %v", providerCost, seriesCost)
+	}
+}
+
+func TestTaskRunAnalyticsCostsBreakdownTenantIsolation(t *testing.T) {
+	s, db := newTaskRunAnalyticsAPITestServer(t)
+	now := time.Now().UTC()
+	insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", "tenant-a-1", "eng", "", now)
+	insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", "tenant-a-2", "eng", "", now)
+	insertTaskRunAnalyticsCostRun(t, db, "other-tenant-id", "tenant-b-1", "eng", "", now)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "tenant-a-1", "s1", "anthropic", "claude-sonnet-4-6", now, 3, 30)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "tenant-a-2", "s1", "anthropic", "claude-sonnet-4-6", now, 2, 20)
+	seedTaskRunAnalyticsProviderUsage(t, db, "other-tenant-id", "tenant-b-1", "s1", "openai", "gpt-5.5", now, 7, 70)
+
+	for _, tc := range []struct {
+		token         string
+		wantProviders []taskRunAnalyticsProviderCost
+		wantModels    []taskRunAnalyticsProviderModelCost
+	}{
+		{
+			token:         "test-token",
+			wantProviders: []taskRunAnalyticsProviderCost{{Provider: "anthropic", CostUsd: 5, TotalTokens: 50, RunCount: 2}},
+			wantModels:    []taskRunAnalyticsProviderModelCost{{Provider: "anthropic", Model: "claude-sonnet-4-6", CostUsd: 5, TotalTokens: 50, RunCount: 2}},
+		},
+		{
+			token:         "other-token",
+			wantProviders: []taskRunAnalyticsProviderCost{{Provider: "openai", CostUsd: 7, TotalTokens: 70, RunCount: 1}},
+			wantModels:    []taskRunAnalyticsProviderModelCost{{Provider: "openai", Model: "gpt-5.5", CostUsd: 7, TotalTokens: 70, RunCount: 1}},
+		},
+	} {
+		var response taskRunAnalyticsCostsResponse
+		decodeTaskRunAnalyticsAPI(t, requestTaskRunAnalyticsAPI(t, s, http.MethodGet, "/api/analytics/costs?groupBy=model", tc.token), &response)
+		if !reflect.DeepEqual(response.ByProvider, tc.wantProviders) || !reflect.DeepEqual(response.ByModel, tc.wantModels) {
+			t.Fatalf("%s breakdown = %+v / %+v, want %+v / %+v", tc.token, response.ByProvider, response.ByModel, tc.wantProviders, tc.wantModels)
+		}
 	}
 }
