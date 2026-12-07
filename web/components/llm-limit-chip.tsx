@@ -2,6 +2,7 @@
 
 import { CircleSlash } from "lucide-react"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import type { ClawLimitedProvider } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
 /**
@@ -109,6 +110,69 @@ export function LLMLimitChip({ limitedUntil, className, compact = false }: LLMLi
         automatically at {deadline} ({formatLLMLimitDeadlineUTC(limitedUntil)}),
         and raising the account limit resumes it sooner. Messages you send are
         queued until then.
+      </TooltipContent>
+    </Tooltip>
+  )
+}
+
+// Provider ids come from the hub (types.StageModelProviders); unknown ids are
+// shown as sent.
+const providerLabels = new Map([
+  ["anthropic", "Anthropic"],
+  ["openai", "OpenAI"],
+  ["fireworks", "Fireworks"],
+  ["ollama", "Ollama"],
+  ["grok", "Grok"],
+])
+
+/**
+ * The limits that do not pause the claw: a provider the claw holds whose key is
+ * out of allowance, while the claw runs on another one. The active entry is
+ * already told by LLMLimitChip through llm_limited_until.
+ */
+export function nonPausingLLMLimits(limits?: ClawLimitedProvider[]): ClawLimitedProvider[] {
+  return limits?.filter((limit) => !limit.active) ?? []
+}
+
+interface LLMProviderLimitChipProps {
+  limit: ClawLimitedProvider
+  className?: string
+  /** Shortens the date, as LLMLimitChip does, for the ~170px sidebar row. */
+  compact?: boolean
+}
+
+/**
+ * Muted on purpose: unlike LLMLimitChip this is not why an agent is quiet. It
+ * says that one of the agent's other providers is out of allowance, so an
+ * operator is not surprised when a stage that would use it cannot.
+ */
+export function LLMProviderLimitChip({ limit, className, compact = false }: LLMProviderLimitChipProps) {
+  const name = providerLabels.get(limit.provider) ?? limit.provider
+  const until = limit.retry_at ? ` until ${compact ? shortDeadline(limit.retry_at) : formatLLMLimitDeadline(limit.retry_at)}` : ""
+  const label = `${name} out of allowance${until} · not in use`
+  const reason = limit.reason === "credit_balance" ? "has no credit balance left" : "reports no allowance left"
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span
+          aria-label={`${name} out of allowance${until}; this agent is not using it, so it is not paused`}
+          className={cn(
+            "inline-flex h-6 max-w-full items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-muted/50 px-2 text-[11px] font-medium text-muted-foreground",
+            className
+          )}
+        >
+          <CircleSlash className="size-3 shrink-0" />
+          <span className="truncate">{label}</span>
+        </span>
+      </TooltipTrigger>
+      <TooltipContent side="bottom" className="max-w-72 text-left">
+        This agent can use {name}, but the {name} key {reason}
+        {limit.retry_at
+          ? ` until ${formatLLMLimitDeadline(limit.retry_at)} (${formatLLMLimitDeadlineUTC(limit.retry_at)})`
+          : ""}
+        . The agent is running on another provider right now, so it is not
+        paused and keeps working.
       </TooltipContent>
     </Tooltip>
   )

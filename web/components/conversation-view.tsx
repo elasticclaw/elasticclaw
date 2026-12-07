@@ -77,7 +77,7 @@ import { CardAction } from "@/components/ds/card-action"
 import { ClawTitle } from "@/components/claw-title"
 import { windowMessagesByDurableCount } from "@/lib/messages"
 import { DependencyDowntimeBanner } from "@/components/dependency-downtime-banner"
-import { LLMLimitChip } from "@/components/llm-limit-chip"
+import { LLMLimitChip, LLMProviderLimitChip, nonPausingLLMLimits } from "@/components/llm-limit-chip"
 import { ApiLimitBanner } from "@/components/api-limit-banner"
 import type { TypewriterState } from "@/hooks/use-typewriter"
 import { extractQuestion, isWaitingOnYou } from "@/lib/waiting-on-you"
@@ -745,6 +745,7 @@ const ClawBoardCard = memo(function ClawBoardCard({
     setCopied(true)
     window.setTimeout(() => setCopied(false), 1400)
   }, [claw, messages, streamingBuffer?.text])
+  const nonPausingLimits = nonPausingLLMLimits(claw.limited_providers)
   
   return (
     <>
@@ -814,6 +815,13 @@ const ClawBoardCard = memo(function ClawBoardCard({
                 {claw.llm_limited_until && (
                   <div className="mt-1.5 flex min-w-0">
                     <LLMLimitChip limitedUntil={claw.llm_limited_until} className="max-w-full" />
+                  </div>
+                )}
+                {nonPausingLimits.length > 0 && (
+                  <div className="mt-1.5 flex min-w-0 flex-wrap gap-1.5">
+                    {nonPausingLimits.map((limit) => (
+                      <LLMProviderLimitChip key={limit.provider} limit={limit} className="max-w-full" />
+                    ))}
                   </div>
                 )}
               </div>

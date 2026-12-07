@@ -6,7 +6,7 @@ import { COLOR_CLASSES } from "@/lib/mappers"
 import { Loader2, Pin, AlertCircle, Bot } from "lucide-react"
 import { BootstrapProgress } from "@/components/bootstrap-progress"
 import { ClawTitle } from "@/components/claw-title"
-import { LLMLimitChip } from "@/components/llm-limit-chip"
+import { LLMLimitChip, LLMProviderLimitChip, nonPausingLLMLimits } from "@/components/llm-limit-chip"
 import { useNowMinuteTick } from "@/hooks/use-now"
 import { memo } from "react"
 
@@ -88,6 +88,7 @@ function rowAge(claw: Claw, now: number) {
 export const ClawCard = memo(function ClawCard({ claw, isSelected, onClick, onTogglePin, showPinButton = true, activityLine, subagentLine, stateChip }: ClawCardProps) {
   const now = useNowMinuteTick(Boolean(claw.last_seen))
   const hasUnread = claw.unreadCount > 0
+  const nonPausingLimits = nonPausingLLMLimits(claw.limited_providers)
   const railStyle = claw.llm_limited_until
     ? { borderLeftColor: "var(--status-idle)" }
     : claw.isStreaming
@@ -179,6 +180,13 @@ export const ClawCard = memo(function ClawCard({ claw, isSelected, onClick, onTo
       {claw.llm_limited_until && (
         <div className="mt-[3px] flex min-w-0 pl-5 pr-1">
           <LLMLimitChip limitedUntil={claw.llm_limited_until} compact className="max-w-full" />
+        </div>
+      )}
+      {nonPausingLimits.length > 0 && (
+        <div className="mt-[3px] flex min-w-0 flex-col items-start gap-[3px] pl-5 pr-1">
+          {nonPausingLimits.map((limit) => (
+            <LLMProviderLimitChip key={limit.provider} limit={limit} compact className="max-w-full" />
+          ))}
         </div>
       )}
       {subagentLine && (
