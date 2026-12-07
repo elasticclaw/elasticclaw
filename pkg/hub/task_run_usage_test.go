@@ -226,6 +226,37 @@ func TestTaskRunUsageKeepsLastNonEmptyModel(t *testing.T) {
 	}
 }
 
+// The bridge omits an unreported model and provider: a later heartbeat must
+// keep the session's provider next to its model, or costs show unknown/<model>.
+func TestTaskRunUsageKeepsLastNonEmptyModelProvider(t *testing.T) {
+	s, db, claw := newUsageTestServer(t)
+	defer db.Close()
+	first := usageSnapshot("a", 10, 5, 15, "gpt-5.5")
+	first.ModelProvider = "openai"
+	steps := []struct {
+		name                    string
+		snap                    taskRunUsageSnapshot
+		wantModel, wantProvider string
+	}{
+		{"reported", first, "gpt-5.5", "openai"},
+		{"new run without model or provider", usageSnapshot("a", 20, 8, 28, ""), "gpt-5.5", "openai"},
+		{"cost-only without provider", taskRunUsageSnapshot{SessionKey: "a", InputTokens: ptr(20), OutputTokens: ptr(8), TotalTokens: ptr(28), EstimatedCostUSD: ptr(0.5)}, "gpt-5.5", "openai"},
+		{"new run with new provider", taskRunUsageSnapshot{SessionKey: "a", InputTokens: ptr(30), OutputTokens: ptr(9), TotalTokens: ptr(39), Model: "claude-sonnet-5", ModelProvider: "anthropic"}, "claude-sonnet-5", "anthropic"},
+	}
+	for _, step := range steps {
+		if err := s.recordTaskRunUsage(claw, step.snap); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		var model, provider string
+		if err := db.QueryRow(`SELECT model,model_provider FROM task_run_usage WHERE session_key='a'`).Scan(&model, &provider); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		if model != step.wantModel || provider != step.wantProvider {
+			t.Fatalf("%s: stored %q/%q, want %q/%q", step.name, provider, model, step.wantProvider, step.wantModel)
+		}
+	}
+}
+
 func TestTaskRunUsageAttributesChangedRunToNewModel(t *testing.T) {
 	s, db, claw := newUsageTestServer(t)
 	defer db.Close()
