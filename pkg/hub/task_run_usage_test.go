@@ -399,6 +399,11 @@ func TestNormalizeTaskRunUsageProviderAndModel(t *testing.T) {
 		{"<script>", "unknown"},
 		{"a b", "unknown"},
 		{strings.Repeat("x", 10*1024), "unknown"},
+		// The costs breakdown fold row is "other"; a VM must not forge it.
+		{"other", "unknown"},
+		{"Other", "unknown"},
+		{" OTHER ", "unknown"},
+		{"other-cloud", "other-cloud"},
 	} {
 		if got := normalizeTaskRunUsageProvider(tc.in); got != tc.want {
 			t.Errorf("normalizeTaskRunUsageProvider(%.40q) = %q, want %q", tc.in, got, tc.want)
@@ -418,6 +423,9 @@ func TestNormalizeTaskRunUsageProviderAndModel(t *testing.T) {
 		{"'gpt-5'", "unknown"},
 		{"-gpt-5", "unknown"},
 		{"<script>", "unknown"},
+		{"other", "unknown"},
+		{"OTHER", "unknown"},
+		{"other-model", "other-model"},
 	} {
 		if got := normalizeTaskRunUsageModel(tc.in); got != tc.want {
 			t.Errorf("normalizeTaskRunUsageModel(%.40q) = %q, want %q", tc.in, got, tc.want)
@@ -444,6 +452,7 @@ func TestRecordTaskRunUsageNormalizesForgedProviderAndModel(t *testing.T) {
 		{"model-space", "anthropic", "claude sonnet", "anthropic", "unknown"},
 		{"model-quote", "anthropic", `claude"sonnet`, "anthropic", "unknown"},
 		{"model-long", "anthropic", strings.Repeat("m", 129), "anthropic", "unknown"},
+		{"forged-other", "OTHER", "Other", "unknown", "unknown"},
 		// Not reported stays empty (contract change A5); the costs API maps it to unknown.
 		{"empty", "", "", "", ""},
 	}
