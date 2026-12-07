@@ -1452,11 +1452,27 @@ func TestBootstrapScript_Shellcheck(t *testing.T) {
 			p.BridgeURL = "ttl.sh/marc/claw-bridge:1w"
 			return p
 		}()},
+		{"multi_provider_extras", func() BootstrapParams {
+			p := baseParams()
+			b := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", p.DefaultModel, []string{"anthropic", "openai"})
+			p.LLMProvider = b.Provider
+			p.ProviderConfig = b.ProviderConfig
+			p.APIKeyAuthSync = b.APIKeyAuthSync
+			p.OAuthAuthSync = b.OAuthAuthSync
+			p.OnboardFlags = b.OnboardFlags
+			return p
+		}()},
+		// The bridge runs the joined snippets with bash -c; check them as scripts too.
+		{"multi_provider_snippets", BootstrapParams{}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			script := GenerateReplicatedBootstrapScript(tc.params)
+			if tc.name == "multi_provider_snippets" {
+				b := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", "", []string{"anthropic", "openai"})
+				script = "#!/bin/bash\n" + b.APIKeyAuthSync + "\n" + b.ProviderConfig + "\n"
+			}
 			f, err := os.CreateTemp("", "bootstrap-*.sh")
 			if err != nil {
 				t.Fatalf("create temp file: %v", err)
