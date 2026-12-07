@@ -695,24 +695,31 @@ func (s *Server) resolveClawLLMKey(clawID string) (keyID, provider string) {
 	s.mu.RLock()
 	cfg := s.hubCfg
 	s.mu.RUnlock()
-	if cfg != nil {
-		for _, key := range cfg.LLMKeys {
-			if key == nil {
-				continue
-			}
-			if (keyID != "" && key.Name == keyID) || (keyID == "" && key.Default) {
-				provider = strings.TrimSpace(key.Provider)
-				break
-			}
+	return keyID, clawLLMKeyProvider(cfg, keyID, defaultModel)
+}
+
+// llmLimitKeyMatches reports whether a limit recorded under recordKeyID is a
+// limit on the key named keyName. Both sides read "" as the first default
+// key, as resolveClawLLMKey does, so a limit recorded under the empty name
+// matches a claw that names the default key, and vice versa. With no default
+// key "" names nothing and matches nothing.
+func llmLimitKeyMatches(cfg *types.HubConfig, recordKeyID, keyName string) bool {
+	recordKeyID = canonicalLLMKeyName(cfg, recordKeyID)
+	return recordKeyID != "" && recordKeyID == canonicalLLMKeyName(cfg, keyName)
+}
+
+// canonicalLLMKeyName maps "" to the name of the first default key and keeps
+// any other name as is.
+func canonicalLLMKeyName(cfg *types.HubConfig, name string) string {
+	if name != "" || cfg == nil {
+		return name
+	}
+	for _, key := range cfg.LLMKeys {
+		if key != nil && key.Default {
+			return key.Name
 		}
 	}
-	if provider == "" {
-		provider = providerFromModel(defaultModel)
-	}
-	if provider == "" && cfg != nil {
-		provider = providerFromModel(cfg.DefaultModel)
-	}
-	return keyID, provider
+	return ""
 }
 
 func llmLimitNotice(record llmUsageLimitRecord) string {
