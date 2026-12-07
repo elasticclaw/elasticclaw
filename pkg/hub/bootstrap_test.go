@@ -1806,28 +1806,53 @@ func readBootstrapGolden(t *testing.T, fixture, field string) string {
 	return string(data)
 }
 
-// TestBootstrapScriptGoldenSingleProvider pins today's OpenClaw LLM builders and
-// the replicated bootstrap script to the output captured at the anchor sha, so
-// an accidental edit of an existing builder is caught (FR5, AC3).
+// bootstrapGoldenFields maps the golden file field names to the bundle fields
+// and the replicated bootstrap script rendered from them.
+func bootstrapGoldenFields(defaultModel string, b openClawLLMBootstrap) map[string]string {
+	return map[string]string{
+		"provider":          b.Provider,
+		"provider_config":   b.ProviderConfig,
+		"api_key_auth_sync": b.APIKeyAuthSync,
+		"oauth_auth_sync":   b.OAuthAuthSync,
+		"onboard_flags":     b.OnboardFlags,
+		"script":            bootstrapGoldenScript(defaultModel, b.Provider, b.ProviderConfig, b.APIKeyAuthSync, b.OAuthAuthSync, b.OnboardFlags),
+	}
+}
+
+// todayOpenClawLLMBootstrap is what the provisioning paths built before the
+// bundle existed: the four unchanged builders, called directly.
+func todayOpenClawLLMBootstrap(keys []*types.LLMKeyConfig, keyName, defaultModel string) openClawLLMBootstrap {
+	return openClawLLMBootstrap{
+		Provider:       resolveActiveProvider(keys, keyName),
+		ProviderConfig: buildOpenClawProviderConfig(keys, keyName),
+		APIKeyAuthSync: buildOpenClawAPIKeyAuthSyncShell(keys, keyName),
+		OAuthAuthSync:  buildOpenClawOAuthAuthSyncShell(keys, keyName),
+		OnboardFlags:   buildOnboardFlags(keys, keyName, defaultModel),
+	}
+}
+
+// TestBootstrapScriptGoldenSingleProvider pins today's OpenClaw LLM builders,
+// the bundle for every single-provider stored set, and the replicated
+// bootstrap script to the output captured at the anchor sha, so an accidental
+// edit of an existing builder is caught too (FR5, AC3).
 func TestBootstrapScriptGoldenSingleProvider(t *testing.T) {
 	for _, fx := range bootstrapGoldenFixtures() {
 		t.Run(fx.name, func(t *testing.T) {
-			provider := resolveActiveProvider(fx.keys, fx.keyName)
-			providerConfig := buildOpenClawProviderConfig(fx.keys, fx.keyName)
-			apiKeyAuthSync := buildOpenClawAPIKeyAuthSyncShell(fx.keys, fx.keyName)
-			oauthAuthSync := buildOpenClawOAuthAuthSyncShell(fx.keys, fx.keyName)
-			onboardFlags := buildOnboardFlags(fx.keys, fx.keyName, fx.defaultModel)
-			got := map[string]string{
-				"provider":          provider,
-				"provider_config":   providerConfig,
-				"api_key_auth_sync": apiKeyAuthSync,
-				"oauth_auth_sync":   oauthAuthSync,
-				"onboard_flags":     onboardFlags,
-				"script":            bootstrapGoldenScript(fx.defaultModel, provider, providerConfig, apiKeyAuthSync, oauthAuthSync, onboardFlags),
+			want := map[string]string{}
+			for field := range bootstrapGoldenFields("", openClawLLMBootstrap{}) {
+				want[field] = readBootstrapGolden(t, fx.name, field)
 			}
-			for field, value := range got {
-				if want := readBootstrapGolden(t, fx.name, field); value != want {
-					t.Errorf("%s differs from golden file %s.%s.golden", field, fx.name, field)
+			for field, value := range bootstrapGoldenFields(fx.defaultModel, todayOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel)) {
+				if value != want[field] {
+					t.Errorf("builders: %s differs from golden file %s.%s.golden", field, fx.name, field)
+				}
+			}
+			for _, providers := range fx.providers {
+				b := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, providers)
+				for field, value := range bootstrapGoldenFields(fx.defaultModel, b) {
+					if value != want[field] {
+						t.Errorf("bundle with providers %q: %s differs from golden file %s.%s.golden", providers, field, fx.name, field)
+					}
 				}
 			}
 		})
@@ -2106,6 +2131,146 @@ func TestExtraAPIKeyAuthSyncPassesKeyOnStdinOnly(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("walk home: %v", err)
+	}
+}
+
+// failingPasteOpenClaw fails the paste for $FAIL_PROVIDER and records the
+// other pastes as $HOME/pasted-<provider>.
+const failingPasteOpenClaw = `#!/bin/sh
+provider=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--provider" ]; then provider="$arg"; fi
+  prev="$arg"
+done
+if [ "$provider" = "${FAIL_PROVIDER:-}" ]; then
+  cat >/dev/null
+  exit 1
+fi
+cat > "$HOME/pasted-$provider"
+`
+
+func TestExtraAPIKeyAuthSyncFailureIsNonFatal(t *testing.T) {
+	requireBashAndPython(t)
+	keys := multiProviderKeys()
+	run := func(t *testing.T, keyName string, providers []string, failProvider string) (home string, stderr string, err error) {
+		t.Helper()
+		shell := buildOpenClawLLMBootstrap(keys, keyName, "", providers).APIKeyAuthSync
+		home, path := fakeOpenClawHome(t, failingPasteOpenClaw)
+		cmd := exec.Command("bash", "-c", shell)
+		cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+path, "FAIL_PROVIDER="+failProvider,
+			"ANTHROPIC_API_KEY=sk-test-anthropic", "OPENAI_API_KEY=sk-test-openai")
+		var errBuf strings.Builder
+		cmd.Stderr = &errBuf
+		err = cmd.Run()
+		return home, errBuf.String(), err
+	}
+
+	t.Run("failing extra paste is non-fatal", func(t *testing.T) {
+		home, stderr, err := run(t, "anthropic-main", []string{"anthropic", "openai"}, "openai")
+		if err != nil {
+			t.Fatalf("joined auth sync failed: %v\n%s", err, stderr)
+		}
+		if pasted, _ := os.ReadFile(filepath.Join(home, "pasted-anthropic")); strings.TrimSpace(string(pasted)) != "sk-test-anthropic" {
+			t.Fatalf("initial anthropic key not pasted: %q", pasted)
+		}
+		assertContains(t, stderr, "[auth-sync] openai: paste failed", "logs the extra failure")
+	})
+	t.Run("failing extra paste alone is non-fatal", func(t *testing.T) {
+		_, stderr, err := run(t, "openai-main", []string{"openai", "anthropic"}, "anthropic")
+		if err != nil {
+			t.Fatalf("extras-only auth sync failed: %v\n%s", err, stderr)
+		}
+		assertContains(t, stderr, "[auth-sync] anthropic: paste failed", "logs the extra failure")
+	})
+	t.Run("failing initial paste is still fatal", func(t *testing.T) {
+		home, stderr, err := run(t, "anthropic-main", []string{"anthropic", "openai"}, "anthropic")
+		if err == nil {
+			t.Fatalf("expected the initial paste failure to fail the joined script\n%s", stderr)
+		}
+		if pasted, _ := os.ReadFile(filepath.Join(home, "pasted-openai")); strings.TrimSpace(string(pasted)) != "sk-test-openai" {
+			t.Fatalf("extra openai key not pasted first: %q", pasted)
+		}
+	})
+}
+
+func TestBuildOpenClawLLMBootstrapOrder(t *testing.T) {
+	keys := multiProviderKeys()
+	extraConfig := buildOpenClawExtraProviderConfig(true)
+
+	t.Run("anthropic initial with openai extra", func(t *testing.T) {
+		today := todayOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6")
+		b := buildOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"})
+		if b.ProviderConfig != extraConfig+"\n"+today.ProviderConfig {
+			t.Fatalf("ProviderConfig is not extra snippet + today's snippet:\n%s", b.ProviderConfig)
+		}
+		extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{"openai"})
+		if extraAuth == "" || b.APIKeyAuthSync != extraAuth+"\n"+today.APIKeyAuthSync {
+			t.Fatalf("APIKeyAuthSync is not extra block + today's block:\n%s", b.APIKeyAuthSync)
+		}
+		if b.OAuthAuthSync != today.OAuthAuthSync || b.OnboardFlags != today.OnboardFlags || b.Provider != today.Provider {
+			t.Fatalf("OAuthAuthSync, OnboardFlags or Provider changed: %+v", b)
+		}
+	})
+	t.Run("openai initial with anthropic extra", func(t *testing.T) {
+		today := todayOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5")
+		b := buildOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5", []string{"openai", "anthropic"})
+		if b.ProviderConfig != extraConfig+"\n"+today.ProviderConfig {
+			t.Fatalf("ProviderConfig is not extra snippet + today's snippet:\n%s", b.ProviderConfig)
+		}
+		if today.APIKeyAuthSync != "" {
+			t.Fatalf("today's openai auth sync is expected to be empty, got %q", today.APIKeyAuthSync)
+		}
+		if want := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{"anthropic"}); b.APIKeyAuthSync != want {
+			t.Fatalf("APIKeyAuthSync = %q, want the anthropic extra block only", b.APIKeyAuthSync)
+		}
+		if b.OAuthAuthSync != today.OAuthAuthSync || b.OnboardFlags != today.OnboardFlags || b.Provider != "openai" {
+			t.Fatalf("OAuthAuthSync, OnboardFlags or Provider changed: %+v", b)
+		}
+	})
+}
+
+func TestOpenClawLLMBootstrapSingleProviderIdentical(t *testing.T) {
+	for _, fx := range bootstrapGoldenFixtures() {
+		today := todayOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel)
+		for _, providers := range fx.providers {
+			if got := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, providers); got != today {
+				t.Errorf("%s with providers %q: bundle differs from today's builders", fx.name, providers)
+			}
+		}
+	}
+}
+
+func TestOpenClawProviderConfigExtraFailureIsNonFatal(t *testing.T) {
+	requireBashAndPython(t)
+	realPython, _ := exec.LookPath("python3")
+	snippet := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}).ProviderConfig
+	// python3 shim that fails for the snippet containing $FAIL_MARKER and runs
+	// the real interpreter otherwise.
+	shim := "#!/bin/bash\nscript=$(cat)\ncase \"$script\" in *\"$FAIL_MARKER\"*) exit 1 ;; esac\nprintf '%s\\n' \"$script\" | " + shellQuote(realPython) + " \"$@\"\n"
+	run := func(t *testing.T, failMarker string) error {
+		t.Helper()
+		home := t.TempDir()
+		bin := filepath.Join(home, "bin")
+		if err := os.MkdirAll(bin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bin, "python3"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", "-c", snippet)
+		cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+bin+":"+os.Getenv("PATH"), "FAIL_MARKER="+failMarker)
+		out, err := cmd.CombinedOutput()
+		if err == nil && !strings.Contains(string(out), "OpenClaw config patched") {
+			t.Fatalf("base snippet did not run:\n%s", out)
+		}
+		return err
+	}
+	if err := run(t, "OpenClaw extra providers registered"); err != nil {
+		t.Fatalf("failing extra provider config aborted the snippet: %v", err)
+	}
+	if err := run(t, "OpenClaw config patched"); err == nil {
+		t.Fatal("failing base provider config must still fail the snippet")
 	}
 }
 
