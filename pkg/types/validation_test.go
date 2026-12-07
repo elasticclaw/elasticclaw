@@ -1,6 +1,8 @@
 package types
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -1224,5 +1226,140 @@ func testSessionResumeValidation(t *testing.T, scope string, validate func(*Sess
 				t.Fatalf("Validate() = %v, want %q", err, want)
 			}
 		})
+	}
+}
+
+func TestWorkflowConfigValidateStageModels(t *testing.T) {
+	str := func(s string) *string { return &s }
+	cases := []struct {
+		name     string
+		model    *string
+		terminal bool
+		wantErr  string
+	}{
+		{name: "valid anthropic", model: str("anthropic/claude-sonnet-4-6")},
+		{name: "valid openai with spaces", model: str("  openai/gpt-5.5  ")},
+		{name: "valid fireworks", model: str("fireworks/accounts/fireworks/models/x")},
+		{name: "absent"},
+		{name: "terminal without model", terminal: true},
+		{name: "present empty", model: str(""), wantErr: "model must not be empty"},
+		{name: "malformed", model: str("haiku"), wantErr: `must be "<provider>/<model>"`},
+		{name: "malformed newline", model: str("openai/a\nb"), wantErr: `"openai/a\nb"`},
+		{name: "unknown provider", model: str("groq/llama"), wantErr: `unknown provider "groq"`},
+		{name: "codex", model: str("codex/gpt-5.5"), wantErr: "codex/* is a CLI runtime"},
+		{name: "terminal with valid model", model: str("openai/gpt-5.5"), terminal: true, wantErr: "model is not allowed on terminal stages"},
+		{name: "terminal with empty model", model: str(""), terminal: true, wantErr: "model is not allowed on terminal stages"},
+	}
+
+	const workflowName = "stage-model-wf"
+	for _, tc := range cases {
+		stageID := "work"
+		if tc.terminal {
+			stageID = "finish"
+		}
+		stages := []WorkflowStage{
+			{ID: "plan", Entry: true},
+			{ID: stageID, Terminal: tc.terminal, Model: tc.model},
+		}
+		modelLine := ""
+		if tc.model != nil {
+			modelLine = "\n    model: " + strconv.Quote(*tc.model)
+		}
+		pipelineYAML := fmt.Sprintf("stages:\n  - id: plan\n    entry: true\n  - id: %s\n    terminal: %t%s\n", stageID, tc.terminal, modelLine)
+
+		branches := map[string]*WorkflowConfig{
+			"stages":        {Name: workflowName, Stages: stages},
+			"pipeline_yaml": {Name: workflowName, PipelineYAML: pipelineYAML},
+		}
+		for branch, wf := range branches {
+			t.Run(branch+"/"+tc.name, func(t *testing.T) {
+				err := wf.Validate()
+				if tc.wantErr == "" {
+					if err != nil {
+						t.Fatalf("Validate() error = %v, want nil", err)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("Validate() = nil, want error containing %q", tc.wantErr)
+				}
+				msg := err.Error()
+				for _, want := range []string{tc.wantErr, strconv.Quote(workflowName), strconv.Quote(stageID)} {
+					if !strings.Contains(msg, want) {
+						t.Fatalf("Validate() error = %q, want it to contain %q", msg, want)
+					}
+				}
+				if strings.ContainsAny(msg, "\n\r") {
+					t.Fatalf("Validate() error contains a raw line break: %q", msg)
+				}
+			})
+		}
+	}
+}
+
+func TestWorkflowConfigValidateIgnoresJudgeModel(t *testing.T) {
+	branches := map[string]*WorkflowConfig{
+		"stages": {Name: "judge-wf", Stages: []WorkflowStage{
+			{ID: "plan", Entry: true},
+			{ID: "review", OnEnter: map[string]interface{}{
+				"judge": map[string]interface{}{"model": "codex/x", "inputs": []interface{}{"git_diff"}},
+			}},
+		}},
+		"pipeline_yaml": {Name: "judge-wf", PipelineYAML: `
+stages:
+  - id: plan
+    entry: true
+  - id: review
+    on_enter:
+      judge:
+        model: codex/x
+        inputs: [git_diff]
+`},
+	}
+	for branch, wf := range branches {
+		if err := wf.Validate(); err != nil {
+			t.Fatalf("%s: Validate() error = %v, judge model must not be validated as a stage model", branch, err)
+		}
+	}
+}
+
+func TestFactoryConfigValidateIgnoresStageModel(t *testing.T) {
+	factory := &FactoryConfig{
+		Name:        "factory1",
+		Integration: "linear",
+		Template:    "base",
+		PipelineYAML: `
+stages:
+  - id: work
+    entry: true
+    model: codex/x
+  - id: done
+    terminal: true
+    model: ""
+`,
+	}
+	if err := factory.Validate(); err != nil {
+		t.Fatalf("FactoryConfig.Validate() error = %v, stage models are not validated on factories", err)
+	}
+}
+
+func TestHubConfigValidateIgnoresFactoryStageModel(t *testing.T) {
+	hub := &HubConfig{
+		URL:   "http://localhost:8080",
+		Token: "test-token",
+		Factories: []*FactoryConfig{{
+			Name:        "factory1",
+			Integration: "linear",
+			Template:    "base",
+			PipelineYAML: `
+stages:
+  - id: work
+    entry: true
+    model: codex/x
+`,
+		}},
+	}
+	if err := hub.Validate(); err != nil {
+		t.Fatalf("HubConfig.Validate() error = %v, a factory stage model must not break hub start", err)
 	}
 }
