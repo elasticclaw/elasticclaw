@@ -274,7 +274,44 @@ func (w *WorkflowConfig) Validate() error {
 			return fmt.Errorf("workflow %q: stages[%d].id is required", w.Name, i)
 		}
 	}
+	return validateWorkflowStageModels(w)
+}
+
+// validateWorkflowStageModels applies the stage `model` rules to w.Stages or,
+// when Stages is empty, to the stages of w.PipelineYAML. A PipelineYAML syntax
+// error is already reported by validateWorkflowTriggerSources, so it is ignored.
+func validateWorkflowStageModels(w *WorkflowConfig) error {
+	var refs []StageModelRef
+	if len(w.Stages) > 0 {
+		refs = make([]StageModelRef, len(w.Stages))
+		for i, stage := range w.Stages {
+			refs[i] = StageModelRef{StageID: stage.ID, Terminal: stage.Terminal, Present: stage.Model != nil}
+			if stage.Model != nil {
+				refs[i].Model = *stage.Model
+			}
+		}
+	} else if w.PipelineYAML != "" {
+		refs, _ = PipelineStageModels(w.PipelineYAML)
+	}
+	for i, ref := range refs {
+		if !ref.Present {
+			continue
+		}
+		if err := validateStageModelRef(ref); err != nil {
+			return fmt.Errorf("workflow %q: stages[%d] %q: model %q: %w", w.Name, i, ref.StageID, ref.Model, err)
+		}
+	}
 	return nil
+}
+
+// validateStageModelRef rejects any present model on a terminal stage (even an
+// empty one) and otherwise applies ParseStageModel.
+func validateStageModelRef(ref StageModelRef) error {
+	if ref.Terminal {
+		return fmt.Errorf("model is not allowed on terminal stages")
+	}
+	_, err := ParseStageModel(ref.Model)
+	return err
 }
 
 func validateSessionResume(scope, name string, cfg *SessionResumeConfig) error {
