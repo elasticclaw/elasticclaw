@@ -22,7 +22,8 @@ type taskRunAnalyticsCostsResponse struct {
 	PriorPeriodCostUsd *float64                          `json:"priorPeriodCostUsd,omitempty"`
 	SeriesByModel      []taskRunAnalyticsModelCostSeries `json:"seriesByModel,omitempty"`
 	// ByProvider and ByModel break the window's cost down per provider and
-	// per provider+model. They are filled only for groupBy=model.
+	// per provider+model. They are filled only for groupBy=model outside the
+	// ledger scope.
 	ByProvider []taskRunAnalyticsProviderCost      `json:"byProvider,omitempty"`
 	ByModel    []taskRunAnalyticsProviderModelCost `json:"byModel,omitempty"`
 }
@@ -219,9 +220,13 @@ func (s *Server) readTaskRunAnalyticsCostsWithOptions(filters taskRunAnalyticsFi
 		if err != nil {
 			return response, err
 		}
-		response.ByProvider, response.ByModel, err = s.readTaskRunAnalyticsCostBreakdown(filters, seriesStart, seriesEnd)
-		if err != nil {
-			return response, err
+		// usage_daily has no provider column, so the ledger scope carries no
+		// provider breakdown.
+		if scope != "ledger" {
+			response.ByProvider, response.ByModel, err = s.readTaskRunAnalyticsCostBreakdown(filters, seriesStart, seriesEnd)
+			if err != nil {
+				return response, err
+			}
 		}
 	}
 	return response, nil
