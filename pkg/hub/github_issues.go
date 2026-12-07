@@ -763,6 +763,7 @@ func (s *Server) createClawForGitHubIssue(factory *types.FactoryConfig, payload 
 			linearWorkspace = tmplCfg.Linear.Workspace
 		}
 	}
+	llmProvidersJSON, llmProviderWarnings := s.clawLLMProvidersForCreate(defaultModel, llmKey, pipelineYAMLStageModels(factory.PipelineYAML))
 
 	// Build SECRETS.md
 	var secretList []string
@@ -851,10 +852,11 @@ func (s *Server) createClawForGitHubIssue(factory *types.FactoryConfig, payload 
 	}
 
 	_, err = s.db.Exec(`
-		INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, linear_issue_id, github_issue_id, shortcut_story_id, status, created_at, factory_name, concurrency_group)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, linear_issue_id, github_issue_id, shortcut_story_id, status, created_at, factory_name, concurrency_group, llm_providers)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		clawID, tenantID, clawName, factory.Template, provider, defaultModel, string(filesJSON),
 		string(githubReposJSON), linearWorkspace, nixEnabled, dockerEnabled, string(tagsJSON), clawColor, llmKey, "", issueID, "", initialStatus, now, factory.Name, groupName,
+		llmProvidersArg(llmProvidersJSON),
 	)
 
 	// Release promoteMu immediately after INSERT so we don't hold it across
@@ -864,6 +866,7 @@ func (s *Server) createClawForGitHubIssue(factory *types.FactoryConfig, payload 
 	if err != nil {
 		return fmt.Errorf("db insert: %w", err)
 	}
+	s.publishLLMProviderWarnings(clawID, llmProviderWarnings)
 	if err := s.completeFactoryTrigger(factory.Name, "github-issues", triggerKey, clawID); err != nil {
 		_, _ = s.finishClawTerminalTx(clawID, "deleted", "", "failed", err.Error(), terminalTxOpts{})
 		if s.cronScheduler != nil {

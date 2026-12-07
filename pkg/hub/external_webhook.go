@@ -583,6 +583,7 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 	if defaultModel == "" {
 		defaultModel = defaultModelHub
 	}
+	llmProvidersJSON, llmProviderWarnings := s.clawLLMProvidersForCreate(defaultModel, llmKey, pipelineYAMLStageModels(factory.PipelineYAML))
 
 	// Build tags
 	tags := mergeTags(factory.Template, factory.Tags, nil)
@@ -633,10 +634,11 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 	}
 
 	_, err = s.db.Exec(`
-		INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, external_trigger_id, status, created_at, factory_name, concurrency_group)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, external_trigger_id, status, created_at, factory_name, concurrency_group, llm_providers)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		clawID, tenantID, clawName, factory.Template, provider, defaultModel, string(filesJSON),
 		string(githubReposJSON), linearWorkspace, nixEnabled, dockerEnabled, string(tagsJSON), clawColor, llmKey, triggerID, initialStatus, createdAt, factory.Name, groupName,
+		llmProvidersArg(llmProvidersJSON),
 	)
 
 	s.promoteMu.Unlock()
@@ -644,6 +646,7 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 	if err != nil {
 		return "", fmt.Errorf("db insert: %w", err)
 	}
+	s.publishLLMProviderWarnings(clawID, llmProviderWarnings)
 
 	log.Printf("[factory] created claw %s (%s) for external trigger %s (status=%s)",
 		clawName, clawID[:8], triggerID, initialStatus)
