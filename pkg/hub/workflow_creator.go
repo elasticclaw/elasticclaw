@@ -192,6 +192,7 @@ func (s *Server) createClawFromWorkflowWithOptions(workspace *types.WorkspaceCon
 	s.mu.RLock()
 	defaultModel, llmKey = resolveModelAndLLMKey(s.hubCfg, llmKey, defaultModel)
 	s.mu.RUnlock()
+	llmProvidersJSON, llmProviderWarnings := s.clawLLMProvidersForCreate(defaultModel, llmKey, workflowStageModels(workflow))
 
 	tags := mergeTags(workspace.Name, workflow.Tags, nil)
 	tags = append(tags, "workspace:"+workspace.Name, "workflow:"+workflow.Name)
@@ -230,16 +231,17 @@ func (s *Server) createClawFromWorkflowWithOptions(workspace *types.WorkspaceCon
 	filesJSON, _ := json.Marshal(templateFiles)
 	now := time.Now().UTC()
 	_, err = s.db.Exec(`
-		INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at, factory_name, concurrency_group, workflow_volumes)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at, factory_name, concurrency_group, workflow_volumes, llm_providers)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		clawID, tenantID, clawName, workspace.Name, provider, defaultModel, string(filesJSON),
 		string(repositoriesJSON), linearWorkspace, nixEnabled, dockerEnabled, string(tagsJSON), workflow.Color, llmKey,
-		initialStatus, now, "", groupName, string(workflowVolumesJSON),
+		initialStatus, now, "", groupName, string(workflowVolumesJSON), llmProvidersArg(llmProvidersJSON),
 	)
 	s.promoteMu.Unlock()
 	if err != nil {
 		return "", false, fmt.Errorf("db insert: %w", err)
 	}
+	s.publishLLMProviderWarnings(clawID, llmProviderWarnings)
 
 	if opts.githubIssueID != "" {
 		_, _ = s.db.Exec(`UPDATE claws SET github_issue_id=? WHERE id=?`, opts.githubIssueID, clawID)
