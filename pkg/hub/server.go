@@ -4525,6 +4525,7 @@ docker --version`); err != nil {
 	s.setBootstrapStatus(clawID, "Configuring OpenClaw")
 	var llmKeyNameDaytona string
 	_ = s.db.QueryRow(`SELECT COALESCE(llm_key,'') FROM claws WHERE id=?`, clawID).Scan(&llmKeyNameDaytona)
+	llmProvidersDaytona := loadClawLLMProvidersRaw(s.db, clawID)
 	activeKeyNameDaytona := ""
 	activeKeyProviderDaytona := ""
 	s.mu.RLock()
@@ -4532,10 +4533,11 @@ docker --version`); err != nil {
 	defaultModelDaytona := resolveDefaultModelForKey(s.hubCfg, activeKeyDaytona)
 	llmKeyEnvDaytona := buildLLMKeyEnv(s.hubCfg.LLMKeys, llmKeyNameDaytona)
 	modelAuthEnvDaytona := buildModelAuthEnv(s.hubCfg, llmKeyNameDaytona)
-	apiKeyAuthSyncDaytona := buildOpenClawAPIKeyAuthSyncShell(s.hubCfg.LLMKeys, llmKeyNameDaytona)
-	oauthAuthSyncDaytona := buildOpenClawOAuthAuthSyncShell(s.hubCfg.LLMKeys, llmKeyNameDaytona)
-	onboardFlags := buildOnboardFlags(s.hubCfg.LLMKeys, llmKeyNameDaytona, defaultModelDaytona)
-	providerConfigScript := buildOpenClawProviderConfig(s.hubCfg.LLMKeys, llmKeyNameDaytona)
+	llmBootstrapDaytona := buildOpenClawLLMBootstrap(s.hubCfg.LLMKeys, llmKeyNameDaytona, defaultModelDaytona, llmProvidersDaytona)
+	apiKeyAuthSyncDaytona := llmBootstrapDaytona.APIKeyAuthSync
+	oauthAuthSyncDaytona := llmBootstrapDaytona.OAuthAuthSync
+	onboardFlags := llmBootstrapDaytona.OnboardFlags
+	providerConfigScript := llmBootstrapDaytona.ProviderConfig
 	if activeKeyDaytona != nil {
 		activeKeyNameDaytona = activeKeyDaytona.Name
 		activeKeyProviderDaytona = activeKeyDaytona.Provider
@@ -5947,6 +5949,7 @@ func (s *Server) bootstrapExedev(ctx context.Context, clawID, vmName string, p *
 
 	// Generate a random gateway password for this VM
 	gatewayPassword := randomHex(16)
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
 
 	// Build bootstrap script using same pattern as replicated
 	script := GenerateReplicatedBootstrapScript(BootstrapParams{
@@ -5957,7 +5960,7 @@ func (s *Server) bootstrapExedev(ctx context.Context, clawID, vmName string, p *
 		TemplateName:    templateName,
 		HubURL:          s.clawHubURL(),
 		DefaultModel:    defaultModel,
-		LLMProvider:     resolveActiveProvider(hubCfg.LLMKeys, llmKeyName),
+		LLMProvider:     llmBootstrap.Provider,
 		GatewayPassword: gatewayPassword,
 		BridgeURL:       bridgeURL,
 		Nix:             nixEnabled != 0,
@@ -5967,11 +5970,11 @@ func (s *Server) bootstrapExedev(ctx context.Context, clawID, vmName string, p *
 		GitHubRepos:     githubRepos,
 		LLMKeyEnv:       llmKeyEnv,
 		ModelAuthEnv:    modelAuthEnv,
-		APIKeyAuthSync:  buildOpenClawAPIKeyAuthSyncShell(hubCfg.LLMKeys, llmKeyName),
-		OAuthAuthSync:   buildOpenClawOAuthAuthSyncShell(hubCfg.LLMKeys, llmKeyName),
+		APIKeyAuthSync:  llmBootstrap.APIKeyAuthSync,
+		OAuthAuthSync:   llmBootstrap.OAuthAuthSync,
 		LinearEnv:       buildLinearEnv(linearToken),
-		ProviderConfig:  buildOpenClawProviderConfig(hubCfg.LLMKeys, llmKeyName),
-		OnboardFlags:    buildOnboardFlags(hubCfg.LLMKeys, llmKeyName, defaultModel),
+		ProviderConfig:  llmBootstrap.ProviderConfig,
+		OnboardFlags:    llmBootstrap.OnboardFlags,
 		Env:             env,
 	})
 
@@ -6090,10 +6093,7 @@ func (s *Server) provisionDocker(ctx context.Context, clawID string, req types.C
 	}
 
 	gatewayPassword := randomHex(16)
-	providerConfig := buildOpenClawProviderConfig(hubCfg.LLMKeys, llmKeyName)
-	apiKeyAuthSync := buildOpenClawAPIKeyAuthSyncShell(hubCfg.LLMKeys, llmKeyName)
-	oauthAuthSync := buildOpenClawOAuthAuthSyncShell(hubCfg.LLMKeys, llmKeyName)
-	onboardFlags := buildOnboardFlags(hubCfg.LLMKeys, llmKeyName, defaultModel)
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
 
 	// Build env map for the container — passed directly as -e flags (no shell escaping needed).
 	// Merge request and workflow environments, then overlay hub-managed values
@@ -6112,13 +6112,13 @@ func (s *Server) provisionDocker(ctx context.Context, clawID string, req types.C
 		"ELASTICCLAW_GATEWAY_PASSWORD":   gatewayPassword,
 		"OPENCLAW_GATEWAY_PASSWORD":      gatewayPassword,
 		"OPENCLAW_DEFAULT_MODEL":         defaultModel,
-		"ELASTICCLAW_LLM_PROVIDER":       resolveActiveProvider(hubCfg.LLMKeys, llmKeyName),
+		"ELASTICCLAW_LLM_PROVIDER":       llmBootstrap.Provider,
 		"ELASTICCLAW_NIX":                boolEnv(nixEnabled != 0),
 		"ELASTICCLAW_DOCKER":             boolEnv(dockerEnabled != 0),
-		"ELASTICCLAW_PROVIDER_CONFIG":    providerConfig,
-		"ELASTICCLAW_API_KEY_AUTH_SYNC":  apiKeyAuthSync,
-		"ELASTICCLAW_OAUTH_AUTH_SYNC":    oauthAuthSync,
-		"ELASTICCLAW_ONBOARD_FLAGS":      onboardFlags,
+		"ELASTICCLAW_PROVIDER_CONFIG":    llmBootstrap.ProviderConfig,
+		"ELASTICCLAW_API_KEY_AUTH_SYNC":  llmBootstrap.APIKeyAuthSync,
+		"ELASTICCLAW_OAUTH_AUTH_SYNC":    llmBootstrap.OAuthAuthSync,
+		"ELASTICCLAW_ONBOARD_FLAGS":      llmBootstrap.OnboardFlags,
 	})
 
 	// Inject LLM keys: buildLLMKeyEnv returns "export VAR=val\n" lines — parse into k/v
@@ -6339,10 +6339,7 @@ func (s *Server) provisionLambdaMicroVMs(ctx context.Context, clawID string, req
 	if defaultModel == "" {
 		defaultModel = hubCfg.DefaultModel
 	}
-	providerConfig := buildOpenClawProviderConfig(hubCfg.LLMKeys, llmKeyName)
-	apiKeyAuthSync := buildOpenClawAPIKeyAuthSyncShell(hubCfg.LLMKeys, llmKeyName)
-	oauthAuthSync := buildOpenClawOAuthAuthSyncShell(hubCfg.LLMKeys, llmKeyName)
-	onboardFlags := buildOnboardFlags(hubCfg.LLMKeys, llmKeyName, defaultModel)
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
 	gatewayPassword := randomHex(16)
 
 	env := map[string]string{
@@ -6358,13 +6355,13 @@ func (s *Server) provisionLambdaMicroVMs(ctx context.Context, clawID string, req
 		"ELASTICCLAW_GATEWAY_PASSWORD":   gatewayPassword,
 		"OPENCLAW_GATEWAY_PASSWORD":      gatewayPassword,
 		"OPENCLAW_DEFAULT_MODEL":         defaultModel,
-		"ELASTICCLAW_LLM_PROVIDER":       resolveActiveProvider(hubCfg.LLMKeys, llmKeyName),
+		"ELASTICCLAW_LLM_PROVIDER":       llmBootstrap.Provider,
 		"ELASTICCLAW_NIX":                boolEnv(nixEnabled != 0),
 		"ELASTICCLAW_DOCKER":             boolEnv(dockerEnabled != 0),
-		"ELASTICCLAW_PROVIDER_CONFIG":    providerConfig,
-		"ELASTICCLAW_API_KEY_AUTH_SYNC":  apiKeyAuthSync,
-		"ELASTICCLAW_OAUTH_AUTH_SYNC":    oauthAuthSync,
-		"ELASTICCLAW_ONBOARD_FLAGS":      onboardFlags,
+		"ELASTICCLAW_PROVIDER_CONFIG":    llmBootstrap.ProviderConfig,
+		"ELASTICCLAW_API_KEY_AUTH_SYNC":  llmBootstrap.APIKeyAuthSync,
+		"ELASTICCLAW_OAUTH_AUTH_SYNC":    llmBootstrap.OAuthAuthSync,
+		"ELASTICCLAW_ONBOARD_FLAGS":      llmBootstrap.OnboardFlags,
 	}
 	for _, line := range strings.Split(llmKeyEnv+modelAuthEnv, "\n") {
 		line = strings.TrimSpace(line)
@@ -7531,6 +7528,7 @@ func (s *Server) bootstrapReplicated(clawID, clawName, vmID string, cfg types.Pr
 	clawToken := s.hubCfg.ClawToken
 	hubCfg := s.hubCfg
 	s.mu.RUnlock()
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
 
 	script := GenerateReplicatedBootstrapScript(BootstrapParams{
 		ClawID:          clawID,
@@ -7540,7 +7538,7 @@ func (s *Server) bootstrapReplicated(clawID, clawName, vmID string, cfg types.Pr
 		TemplateName:    templateName,
 		HubURL:          s.clawHubURL(),
 		DefaultModel:    defaultModel,
-		LLMProvider:     resolveActiveProvider(hubCfg.LLMKeys, llmKeyName),
+		LLMProvider:     llmBootstrap.Provider,
 		GatewayPassword: gatewayPassword,
 		BridgeURL:       bridgeURL,
 		Nix:             nixEnabled != 0,
@@ -7550,11 +7548,11 @@ func (s *Server) bootstrapReplicated(clawID, clawName, vmID string, cfg types.Pr
 		GitHubRepos:     githubRepos,
 		LLMKeyEnv:       llmKeyEnv,
 		ModelAuthEnv:    modelAuthEnv,
-		APIKeyAuthSync:  buildOpenClawAPIKeyAuthSyncShell(hubCfg.LLMKeys, llmKeyName),
-		OAuthAuthSync:   buildOpenClawOAuthAuthSyncShell(hubCfg.LLMKeys, llmKeyName),
+		APIKeyAuthSync:  llmBootstrap.APIKeyAuthSync,
+		OAuthAuthSync:   llmBootstrap.OAuthAuthSync,
 		LinearEnv:       buildLinearEnv(linearToken),
-		ProviderConfig:  buildOpenClawProviderConfig(hubCfg.LLMKeys, llmKeyName),
-		OnboardFlags:    buildOnboardFlags(hubCfg.LLMKeys, llmKeyName, defaultModel),
+		ProviderConfig:  llmBootstrap.ProviderConfig,
+		OnboardFlags:    llmBootstrap.OnboardFlags,
 		Env:             env,
 	})
 	// Inject GitHub tools context into TOOLS.md if GitHub is configured
