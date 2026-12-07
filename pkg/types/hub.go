@@ -36,6 +36,21 @@ type Claw struct {
 	// is wrong somewhere, but the question they actually have is "why is THIS
 	// agent silent", and it has to be answerable without opening the chat.
 	LLMLimitedUntil *time.Time `json:"llm_limited_until,omitempty"`
+	// LLMProviders is the claw's model provider set: the initial provider
+	// first, then the providers of its workflow stage models.
+	LLMProviders []string `json:"llm_providers,omitempty"`
+	// LimitedProviders lists every provider of the claw whose key is out of
+	// allowance. Only an Active entry pauses the claw (LLMLimitedUntil).
+	LimitedProviders []ClawLimitedProvider `json:"limited_providers,omitempty"`
+}
+
+// ClawLimitedProvider is one provider of a claw with an active usage limit.
+// It deliberately carries no key id, provider message or detecting claw.
+type ClawLimitedProvider struct {
+	Provider string     `json:"provider"`
+	RetryAt  *time.Time `json:"retry_at,omitempty"`
+	Reason   string     `json:"reason,omitempty"` // LLMLimitUsage | LLMLimitCredit
+	Active   bool       `json:"active"`           // true = this limit pauses the claw (llm_limited_until)
 }
 
 // HubMessage is a message exchanged between a claw and a user.
