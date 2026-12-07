@@ -21,6 +21,27 @@ type taskRunAnalyticsCostsResponse struct {
 	Prior              taskRunAnalyticsPriorCost         `json:"prior"`
 	PriorPeriodCostUsd *float64                          `json:"priorPeriodCostUsd,omitempty"`
 	SeriesByModel      []taskRunAnalyticsModelCostSeries `json:"seriesByModel,omitempty"`
+	// ByProvider and ByModel break the window's cost down per provider and
+	// per provider+model. They are filled only for groupBy=model.
+	ByProvider []taskRunAnalyticsProviderCost      `json:"byProvider,omitempty"`
+	ByModel    []taskRunAnalyticsProviderModelCost `json:"byModel,omitempty"`
+}
+
+type taskRunAnalyticsProviderCost struct {
+	Provider           string  `json:"provider"`
+	CostUsd            float64 `json:"costUsd"`
+	ApproximateCostUsd float64 `json:"approximateCostUsd,omitempty"`
+	TotalTokens        int64   `json:"totalTokens"`
+	RunCount           int     `json:"runCount"`
+}
+
+type taskRunAnalyticsProviderModelCost struct {
+	Provider           string  `json:"provider"`
+	Model              string  `json:"model"`
+	CostUsd            float64 `json:"costUsd"`
+	ApproximateCostUsd float64 `json:"approximateCostUsd,omitempty"`
+	TotalTokens        int64   `json:"totalTokens"`
+	RunCount           int     `json:"runCount"`
 }
 
 type taskRunAnalyticsCostPeriod struct {
