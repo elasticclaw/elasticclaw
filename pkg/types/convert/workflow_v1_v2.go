@@ -44,6 +44,7 @@ func convertWorkflowV1ToV2(data []byte, opts Options) (Result, error) {
 		state := v2.State{
 			Description: desc,
 			Terminal:    st.Terminal,
+			Model:       st.Model,
 		}
 		// Convert on_enter inject → agent.task effect; label mutations → warnings.
 		// Terminal states cannot have effects in v2 because the run is marked
