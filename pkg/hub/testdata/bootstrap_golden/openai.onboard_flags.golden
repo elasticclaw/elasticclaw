@@ -1,0 +1,1 @@
+--auth-choice openai-api-key --openai-api-key "${OPENAI_API_KEY:-}"

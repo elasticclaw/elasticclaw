@@ -1,0 +1,1 @@
+--auth-choice ollama --custom-base-url "http://ollama:11434" --custom-model-id 'qwen2.5-coder:1.5b'

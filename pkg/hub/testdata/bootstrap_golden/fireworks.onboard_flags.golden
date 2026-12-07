@@ -1,0 +1,1 @@
+--auth-choice fireworks-api-key --fireworks-api-key "${FIREWORKS_API_KEY:-}"

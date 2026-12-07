@@ -1,0 +1,22 @@
+if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+  python3 - <<'PYEOF'
+import json, os
+path = os.path.expanduser('~/.openclaw/agents/main/agent/auth-profiles.json')
+try:
+    with open(path) as f:
+        auth = json.load(f)
+except (FileNotFoundError, json.JSONDecodeError):
+    auth = None
+if isinstance(auth, dict):
+    profiles = auth.get('profiles') or {}
+    for name in [n for n, p in profiles.items() if isinstance(p, dict) and p.get('provider') == 'anthropic']:
+        profiles.pop(name)
+    (auth.get('order') or {}).pop('anthropic', None)
+    if profiles:
+        with open(path, 'w') as f:
+            json.dump(auth, f, indent=2)
+    else:
+        os.remove(path)
+PYEOF
+  printf '%s\n' "${ANTHROPIC_API_KEY}" | openclaw models auth paste-api-key --provider anthropic --profile-id anthropic:default
+fi

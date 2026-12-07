@@ -1,0 +1,122 @@
+python3 << 'PYEOF'
+import json, os
+path = os.path.expanduser('~/.openclaw/openclaw.json')
+os.makedirs(os.path.dirname(path), exist_ok=True)
+try:
+    with open(path) as f:
+        config = json.load(f)
+except FileNotFoundError:
+    config = {}
+except Exception:
+    config = {}
+model = os.environ.get('OPENCLAW_DEFAULT_MODEL', 'anthropic/claude-sonnet-4-6')
+if False and model.startswith('grok/'):
+    model = 'xai/' + model.split('/', 1)[1]
+if True and model.startswith('codex/'):
+    model = 'openai/' + model.split('/', 1)[1]
+agent_defaults = config.setdefault('agents', {}).setdefault('defaults', {})
+agent_defaults['model'] = model
+agent_models = agent_defaults.get('models')
+if isinstance(agent_models, dict):
+    for key in list(agent_models.keys()):
+        if 'kimi-k2p5' in key:
+            agent_models.pop(key, None)
+if True:
+    agent_defaults['thinkingDefault'] = 'medium'
+    if not isinstance(agent_models, dict):
+        agent_models = {}
+        agent_defaults['models'] = agent_models
+    model_config = agent_models.setdefault(model, {})
+    if not isinstance(model_config, dict):
+        model_config = {}
+        agent_models[model] = model_config
+    model_config['agentRuntime'] = {'id': 'codex'}
+    config.setdefault('plugins', {}).setdefault('entries', {}).setdefault('codex', {})['enabled'] = True
+if False:
+    if not isinstance(agent_models, dict):
+        agent_models = {}
+        agent_defaults['models'] = agent_models
+    model_config = agent_models.setdefault(model, {})
+    if not isinstance(model_config, dict):
+        model_config = {}
+        agent_models[model] = model_config
+    model_config['agentRuntime'] = {'id': 'openclaw'}
+# OpenClaw rejects the legacy top-level models provider catalog shape we used
+# to write. Onboard handles provider auth; keep only agent default.
+models = config.get('models')
+if isinstance(models, dict) and any(k in models for k in ('providers', 'routers', 'mode')):
+    config.pop('models', None)
+if model.startswith('ollama/'):
+    model_id = model.split('/', 1)[1]
+    agent_defaults.setdefault('experimental', {})['localModelLean'] = True
+    config.setdefault('models', {})['mode'] = 'merge'
+    providers = config['models'].setdefault('providers', {})
+    providers['ollama'] = {
+        'baseUrl': 'http://ollama:11434',
+        'api': 'ollama',
+        'apiKey': 'OLLAMA_API_KEY',
+        'models': [{
+            'id': model_id,
+            'name': model_id,
+            'reasoning': False,
+            'input': ['text'],
+            'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0},
+            'contextWindow': 32768,
+            'maxTokens': 1024,
+            'params': {'num_ctx': 32768, 'thinking': False, 'keep_alive': '15m'},
+            'compat': {'supportsTools': True, 'supportsUsageInStreaming': True},
+        }],
+    }
+if model.startswith('grok/'):
+    model_id = model.split('/', 1)[1]
+    config.setdefault('models', {})['mode'] = 'merge'
+    providers = config['models'].setdefault('providers', {})
+    providers['grok'] = {
+        'baseUrl': 'https://api.x.ai/v1',
+        'api': 'openai',
+        'apiKey': 'XAI_API_KEY',
+        'models': [{
+            'id': model_id,
+            'name': model_id,
+            'reasoning': True,
+            'input': ['text', 'image'],
+            'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0},
+            'contextWindow': 256000,
+            'maxTokens': 32768,
+            'compat': {'supportsTools': True, 'supportsUsageInStreaming': True},
+        }],
+    }
+if model.startswith('fireworks/'):
+    # OpenClaw 2026.9.x dropped the built-in Fireworks catalog (full-path
+    # accounts/fireworks/models/* ids); register it as a custom provider so
+    # the pinned model still resolves. The suffix is the native Fireworks
+    # API model name. maxTokens covers reasoning plus the answer: at 8192
+    # glm-5p3 spent the whole budget reasoning and never emitted a tool call.
+    model_id = model.split('/', 1)[1]
+    config.setdefault('models', {})['mode'] = 'merge'
+    providers = config['models'].setdefault('providers', {})
+    providers['fireworks'] = {
+        'baseUrl': 'https://api.fireworks.ai/inference/v1',
+        'api': 'openai-completions',
+        'apiKey': '${FIREWORKS_API_KEY}',
+        'models': [{
+            'id': model_id,
+            'name': model_id,
+            'reasoning': True,
+            'input': ['text'],
+            'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0},
+            'contextWindow': 256000,
+            'maxTokens': 32768,
+            'compat': {'supportsTools': True, 'supportsUsageInStreaming': True},
+        }],
+    }
+config.setdefault('gateway', {})['bind'] = 'loopback'
+config['gateway']['port'] = 18789
+gw_password = os.environ.get('ELASTICCLAW_GATEWAY_PASSWORD', '')
+if gw_password:
+    config['gateway']['auth'] = {'mode': 'password', 'password': gw_password}
+    config['gateway']['remote'] = {'password': gw_password}
+with open(path, 'w') as f:
+    json.dump(config, f, indent=2)
+print('OpenClaw config patched')
+PYEOF

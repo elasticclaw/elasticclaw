@@ -1,0 +1,1 @@
+--auth-choice apiKey --anthropic-api-key "${ANTHROPIC_API_KEY:-placeholder}"
