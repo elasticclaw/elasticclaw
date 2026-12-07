@@ -4332,6 +4332,9 @@ var daytonaNodeSetup = `export HOME=/home/daytona; export NVM_DIR=/usr/local/sha
 	`if [ -s "$NVM_DIR/nvm.sh" ]; then . "$NVM_DIR/nvm.sh"; nvm use 24 >/dev/null 2>&1 || true; ` + cliversion.NodeCompatibleCheck + ` >/dev/null 2>&1 || nvm install 24 >/dev/null 2>&1; fi; ` +
 	cliversion.NodeCompatibleCheck + ` >/dev/null 2>&1 || { echo "Node $(node --version 2>/dev/null || echo 'not found') does not satisfy ` + cliversion.NodeCompatibleRange + ` (CVE-2026-111497)"; exit 1; }; `
 
+// daytonaOpenClawEnv is the env prefix of the hub-run OpenClaw auth snippets.
+const daytonaOpenClawEnv = `export HOME=/home/daytona; export NVM_DIR=/usr/local/share/nvm; export PATH=$NVM_DIR/current/bin:$PATH; `
+
 func (s *Server) bootstrapDaytona(ctx context.Context, clawID, clawName, instanceID string, p *daytona.Provider, env map[string]string) error {
 	log.Printf("[daytona] bootstrapping claw %s (instance %s)", clawID, instanceID)
 	s.setBootstrapStatus(clawID, "Preparing runtime")
@@ -4602,13 +4605,13 @@ docker --version`); err != nil {
 		}
 	}
 	if oauthAuthSyncDaytona != "" {
-		syncCmd := `export HOME=/home/daytona; export NVM_DIR=/usr/local/share/nvm; export PATH=$NVM_DIR/current/bin:$PATH; ` + oauthAuthSyncDaytona
+		syncCmd := daytonaOpenClawEnv + oauthAuthSyncDaytona
 		if err := exec("sync openclaw OAuth auth", 30*time.Second, syncCmd); err != nil {
 			return fmt.Errorf("sync openclaw OAuth auth: %w", err)
 		}
 	}
 	if apiKeyAuthSyncDaytona != "" {
-		syncCmd := `export HOME=/home/daytona; export NVM_DIR=/usr/local/share/nvm; export PATH=$NVM_DIR/current/bin:$PATH; ` + llmKeyEnvDaytona + apiKeyAuthSyncDaytona
+		syncCmd := daytonaOpenClawEnv + llmKeyEnvDaytona + apiKeyAuthSyncDaytona
 		if err := exec("sync openclaw api key auth", 30*time.Second, syncCmd); err != nil {
 			return fmt.Errorf("sync openclaw api key auth: %w", err)
 		}
@@ -4960,7 +4963,11 @@ gh auth status`
 		}
 	}
 
-	if err := s.restoreCheckpointToDaytona(ctx, clawID, instanceID, p); err != nil {
+	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrapDaytona.RestoreReapply, func() error {
+		return s.restoreCheckpointToDaytona(ctx, clawID, instanceID, p)
+	}, func(script string) error {
+		return exec("reapply openclaw extra providers", 30*time.Second, daytonaOpenClawEnv+llmKeyEnvDaytona+script)
+	}); err != nil {
 		return fmt.Errorf("restore checkpoint: %w", err)
 	}
 
@@ -5819,7 +5826,7 @@ func daytonaBootstrapStatusForStep(label string) string {
 		return "Preparing runtime"
 	case "install nix", "install docker", "preflight required commands", "stage openclaw plugin deps":
 		return "Preparing runtime"
-	case "configure openclaw model", "start openclaw gateway":
+	case "configure openclaw model", "start openclaw gateway", "reapply openclaw extra providers":
 		return "Configuring OpenClaw"
 	case "install git credential helper", "install gh cli", "configure gh token refresh":
 		return "Preparing repository access"
@@ -6055,7 +6062,11 @@ func (s *Server) bootstrapExedev(ctx context.Context, clawID, vmName string, p *
 			return fmt.Errorf("workspace files incomplete: %s", sanitizeBootstrapError(err))
 		}
 	}
-	if err := s.restoreCheckpointToExedev(ctx, clawID, vmName, p); err != nil {
+	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrap.RestoreReapply, func() error {
+		return s.restoreCheckpointToExedev(ctx, clawID, vmName, p)
+	}, func(script string) error {
+		return p.SetupScript(ctx, vmName, bridgeOpenClawShell(llmKeyEnv, script))
+	}); err != nil {
 		return fmt.Errorf("restore checkpoint: %w", err)
 	}
 	// Same workspace resolution as handleGitHubToken so workspace-scoped apps
@@ -7699,7 +7710,11 @@ This should return "username=x-access-token" and a password. The helper is the s
 		log.Printf("Template files written for claw %s", clawName)
 	}
 
-	if err := s.restoreCheckpointToSSH(clawID, sshUser, sshHost); err != nil {
+	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrap.RestoreReapply, func() error {
+		return s.restoreCheckpointToSSH(clawID, sshUser, sshHost)
+	}, func(script string) error {
+		return s.sshRun(sshUser, sshHost, bridgeOpenClawShell(llmKeyEnv, script))
+	}); err != nil {
 		log.Printf("[bootstrap] restore checkpoint failed: %v", err)
 		s.stopAgentIfInstance(clawID, vmID, fmt.Sprintf("Restore checkpoint failed: %s", sanitizeBootstrapError(err)), false)
 		return

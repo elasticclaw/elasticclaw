@@ -261,8 +261,11 @@ func joinShell(a, b string) string {
 }
 
 // openClawLLMBootstrap holds the OpenClaw LLM pieces of a claw's bootstrap.
+// RestoreReapply holds only the extra-provider snippets of ProviderConfig and
+// APIKeyAuthSync, rerun after a checkpoint overlay that the bridge does not
+// follow with its own snippet run; it is "" unless the claw has extras.
 type openClawLLMBootstrap struct {
-	Provider, ProviderConfig, APIKeyAuthSync, OAuthAuthSync, OnboardFlags string
+	Provider, ProviderConfig, APIKeyAuthSync, OAuthAuthSync, OnboardFlags, RestoreReapply string
 }
 
 // buildOpenClawLLMBootstrap builds the OpenClaw LLM pieces for a claw from the
@@ -270,17 +273,19 @@ type openClawLLMBootstrap struct {
 // NULL column). Extra-provider snippets come first and today's builder output
 // last, so the initial key still decides the exit status (a failing extra
 // never aborts bootstrap). With at most one distinct provider every field is
-// exactly today's builder output.
+// exactly today's builder output and RestoreReapply is "".
 func buildOpenClawLLMBootstrap(keys []*types.LLMKeyConfig, llmKeyName, defaultModel string, providers []string) openClawLLMBootstrap {
 	active := resolveActiveProvider(keys, llmKeyName)
 	extras := extraLLMProviders(keys, providers, active)
-	seedOpenAI := seedOpenAIWildcard(providers, active, extras)
+	extraConfig := buildOpenClawExtraProviderConfig(seedOpenAIWildcard(providers, active, extras))
+	extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, extras)
 	return openClawLLMBootstrap{
 		Provider:       active,
-		ProviderConfig: joinShell(buildOpenClawExtraProviderConfig(seedOpenAI), buildOpenClawProviderConfig(keys, llmKeyName)),
-		APIKeyAuthSync: joinShell(buildOpenClawExtraAPIKeyAuthSyncShell(keys, extras), buildOpenClawAPIKeyAuthSyncShell(keys, llmKeyName)),
+		ProviderConfig: joinShell(extraConfig, buildOpenClawProviderConfig(keys, llmKeyName)),
+		APIKeyAuthSync: joinShell(extraAuth, buildOpenClawAPIKeyAuthSyncShell(keys, llmKeyName)),
 		OAuthAuthSync:  buildOpenClawOAuthAuthSyncShell(keys, llmKeyName),
 		OnboardFlags:   buildOnboardFlags(keys, llmKeyName, defaultModel),
+		RestoreReapply: joinShell(extraConfig, extraAuth),
 	}
 }
 

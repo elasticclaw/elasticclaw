@@ -1402,6 +1402,35 @@ func (s *Server) restoreCheckpointToSSH(clawID, user, host string) error {
 	return nil
 }
 
+// restoreCheckpointThenReapply runs restore, which overlays the claw's pending
+// checkpoint from the hub, and then reapply through run when a checkpoint was
+// pending. The overlay rewrites ~/.openclaw/openclaw.json and the legacy auth
+// profiles after bootstrap registered the providers, so a checkpoint older
+// than a multi-provider claw's registration would drop its extras. reapply is
+// openClawLLMBootstrap.RestoreReapply: "" for single-provider claws, which
+// keeps their provisioning unchanged. A failing reapply only logs, as a
+// failing extra never aborts bootstrap.
+func (s *Server) restoreCheckpointThenReapply(clawID, reapply string, restore func() error, run func(script string) error) error {
+	restoring := reapply != "" && s.pendingRestoreCheckpoint(clawID) != ""
+	if err := restore(); err != nil {
+		return err
+	}
+	if !restoring {
+		return nil
+	}
+	if err := run(reapply); err != nil {
+		log.Printf("[checkpoint] claw %s: re-registering extra LLM providers after restore failed (continuing): %s", shortID(clawID), sanitizeBootstrapError(err))
+	}
+	return nil
+}
+
+// bridgeOpenClawShell prefixes an OpenClaw snippet with what the replicated
+// and exedev bridge bootstrap runs it with: the user npm prefix holding
+// openclaw (ensureUserNPMBinOnPath in cmd/claw-bridge) and the LLM key exports.
+func bridgeOpenClawShell(llmKeyEnv, script string) string {
+	return "export PATH=\"$HOME/.local/bin:$PATH\"\n" + llmKeyEnv + script
+}
+
 func sshWriteBytes(ctx context.Context, client *gossh.Client, remote string, data []byte) error {
 	cmd := fmt.Sprintf("mkdir -p %s && cat > %s", checkpointShellQuote(filepath.Dir(remote)), checkpointShellQuote(remote))
 	return sshWriteSessionWithNewSession(ctx, cmd, func() (checkpointSSHSession, error) {
