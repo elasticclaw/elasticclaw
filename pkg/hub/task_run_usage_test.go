@@ -384,6 +384,152 @@ func TestHeartbeatIngestsTaskRunUsage(t *testing.T) {
 	}, "summary usage columns updated")
 }
 
+func TestNormalizeTaskRunUsageProviderAndModel(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"", ""},
+		{"   ", ""},
+		{"anthropic", "anthropic"},
+		{"OpenAI", "openai"},
+		{" openai ", "openai"},
+		{"azure-openai", "azure-openai"},
+		{strings.Repeat("a", 32), strings.Repeat("a", 32)},
+		{strings.Repeat("a", 33), "unknown"},
+		{"-openai", "unknown"},
+		{"open_ai", "unknown"},
+		{"<script>", "unknown"},
+		{"a b", "unknown"},
+		{strings.Repeat("x", 10*1024), "unknown"},
+	} {
+		if got := normalizeTaskRunUsageProvider(tc.in); got != tc.want {
+			t.Errorf("normalizeTaskRunUsageProvider(%.40q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"", ""},
+		{"   ", ""},
+		{"claude-sonnet-4-6", "claude-sonnet-4-6"},
+		{"gpt-5.5", "gpt-5.5"},
+		{"openai/gpt-5.5", "openai/gpt-5.5"},
+		{"Claude-Opus:latest+v2", "Claude-Opus:latest+v2"},
+		{strings.Repeat("m", 128), strings.Repeat("m", 128)},
+		{strings.Repeat("m", 129), "unknown"},
+		{"gpt 5", "unknown"},
+		{`gpt-"5"`, "unknown"},
+		{"'gpt-5'", "unknown"},
+		{"-gpt-5", "unknown"},
+		{"<script>", "unknown"},
+	} {
+		if got := normalizeTaskRunUsageModel(tc.in); got != tc.want {
+			t.Errorf("normalizeTaskRunUsageModel(%.40q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRecordTaskRunUsageNormalizesForgedProviderAndModel(t *testing.T) {
+	s, db := NewTestServerWithConfig(t, &types.HubConfig{ClawToken: "claw-token"}, "", "", "")
+	const clawID = "usage-forged"
+	conn := watchdogClaw(t, s, clawID)
+	runID, _, err := s.ensureTaskRunForClaw(clawID, TaskRunStart{RunKind: taskRunKindPRTask, OwnerType: taskRunOwnerFactory, AnalyticsEnabled: true, Tags: []string{}})
+	if err != nil {
+		t.Fatalf("create task run: %v", err)
+	}
+	cases := []struct {
+		session, provider, model string
+		wantProvider, wantModel  string
+	}{
+		{"upper", "OpenAI", "gpt-5.5", "openai", "gpt-5.5"},
+		{"script", "<script>", "claude-sonnet-4-6", "unknown", "claude-sonnet-4-6"},
+		{"space", "a b", "claude-sonnet-4-6", "unknown", "claude-sonnet-4-6"},
+		{"huge", strings.Repeat("x", 10*1024), "claude-sonnet-4-6", "unknown", "claude-sonnet-4-6"},
+		{"model-space", "anthropic", "claude sonnet", "anthropic", "unknown"},
+		{"model-quote", "anthropic", `claude"sonnet`, "anthropic", "unknown"},
+		{"model-long", "anthropic", strings.Repeat("m", 129), "anthropic", "unknown"},
+		// Not reported stays empty (contract change A5); the costs API maps it to unknown.
+		{"empty", "", "", "", ""},
+	}
+	for _, tc := range cases {
+		if err := wsjson.Write(context.Background(), conn, types.WSMessage{Type: "heartbeat", Payload: map[string]any{
+			"gateway_healthy": true, "session_key": tc.session,
+			"input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
+			"estimated_cost_usd": 0.01, "model": tc.model, "model_provider": tc.provider,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventuallyWatchdog(t, func() bool {
+		var n int
+		_ = db.QueryRow(`SELECT count(*) FROM task_run_usage WHERE run_id=?`, runID).Scan(&n)
+		return n == len(cases)
+	}, "forged usage rows ingested from heartbeats")
+	for _, tc := range cases {
+		var provider, model string
+		if err := db.QueryRow(`SELECT model_provider, model FROM task_run_usage WHERE run_id=? AND session_key=?`, runID, tc.session).Scan(&provider, &model); err != nil {
+			t.Fatalf("%s: %v", tc.session, err)
+		}
+		if provider != tc.wantProvider || model != tc.wantModel {
+			t.Errorf("%s: stored provider=%.40q model=%.40q, want %q/%q", tc.session, provider, model, tc.wantProvider, tc.wantModel)
+		}
+	}
+}
+
+// A VM forging thousands of distinct providers and models must not blow up the
+// costs response: each breakdown list stays at 20 rows plus one "other" row.
+func TestRecordTaskRunUsageForgedCardinalityKeepsCostsBreakdownBounded(t *testing.T) {
+	s, db, _ := newUsageTestServer(t)
+	defer db.Close()
+	now := time.Now().UTC()
+	if _, err := db.Exec(`UPDATE task_run_summaries SET started_at=? WHERE run_id='run-usage'`, now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// Ingest normalization is covered through heartbeats above; seed the 5000
+	// forged rows in one transaction through the same normalizers.
+	const forged = 5000
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range forged {
+		if _, err := tx.Exec(`INSERT INTO task_run_usage(id,tenant_id,run_id,session_key,model,model_provider,committed_total_tokens,committed_cost_usd,usage_day,first_seen_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			uuid.NewString(), "tenant", "run-usage", fmt.Sprintf("s-%04d", i),
+			normalizeTaskRunUsageModel(fmt.Sprintf("Model-%04d", i)), normalizeTaskRunUsageProvider(fmt.Sprintf("Forged-%04d", i)),
+			2, float64(i+1)/1000, now.Format("2006-01-02"), now.UnixMilli(), now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	response, err := s.readTaskRunAnalyticsCostsWithOptions(taskRunAnalyticsFilters{TenantID: "tenant"}, now, 30, "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.ByProvider) != 21 || len(response.ByModel) != 21 {
+		t.Fatalf("breakdown lengths = %d/%d, want 20 rows plus other", len(response.ByProvider), len(response.ByModel))
+	}
+	if top := response.ByProvider[0]; top.Provider != "forged-4999" || top.RunCount != 1 {
+		t.Fatalf("top provider = %+v, want lowercased forged-4999", top)
+	}
+	if top := response.ByModel[0]; top.Provider != "forged-4999" || top.Model != "Model-4999" {
+		t.Fatalf("top model = %+v", top)
+	}
+	otherProvider, otherModel := response.ByProvider[20], response.ByModel[20]
+	if otherProvider.Provider != "other" || otherProvider.RunCount != 1 || otherProvider.TotalTokens != 2*(forged-20) {
+		t.Fatalf("other provider = %+v", otherProvider)
+	}
+	if otherModel.Provider != "other" || otherModel.Model != "other" || otherModel.RunCount != 1 || otherModel.TotalTokens != 2*(forged-20) {
+		t.Fatalf("other model = %+v", otherModel)
+	}
+	var providerCost, modelCost float64
+	for i := range response.ByProvider {
+		providerCost += response.ByProvider[i].CostUsd
+		modelCost += response.ByModel[i].CostUsd
+	}
+	wantCost := float64(forged*(forged+1)/2) / 1000
+	if math.Abs(providerCost-wantCost) > 1e-6 || math.Abs(modelCost-wantCost) > 1e-6 {
+		t.Fatalf("breakdown cost = %v/%v, want %v", providerCost, modelCost, wantCost)
+	}
+}
+
 func TestMigrateBackfillsUsageDayFromUpdatedAt(t *testing.T) {
 	s, db, _ := newUsageTestServer(t)
 	defer db.Close()
