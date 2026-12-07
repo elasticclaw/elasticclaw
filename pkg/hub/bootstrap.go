@@ -202,6 +202,51 @@ print('OpenClaw extra providers registered: openai')
 PYEOF`
 }
 
+// buildOpenClawExtraAPIKeyAuthSyncShell returns one auth block per extra
+// provider, in order: it strips the provider's legacy auth-profiles.json
+// profiles and pastes the key from the provider's env var into OpenClaw's auth
+// store. The key travels on stdin only and a failed paste only logs
+// "[auth-sync] <provider>: paste failed", so the blocks never abort bootstrap.
+// A block is skipped when its env var is empty at run time. The script names
+// the env var only, never a key value or a key name.
+func buildOpenClawExtraAPIKeyAuthSyncShell(keys []*types.LLMKeyConfig, extras []string) string {
+	var blocks []string
+	for _, p := range extras {
+		profileID, ok := openClawExtraAPIKeyProfiles[p]
+		if !ok {
+			continue
+		}
+		key, status := providerKey(keys, p)
+		if status != providerKeyOK {
+			continue
+		}
+		envVar := key.EnvVarName()
+		blocks = append(blocks, fmt.Sprintf(`if [ -n "${%[1]s:-}" ]; then
+  python3 - <<'PYEOF'
+import json, os
+path = os.path.expanduser('~/.openclaw/agents/main/agent/auth-profiles.json')
+try:
+    with open(path) as f:
+        auth = json.load(f)
+except (FileNotFoundError, json.JSONDecodeError):
+    auth = None
+if isinstance(auth, dict):
+    profiles = auth.get('profiles') or {}
+    for name in [n for n, p in profiles.items() if isinstance(p, dict) and p.get('provider') == '%[2]s']:
+        profiles.pop(name)
+    (auth.get('order') or {}).pop('%[2]s', None)
+    if profiles:
+        with open(path, 'w') as f:
+            json.dump(auth, f, indent=2)
+    else:
+        os.remove(path)
+PYEOF
+  printf '%%s\n' "${%[1]s}" | openclaw models auth paste-api-key --provider %[2]s --profile-id %[3]s || echo "[auth-sync] %[2]s: paste failed, continuing" >&2
+fi`, envVar, p, profileID))
+	}
+	return strings.Join(blocks, "\n")
+}
+
 // buildOpenClawProviderConfig returns a python snippet that patches
 // ~/.openclaw/openclaw.json with the agent default and gateway settings.
 // Credentials are synced separately; see buildOpenClawAPIKeyAuthSyncShell.
