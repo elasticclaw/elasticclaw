@@ -2001,6 +2001,114 @@ func TestBuildOpenClawExtraProviderConfigRegistersOpenAIWildcard(t *testing.T) {
 	})
 }
 
+func TestBuildOpenClawExtraAPIKeyAuthSyncShell(t *testing.T) {
+	keys := multiProviderKeys()
+	for _, tc := range []struct{ provider, profile, envVar, keyName, keyValue string }{
+		{"openai", "openai:default", "OPENAI_API_KEY", "openai-main", "sk-test-openai"},
+		{"anthropic", "anthropic:default", "ANTHROPIC_API_KEY", "anthropic-main", "sk-test-anthropic"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{tc.provider})
+			assertContains(t, shell, "openclaw models auth paste-api-key", "uses OpenClaw to persist the auth store")
+			assertContains(t, shell, "--provider "+tc.provider, "writes the provider's auth")
+			assertContains(t, shell, "--profile-id "+tc.profile, "uses the provider's default profile id")
+			assertContains(t, shell, tc.envVar, "reads the provider's env var")
+			assertContains(t, shell, "[auth-sync] "+tc.provider+": paste failed", "logs a greppable failure marker")
+			assertNotContains(t, shell, tc.keyValue, "the key value")
+			assertNotContains(t, shell, tc.keyName, "the key name")
+		})
+	}
+	t.Run("both extras in order", func(t *testing.T) {
+		shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{"openai", "anthropic"})
+		if i, j := strings.Index(shell, "--provider openai"), strings.Index(shell, "--provider anthropic"); i < 0 || j < 0 || i > j {
+			t.Fatalf("expected openai block before anthropic block:\n%s", shell)
+		}
+	})
+	t.Run("provider without P2 key gets no block", func(t *testing.T) {
+		anthropicOnly := types.LLMKeysList{{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true}}
+		if shell := buildOpenClawExtraAPIKeyAuthSyncShell(anthropicOnly, []string{"openai"}); shell != "" {
+			t.Fatalf("expected no block, got %q", shell)
+		}
+	})
+	t.Run("provider outside the closed table gets no block", func(t *testing.T) {
+		grok := types.LLMKeysList{{Name: "grok-main", Provider: "grok", APIKey: "sk-test-grok"}}
+		if shell := buildOpenClawExtraAPIKeyAuthSyncShell(grok, []string{"grok"}); shell != "" {
+			t.Fatalf("expected no block, got %q", shell)
+		}
+	})
+}
+
+// fakeOpenClawHome returns a temp HOME whose bin/openclaw is the given shell
+// script, plus the PATH that puts it first.
+func fakeOpenClawHome(t *testing.T, fake string) (home, path string) {
+	t.Helper()
+	home = t.TempDir()
+	bin := filepath.Join(home, "bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "openclaw"), []byte(fake), 0o755); err != nil {
+		t.Fatalf("write fake openclaw: %v", err)
+	}
+	return home, bin + ":" + os.Getenv("PATH")
+}
+
+func requireBashAndPython(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not in PATH")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not in PATH")
+	}
+}
+
+func TestExtraAPIKeyAuthSyncPassesKeyOnStdinOnly(t *testing.T) {
+	requireBashAndPython(t)
+	const sentinel = "sk-test-SENTINEL-1234"
+	keys := types.LLMKeysList{
+		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+		{Name: "openai-main", Provider: "openai", APIKey: sentinel, Default: true},
+	}
+	shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{"openai"})
+	assertNotContains(t, shell, sentinel, "the key value")
+
+	home, path := fakeOpenClawHome(t, "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$HOME/argv\"\ncat > \"$HOME/stdin\"\n")
+	cmd := exec.Command("bash", "-c", shell)
+	cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+path, "OPENAI_API_KEY="+sentinel)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run extra auth sync: %v\n%s", err, out)
+	}
+	if strings.Contains(string(out), sentinel) {
+		t.Fatalf("key leaked to stdout/stderr: %s", out)
+	}
+	argv, err := os.ReadFile(filepath.Join(home, "argv"))
+	if err != nil {
+		t.Fatalf("openclaw was not called: %v", err)
+	}
+	if strings.Contains(string(argv), sentinel) {
+		t.Fatalf("key leaked into argv: %s", argv)
+	}
+	assertContains(t, string(argv), "--provider openai --profile-id openai:default", "pastes the openai profile")
+	stdinPath := filepath.Join(home, "stdin")
+	if stdin, _ := os.ReadFile(stdinPath); strings.TrimSpace(string(stdin)) != sentinel {
+		t.Fatalf("key not passed on stdin: %q", stdin)
+	}
+	err = filepath.WalkDir(home, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || p == stdinPath {
+			return err
+		}
+		if data, _ := os.ReadFile(p); strings.Contains(string(data), sentinel) {
+			t.Errorf("key written to %s", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk home: %v", err)
+	}
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 func assertContains(t *testing.T, s, substr, desc string) {
