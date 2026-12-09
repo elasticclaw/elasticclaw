@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/elasticclaw/elasticclaw/pkg/cliversion"
@@ -1710,7 +1711,7 @@ bash /bootstrap.sh 2>&1
 // ── Single-provider golden files ─────────────────────────────────────────────
 
 // bootstrapGoldenFixture is a single-provider claw whose OpenClaw bootstrap
-// output was captured in testdata/bootstrap_golden at the anchor sha, before
+// output was captured in testdata/bootstrap_golden.json at the anchor sha, before
 // multi-provider support existed. providers lists the stored provider sets
 // that must keep producing exactly that output.
 type bootstrapGoldenFixture struct {
@@ -1813,13 +1814,32 @@ func bootstrapGoldenScript(defaultModel, provider, providerConfig, apiKeyAuthSyn
 	return GenerateReplicatedBootstrapScript(p)
 }
 
+var (
+	bootstrapGoldenOnce sync.Once
+	bootstrapGoldenData map[string]map[string]string
+	bootstrapGoldenErr  error
+)
+
+// readBootstrapGolden returns one captured field of one fixture from
+// testdata/bootstrap_golden.json ({fixture: {field: output}}).
 func readBootstrapGolden(t *testing.T, fixture, field string) string {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("testdata", "bootstrap_golden", fixture+"."+field+".golden"))
-	if err != nil {
-		t.Fatalf("read golden %s.%s: %v", fixture, field, err)
+	bootstrapGoldenOnce.Do(func() {
+		data, err := os.ReadFile(filepath.Join("testdata", "bootstrap_golden.json"))
+		if err != nil {
+			bootstrapGoldenErr = err
+			return
+		}
+		bootstrapGoldenErr = json.Unmarshal(data, &bootstrapGoldenData)
+	})
+	if bootstrapGoldenErr != nil {
+		t.Fatalf("load bootstrap golden: %v", bootstrapGoldenErr)
 	}
-	return string(data)
+	value, ok := bootstrapGoldenData[fixture][field]
+	if !ok {
+		t.Fatalf("golden %s.%s missing from testdata/bootstrap_golden.json", fixture, field)
+	}
+	return value
 }
 
 // bootstrapGoldenFields maps the golden file field names to the bundle fields
