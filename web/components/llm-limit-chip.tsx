@@ -156,7 +156,7 @@ export function LLMProviderLimitChip({ limit, className, compact = false }: LLMP
     <Tooltip>
       <TooltipTrigger asChild>
         <span
-          aria-label={`${name} out of allowance${until}; this agent is not using it, so it is not paused`}
+          aria-label={`${name} out of allowance${until}; this agent is not using it, so this limit does not pause it`}
           className={cn(
             "inline-flex h-6 max-w-full items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-muted/50 px-2 text-[11px] font-medium text-muted-foreground",
             className
@@ -171,8 +171,8 @@ export function LLMProviderLimitChip({ limit, className, compact = false }: LLMP
         {limit.retry_at
           ? ` until ${formatLLMLimitDeadline(limit.retry_at)} (${formatLLMLimitDeadlineUTC(limit.retry_at)})`
           : ""}
-        . The agent is running on another provider right now, so it is not
-        paused and keeps working.
+        . The agent is not using {name} right now, so this limit does not pause
+        it.
       </TooltipContent>
     </Tooltip>
   )
