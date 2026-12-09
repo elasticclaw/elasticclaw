@@ -1064,3 +1064,18 @@ func TestValidateWorkflowAgainstWorkspaceRejectsStateModel(t *testing.T) {
 		t.Fatalf("pair validation error = %v, want codex rejection naming states.implementing.model", err)
 	}
 }
+
+func TestParseWorkflowNullStateModelIsRejectedAsEmpty(t *testing.T) {
+	doc := "schema_version: 2\nname: wf\ninitial_state: work\nstates:\n  work:\n    phase: build\n    model:\n  done:\n    phase: done\n    terminal: true\n"
+	wf, err := v2.ParseWorkflow([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wf.States["work"].Model == nil || *wf.States["work"].Model != "" {
+		t.Fatalf("null model must be present and empty, got %v", wf.States["work"].Model)
+	}
+	_, err = v2.ValidateWorkflow(wf)
+	if err == nil || !strings.Contains(err.Error(), "model must not be empty") {
+		t.Fatalf("ValidateWorkflow() = %v, want model must not be empty", err)
+	}
+}

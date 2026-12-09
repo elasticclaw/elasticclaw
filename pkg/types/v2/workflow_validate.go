@@ -73,7 +73,26 @@ func ParseWorkflow(data []byte) (*Workflow, error) {
 		return nil, fmt.Errorf("parse workflow: %w", err)
 	}
 	wf.Raw = raw
+	markNullStateModels(&wf, raw)
 	return &wf, nil
+}
+
+// markNullStateModels turns a null state `model:` (decoded as a nil pointer, so
+// indistinguishable from an absent key) into a present empty model, which
+// ValidateWorkflow then rejects like model: "".
+func markNullStateModels(wf *Workflow, raw map[string]interface{}) {
+	states, _ := raw["states"].(map[string]interface{})
+	for name, st := range wf.States {
+		if st.Model != nil {
+			continue
+		}
+		fields, _ := states[name].(map[string]interface{})
+		if value, ok := fields["model"]; ok && value == nil {
+			empty := ""
+			st.Model = &empty
+			wf.States[name] = st
+		}
+	}
 }
 
 // ValidateWorkflow structurally validates a workflow v2 document (without

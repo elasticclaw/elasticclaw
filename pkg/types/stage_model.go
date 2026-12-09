@@ -43,14 +43,15 @@ func ParseStageModel(raw string) (provider string, err error) {
 }
 
 // PipelineStageModels reads id/terminal/model of every stage of a v1 pipeline YAML
-// with a minimal struct (Model *string). It never calls pipeline.Parse (no import
+// with a minimal struct. The model is read as a yaml.Node so a null value
+// (`model:`) counts as present-but-empty instead of absent. It never calls pipeline.Parse (no import
 // cycle, and it stays lenient about every other key).
 func PipelineStageModels(pipelineYAML string) ([]StageModelRef, error) {
 	var doc struct {
 		Stages []struct {
-			ID       string  `yaml:"id"`
-			Terminal bool    `yaml:"terminal"`
-			Model    *string `yaml:"model"`
+			ID       string    `yaml:"id"`
+			Terminal bool      `yaml:"terminal"`
+			Model    yaml.Node `yaml:"model"` // Kind 0 = key absent; a null value (`model:`) is present but empty
 		} `yaml:"stages"`
 	}
 	if err := yaml.Unmarshal([]byte(pipelineYAML), &doc); err != nil {
@@ -61,9 +62,9 @@ func PipelineStageModels(pipelineYAML string) ([]StageModelRef, error) {
 	}
 	refs := make([]StageModelRef, len(doc.Stages))
 	for i, stage := range doc.Stages {
-		refs[i] = StageModelRef{StageID: stage.ID, Terminal: stage.Terminal, Present: stage.Model != nil}
-		if stage.Model != nil {
-			refs[i].Model = *stage.Model
+		refs[i] = StageModelRef{StageID: stage.ID, Terminal: stage.Terminal, Present: stage.Model.Kind != 0}
+		if stage.Model.Kind == yaml.ScalarNode && stage.Model.Tag != "!!null" {
+			refs[i].Model = stage.Model.Value
 		}
 	}
 	return refs, nil

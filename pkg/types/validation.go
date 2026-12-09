@@ -282,7 +282,11 @@ func (w *WorkflowConfig) Validate() error {
 // error is already reported by validateWorkflowTriggerSources, so it is ignored.
 func validateWorkflowStageModels(w *WorkflowConfig) error {
 	var refs []StageModelRef
-	if len(w.Stages) > 0 {
+	if strings.TrimSpace(w.RawConfig) != "" {
+		// The raw document is what gets persisted and keeps a null `model:` that
+		// the typed Stages cannot represent, so it is the authoritative source.
+		refs, _ = PipelineStageModels(w.RawConfig)
+	} else if len(w.Stages) > 0 {
 		refs = make([]StageModelRef, len(w.Stages))
 		for i, stage := range w.Stages {
 			refs[i] = StageModelRef{StageID: stage.ID, Terminal: stage.Terminal, Present: stage.Model != nil}
