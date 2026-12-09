@@ -241,12 +241,16 @@ func TestCheckpointRestoreReappliesExtraProviders(t *testing.T) {
 			if model := cfg["agents"].(map[string]any)["defaults"].(map[string]any)["model"]; model != "anthropic/claude-sonnet-4-6" {
 				t.Fatalf("reapply changed the restored default model: %v", model)
 			}
-			profiles, _ := readJSONFile(t, authProfiles)["profiles"].(map[string]any)
-			if _, ok := profiles["openai:stale"]; ok {
-				t.Fatal("stale legacy openai profile survived the reapply")
-			}
-			if _, ok := profiles["anthropic:default"]; !ok {
-				t.Fatal("reapply removed the restored anthropic profile")
+			// Legacy anthropic and openai profiles from the stale checkpoint are cleared
+			// (OpenClaw refuses auth operations while they remain); the file goes away
+			// once nothing else is left in it.
+			if _, err := os.Stat(authProfiles); err == nil {
+				profiles, _ := readJSONFile(t, authProfiles)["profiles"].(map[string]any)
+				for name, entry := range profiles {
+					if p, _ := entry.(map[string]any); p["provider"] == "openai" || p["provider"] == "anthropic" {
+						t.Fatalf("legacy profile %q survived the reapply", name)
+					}
+				}
 			}
 			if pasted, _ := os.ReadFile(pastedOpenAI); strings.TrimSpace(string(pasted)) != "sk-test-openai" {
 				t.Fatalf("openai key not pasted again after the restore: %q", pasted)
