@@ -352,20 +352,21 @@ func TestExtraAPIKeyAuthSyncStripsLegacyProfiles(t *testing.T) {
 		}
 	}
 
-	t.Run("other providers' profiles kept", func(t *testing.T) {
+	t.Run("legacy anthropic and the provider's profiles removed, others kept", func(t *testing.T) {
 		home, path := fakeOpenClawHome(t, recordingOpenClaw)
 		writeAuth(t, home, map[string]any{
 			"version": float64(1),
 			"profiles": map[string]any{
 				"anthropic:default": map[string]any{"provider": "anthropic", "type": "api_key"},
+				"grok:default":      map[string]any{"provider": "grok", "type": "api_key"},
 				"openai:legacy":     map[string]any{"provider": "openai", "type": "api_key"},
 			},
-			"order": map[string]any{"anthropic": []any{"anthropic:default"}, "openai": []any{"openai:legacy"}},
+			"order": map[string]any{"anthropic": []any{"anthropic:default"}, "grok": []any{"grok:default"}, "openai": []any{"openai:legacy"}},
 		})
 		runExtraAPIKeyAuthSync(t, shell, home, path, "OPENAI_API_KEY=sk-test-openai")
 		data, err := os.ReadFile(authProfilesPath(home))
 		if err != nil {
-			t.Fatalf("auth-profiles.json removed although an anthropic profile remains: %v", err)
+			t.Fatalf("auth-profiles.json removed although a grok profile remains: %v", err)
 		}
 		var got map[string]any
 		if err := json.Unmarshal(data, &got); err != nil {
@@ -373,11 +374,28 @@ func TestExtraAPIKeyAuthSyncStripsLegacyProfiles(t *testing.T) {
 		}
 		want := map[string]any{
 			"version":  float64(1),
-			"profiles": map[string]any{"anthropic:default": map[string]any{"provider": "anthropic", "type": "api_key"}},
-			"order":    map[string]any{"anthropic": []any{"anthropic:default"}},
+			"profiles": map[string]any{"grok:default": map[string]any{"provider": "grok", "type": "api_key"}},
+			"order":    map[string]any{"grok": []any{"grok:default"}},
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("auth-profiles.json = %#v, want %#v", got, want)
+		}
+		if argv, _ := os.ReadFile(filepath.Join(home, "argv")); !strings.Contains(string(argv), "--provider openai --profile-id openai:default") {
+			t.Fatalf("openai key not pasted: %q", argv)
+		}
+	})
+	t.Run("paste succeeds despite a restored legacy anthropic profile", func(t *testing.T) {
+		// OpenClaw 2026.9.4 refuses every auth operation while an Anthropic
+		// profile remains in the legacy file; the stub reproduces that.
+		blocking := "#!/bin/sh\nif grep -q anthropic \"$HOME/.openclaw/agents/main/agent/auth-profiles.json\" 2>/dev/null; then echo 'requires legacy credential migration' >&2; cat >/dev/null; exit 1; fi\nprintf '%s\\n' \"$*\" >> \"$HOME/argv\"\ncat >/dev/null\n"
+		home, path := fakeOpenClawHome(t, blocking)
+		writeAuth(t, home, map[string]any{
+			"profiles": map[string]any{"anthropic:default": map[string]any{"provider": "anthropic", "type": "api_key"}},
+			"order":    map[string]any{"anthropic": []any{"anthropic:default"}},
+		})
+		out := runExtraAPIKeyAuthSync(t, shell, home, path, "OPENAI_API_KEY=sk-test-openai")
+		if strings.Contains(out, "paste failed") {
+			t.Fatalf("extra paste blocked by the legacy anthropic profile: %s", out)
 		}
 		if argv, _ := os.ReadFile(filepath.Join(home, "argv")); !strings.Contains(string(argv), "--provider openai --profile-id openai:default") {
 			t.Fatalf("openai key not pasted: %q", argv)

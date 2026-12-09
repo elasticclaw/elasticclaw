@@ -204,7 +204,8 @@ PYEOF`
 
 // buildOpenClawExtraAPIKeyAuthSyncShell returns one auth block per extra
 // provider, in order: it strips the provider's legacy auth-profiles.json
-// profiles and pastes the key from the provider's env var into OpenClaw's auth
+// profiles (and any legacy Anthropic profile, which blocks every auth
+// operation in OpenClaw 2026.9.4) and pastes the key from the provider's env var into OpenClaw's auth
 // store. The key travels on stdin only and a failed paste only logs
 // "[auth-sync] <provider>: paste failed", so the blocks never abort bootstrap.
 // A block is skipped when its env var is empty at run time. The script names
@@ -232,9 +233,13 @@ except (FileNotFoundError, json.JSONDecodeError):
     auth = None
 if isinstance(auth, dict):
     profiles = auth.get('profiles') or {}
-    for name in [n for n, p in profiles.items() if isinstance(p, dict) and p.get('provider') == '%[2]s']:
+    # OpenClaw refuses every auth operation while an Anthropic profile remains in
+    # the legacy file, so drop those too before pasting an extra provider's key.
+    legacy = {'anthropic', '%[2]s'}
+    for name in [n for n, p in profiles.items() if isinstance(p, dict) and p.get('provider') in legacy]:
         profiles.pop(name)
-    (auth.get('order') or {}).pop('%[2]s', None)
+    for provider in legacy:
+        (auth.get('order') or {}).pop(provider, None)
     if profiles:
         with open(path, 'w') as f:
             json.dump(auth, f, indent=2)
