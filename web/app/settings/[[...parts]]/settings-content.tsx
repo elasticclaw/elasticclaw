@@ -410,9 +410,10 @@ export default function SettingsSectionPage() {
         setSelectedWorkspace((current) => resolveWorkspace(data, routeWorkspace, current))
       })
       .catch(() => {
-        // This page must not present the cached list as current once its
-        // re-fetch failed. The cache itself stays: the next remount paints
-        // from it while asking again, as any remount does.
+        // A list the hub just failed to confirm is not current: kept, the next
+        // remount would redirect to and query a workspace that may be gone.
+        // Losing the instant paint after a failure is the cheaper mistake.
+        workspacesCache = null
         setWorkspaces([])
         setSelectedWorkspace("")
         setWorkspacesFailed(true)
