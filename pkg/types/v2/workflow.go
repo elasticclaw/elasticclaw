@@ -3,7 +3,10 @@ package v2
 import (
 	"fmt"
 	"path"
+	"sort"
 	"strings"
+
+	"github.com/elasticclaw/elasticclaw/pkg/types"
 )
 
 // Workflow is the authored workflow v2 document (issue #544).
@@ -75,6 +78,30 @@ type State struct {
 	Terminal    bool                   `yaml:"terminal,omitempty" json:"terminal,omitempty"`
 	Invariant   map[string]interface{} `yaml:"invariant,omitempty" json:"invariant,omitempty"`
 	OnEnter     *StateActions          `yaml:"on_enter,omitempty" json:"on_enter,omitempty"`
+	// Model is the optional `provider/model` of this state. A pointer keeps an
+	// explicit `model: ""` distinguishable from an absent key.
+	Model *string `yaml:"model,omitempty" json:"model,omitempty"`
+}
+
+// StageModels returns the `model` of every state, sorted by state name.
+func (wf *Workflow) StageModels() []types.StageModelRef {
+	if wf == nil || len(wf.States) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(wf.States))
+	for name := range wf.States {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	refs := make([]types.StageModelRef, len(names))
+	for i, name := range names {
+		st := wf.States[name]
+		refs[i] = types.StageModelRef{StageID: name, Terminal: st.Terminal, Present: st.Model != nil}
+		if st.Model != nil {
+			refs[i].Model = *st.Model
+		}
+	}
+	return refs
 }
 
 // DisplayPhase is the stable product-level lifecycle shown to operators. The

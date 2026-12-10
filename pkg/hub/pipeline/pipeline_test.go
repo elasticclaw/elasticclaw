@@ -1289,3 +1289,47 @@ func TestInitialPlanEnabled(t *testing.T) {
 		})
 	}
 }
+
+func TestPipelineParseAcceptsStageModel(t *testing.T) {
+	p, err := pipeline.Parse([]byte(`
+stages:
+  - id: plan
+    entry: true
+    model: anthropic/claude-sonnet-4-6
+  - id: quick
+    model: haiku
+  - id: cli
+    model: codex/x
+  - id: unset
+  - id: done
+    terminal: true
+    model: openai/gpt-5.5
+`))
+	if err != nil {
+		t.Fatalf("Parse must stay lenient about stage models, got: %v", err)
+	}
+	want := map[string]string{
+		"plan":  "anthropic/claude-sonnet-4-6",
+		"quick": "haiku",
+		"cli":   "codex/x",
+		"unset": "",
+		"done":  "openai/gpt-5.5",
+	}
+	if len(p.Stages) != len(want) {
+		t.Fatalf("expected %d stages, got %d", len(want), len(p.Stages))
+	}
+	for _, stage := range p.Stages {
+		if stage.Model != want[stage.ID] {
+			t.Fatalf("stage %q Model = %q, want %q", stage.ID, stage.Model, want[stage.ID])
+		}
+	}
+
+	direct := &pipeline.Pipeline{Stages: []pipeline.Stage{
+		{ID: "a", Entry: true, Model: "haiku"},
+		{ID: "b", Model: "codex/x"},
+		{ID: "c", Terminal: true, Model: "openai/gpt-5.5"},
+	}}
+	if err := direct.Validate(); err != nil {
+		t.Fatalf("Validate must not check stage models, got: %v", err)
+	}
+}

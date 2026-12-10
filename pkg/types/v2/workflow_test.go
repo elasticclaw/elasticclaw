@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/elasticclaw/elasticclaw/pkg/types"
 	v2 "github.com/elasticclaw/elasticclaw/pkg/types/v2"
 )
 
@@ -912,5 +913,169 @@ func TestDeliveryBranchSelectors(t *testing.T) {
 	selector := &v2.PullRequestDelivery{Branches: []v2.PullRequestBranch{{Repository: "app", Pattern: "deps/ts-minor-*"}}}
 	if !selector.MatchesBranch("app", "deps/ts-minor-123") || selector.MatchesBranch("other", "deps/ts-minor-123") || selector.MatchesBranch("app", "deps/ts-major-123") || selector.MatchesBranch("app", "deps/ts-minor-123/nested") {
 		t.Fatal("unexpected glob matching")
+	}
+}
+
+func TestParseWorkflowStateModel(t *testing.T) {
+	wf, err := v2.ParseWorkflow([]byte(`
+schema_version: 2
+name: state-models
+initial_state: zeta
+states:
+  zeta:
+    model: openai/gpt-5.5
+  alpha:
+    model: ""
+  mid: {}
+  done:
+    terminal: true
+    model: anthropic/claude-sonnet-4-6
+`))
+	if err != nil {
+		t.Fatalf("ParseWorkflow must accept states.<s>.model: %v", err)
+	}
+	if m := wf.States["zeta"].Model; m == nil || *m != "openai/gpt-5.5" {
+		t.Fatalf("zeta Model = %v, want openai/gpt-5.5", m)
+	}
+	if m := wf.States["alpha"].Model; m == nil || *m != "" {
+		t.Fatalf("alpha Model = %v, want present-empty", m)
+	}
+	if m := wf.States["mid"].Model; m != nil {
+		t.Fatalf("mid Model = %q, want nil", *m)
+	}
+
+	refs := wf.StageModels()
+	want := []types.StageModelRef{
+		{StageID: "alpha", Model: "", Present: true},
+		{StageID: "done", Model: "anthropic/claude-sonnet-4-6", Present: true, Terminal: true},
+		{StageID: "mid"},
+		{StageID: "zeta", Model: "openai/gpt-5.5", Present: true},
+	}
+	if len(refs) != len(want) {
+		t.Fatalf("StageModels() = %+v, want %+v", refs, want)
+	}
+	for i := range want {
+		if refs[i] != want[i] {
+			t.Fatalf("StageModels()[%d] = %+v, want %+v", i, refs[i], want[i])
+		}
+	}
+
+	var nilWF *v2.Workflow
+	if refs := nilWF.StageModels(); refs != nil {
+		t.Fatalf("nil workflow StageModels() = %+v, want nil", refs)
+	}
+}
+
+func TestValidateWorkflowStateModels(t *testing.T) {
+	cases := []struct {
+		name     string
+		model    string // YAML line value; empty means no model key
+		terminal bool
+		wantErr  string
+	}{
+		{name: "valid anthropic", model: `anthropic/claude-sonnet-4-6`},
+		{name: "valid openai", model: `openai/gpt-5.5`},
+		{name: "valid ollama", model: `"ollama/qwen2.5-coder:1.5b"`},
+		{name: "absent"},
+		{name: "terminal without model", terminal: true},
+		{name: "present empty", model: `""`, wantErr: "model must not be empty"},
+		{name: "malformed", model: `haiku`, wantErr: `must be "<provider>/<model>"`},
+		{name: "malformed newline", model: `"openai/a\nb"`, wantErr: `"openai/a\nb"`},
+		{name: "unknown provider", model: `groq/llama`, wantErr: `unknown provider "groq"`},
+		{name: "codex", model: `codex/gpt-5.5`, wantErr: "codex/* is a CLI runtime"},
+		{name: "terminal with valid model", model: `openai/gpt-5.5`, terminal: true, wantErr: "model is not allowed on terminal stages"},
+		{name: "terminal with empty model", model: `""`, terminal: true, wantErr: "model is not allowed on terminal stages"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateID := "work"
+			if tc.terminal {
+				stateID = "done"
+			}
+			workModel, doneModel := "", ""
+			if tc.model != "" {
+				line := "\n    model: " + tc.model
+				if tc.terminal {
+					doneModel = line
+				} else {
+					workModel = line
+				}
+			}
+			doc := fmt.Sprintf(`
+schema_version: 2
+name: state-model-wf
+initial_state: work
+states:
+  work:
+    description: Working.%s
+  done:
+    terminal: true%s
+`, workModel, doneModel)
+			wf, err := v2.ParseWorkflow([]byte(doc))
+			if err != nil {
+				t.Fatalf("ParseWorkflow: %v\n%s", err, doc)
+			}
+			_, err = v2.ValidateWorkflow(wf)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ValidateWorkflow error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("ValidateWorkflow = nil, want error containing %q", tc.wantErr)
+			}
+			msg := err.Error()
+			for _, want := range []string{tc.wantErr, `workflow "state-model-wf"`, "states." + stateID + ".model"} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("ValidateWorkflow error = %q, want it to contain %q", msg, want)
+				}
+			}
+			if strings.ContainsAny(msg, "\n\r") {
+				t.Fatalf("ValidateWorkflow error contains a raw line break: %q", msg)
+			}
+		})
+	}
+}
+
+func TestValidateWorkflowAgainstWorkspaceRejectsStateModel(t *testing.T) {
+	const anchor = "    description: Work is in progress.\n"
+	if !strings.Contains(validWorkflowYAML, anchor) {
+		t.Fatalf("fixture anchor %q missing from validWorkflowYAML", anchor)
+	}
+	withModel := func(model string) []byte {
+		return []byte(strings.Replace(validWorkflowYAML, anchor, anchor+"    model: "+model+"\n", 1))
+	}
+
+	if _, _, err := v2.ParseAndValidateWorkflowPair(withModel("openai/gpt-5.5"), []byte(validWorkspaceYAML)); err != nil {
+		t.Fatalf("pair with valid state model: %v", err)
+	}
+
+	ws, err := v2.ParseAndValidateWorkspace([]byte(validWorkspaceYAML))
+	if err != nil {
+		t.Fatalf("workspace: %v", err)
+	}
+	wf, err := v2.ParseWorkflow(withModel("codex/x"))
+	if err != nil {
+		t.Fatalf("ParseWorkflow: %v", err)
+	}
+	_, err = v2.ValidateWorkflowAgainstWorkspace(wf, ws)
+	if err == nil || !strings.Contains(err.Error(), "states.implementing.model") || !strings.Contains(err.Error(), "codex/* is a CLI runtime") {
+		t.Fatalf("pair validation error = %v, want codex rejection naming states.implementing.model", err)
+	}
+}
+
+func TestParseWorkflowNullStateModelIsRejectedAsEmpty(t *testing.T) {
+	doc := "schema_version: 2\nname: wf\ninitial_state: work\nstates:\n  work:\n    phase: build\n    model:\n  done:\n    phase: done\n    terminal: true\n"
+	wf, err := v2.ParseWorkflow([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wf.States["work"].Model == nil || *wf.States["work"].Model != "" {
+		t.Fatalf("null model must be present and empty, got %v", wf.States["work"].Model)
+	}
+	_, err = v2.ValidateWorkflow(wf)
+	if err == nil || !strings.Contains(err.Error(), "model must not be empty") {
+		t.Fatalf("ValidateWorkflow() = %v, want model must not be empty", err)
 	}
 }
