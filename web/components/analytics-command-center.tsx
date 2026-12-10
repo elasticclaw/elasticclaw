@@ -545,7 +545,9 @@ function AnalyticsCommandCenterInner({ canViewCosts = false }: { canViewCosts?: 
 
   // Until the first load settles every widget would say "no data"; that is a
   // claim about the period, not about the request still in flight.
-  const initialLoading = summary === undefined && !error
+  // A first load that failed is unknown too: it gets an error and a retry,
+  // never the empty widgets.
+  const neverLoaded = summary === undefined
 
   return (
     <main className="h-full overflow-auto bg-background">
@@ -554,9 +556,16 @@ function AnalyticsCommandCenterInner({ canViewCosts = false }: { canViewCosts?: 
           <h1 className="text-2xl font-semibold tracking-tight">Analytics</h1>
         </header>
         <FilterBar filters={filters} options={options} workspaces={workspaceNames} onChange={setFilters} />
-        {error && <p className="text-sm text-destructive">{error}</p>}
+        {error && !neverLoaded && <p className="text-sm text-destructive">{error}</p>}
 
-        {initialLoading ? <AnalyticsSkeleton canViewCosts={canViewCosts} /> : (<>
+        {neverLoaded ? (
+          error ? (
+            <div className="rounded-lg border border-border p-6 text-center" role="alert">
+              <p className="text-sm text-destructive">{error}</p>
+              <Button type="button" variant="outline" size="sm" className="mt-4" onClick={() => void load()}>Retry</Button>
+            </div>
+          ) : <AnalyticsSkeleton canViewCosts={canViewCosts} />
+        ) : (<>
         <KpiStrip>
           <KpiGroupLabel title="Effectiveness" />
             <Kpi
