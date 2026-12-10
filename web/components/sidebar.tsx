@@ -405,7 +405,12 @@ export const Sidebar = memo(function Sidebar({
           >
             <ViewToggleIcon className="size-4" />
           </Button>
-          {isAdmin && (
+          {!adminChecked && (
+            <div className="flex size-8 items-center justify-center" aria-hidden="true">
+              <Skeleton className="size-4" />
+            </div>
+          )}
+          {adminChecked && isAdmin && (
             <Button
               variant="ghost"
               size="icon"
