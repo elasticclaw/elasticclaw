@@ -424,7 +424,7 @@ export function HomeShell() {
       activityLines={sidebarActivity}
       subagentLines={sidebarSubagents}
       isAdmin={isAdmin}
-      adminChecked={adminChecked || adminCheckFailed}
+      adminChecked={adminChecked}
       loading={loading}
       onSelectWorkflow={setSelectedWorkflow}
       view={view}
@@ -500,7 +500,7 @@ export function HomeShell() {
           <MobileTabBar
             view={view}
             isAdmin={isAdmin}
-            adminChecked={adminChecked || adminCheckFailed}
+            adminChecked={adminChecked}
             onSelectAgents={() => { if (view === "analytics") handleToggleView() }}
             onSelectAnalytics={() => { if (view === "agents") handleToggleView() }}
           />
