@@ -936,7 +936,7 @@ function Kpi({ label, value, change, good, cost, onClick, title }: { label: stri
 }
 function AnalyticsSkeleton({ canViewCosts }: { canViewCosts: boolean }) {
   return (
-    <div className="space-y-5" aria-label="Loading analytics">
+    <div className="space-y-5" role="status" aria-label="Loading analytics">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 xl:grid-cols-6">
         {Array.from({ length: canViewCosts ? 6 : 3 }, (_, index) => <Skeleton key={index} className="h-[72px]" />)}
       </div>

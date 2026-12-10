@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils"
 
 export function SidebarListSkeleton({ rows = 6 }: { rows?: number }) {
   return (
-    <div className="space-y-1 px-3 py-2" aria-label="Loading agents">
+    <div className="space-y-1 px-3 py-2" role="status" aria-label="Loading agents">
       {Array.from({ length: rows }, (_, index) => (
         <div key={index} className="flex items-center gap-2 py-2">
           <Skeleton className="size-2 rounded-full" />
@@ -26,6 +26,7 @@ export function BoardSkeleton({ isMobile = false }: { isMobile?: boolean }) {
         "h-full p-3",
         isMobile ? "space-y-3 overflow-hidden" : "flex gap-6 overflow-hidden items-stretch"
       )}
+      role="status"
       aria-label="Loading agents"
     >
       {Array.from({ length: isMobile ? 3 : 2 }, (_, index) => (
@@ -52,7 +53,7 @@ export function BoardSkeleton({ isMobile = false }: { isMobile?: boolean }) {
 
 export function ConversationSkeleton() {
   return (
-    <main className="flex-1 flex flex-col bg-background min-w-0 overflow-hidden" aria-label="Loading agent">
+    <main className="flex-1 flex flex-col bg-background min-w-0 overflow-hidden" aria-label="Loading agent" aria-busy="true">
       <header className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2.5">
         <Skeleton className="size-4" />
         <Skeleton className="h-4 w-48" />

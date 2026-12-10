@@ -312,7 +312,7 @@ function resolveWorkspace(list: Workspace[], routeWorkspace: string, current: st
 
 function SectionSkeleton() {
   return (
-    <div className="space-y-6" aria-label="Loading">
+    <div className="space-y-6" role="status" aria-label="Loading">
       <div className="space-y-2">
         <Skeleton className="h-5 w-40" />
         <Skeleton className="h-4 w-full max-w-md" />
@@ -609,7 +609,7 @@ export default function SettingsSectionPage() {
         {/* Left nav */}
         <aside className="w-56 border-r border-border p-4 flex flex-col overflow-y-auto">
           {workspacesLoading ? (
-            <div className="mb-1 flex h-10 items-center gap-3 px-3" aria-label="Loading workspaces">
+            <div className="mb-1 flex h-10 items-center gap-3 px-3" role="status" aria-label="Loading workspaces">
               <Skeleton className="size-5 rounded" />
               <Skeleton className="h-4 flex-1" />
             </div>
