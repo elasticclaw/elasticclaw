@@ -410,7 +410,11 @@ export default function SettingsSectionPage() {
         setSelectedWorkspace((current) => resolveWorkspace(data, routeWorkspace, current))
       })
       .catch(() => {
-        setWorkspaces((current) => current ?? [])
+        // The cached list was only a stand-in for this answer; a failed
+        // re-fetch must not leave it looking current.
+        workspacesCache = null
+        setWorkspaces([])
+        setSelectedWorkspace("")
         setWorkspacesFailed(true)
       })
   }, [routeWorkspace])
