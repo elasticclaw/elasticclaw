@@ -38,10 +38,13 @@ function loadBranding(): Promise<void> {
 
   const hubUrl = getHubUrl()
   pending = fetch(`${hubUrl}/api/branding`)
-    .then(r => r.ok ? r.json() : null)
+    .then(r => {
+      // A failed answer says nothing about the name: it takes the catch path,
+      // so it never overwrites a stored name with the default.
+      if (!r.ok) throw new Error(`branding ${r.status}`)
+      return r.json()
+    })
     .then(d => {
-      // Branding is non-critical; cache the fallback for this page lifetime
-      // so shared layout consumers do not repeatedly retry a failed endpoint.
       fetched = {
         appName: d?.appName || DEFAULT.appName,
         logoUrl: d?.logoUrl || DEFAULT.logoUrl,
@@ -49,6 +52,8 @@ function loadBranding(): Promise<void> {
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(fetched)) } catch { /* best effort */ }
     })
     .catch(() => {
+      // Held for this page only, so shared consumers do not retry a failing
+      // endpoint; the next load asks again.
       fetched = readStored() ?? DEFAULT
     })
     .finally(() => {
