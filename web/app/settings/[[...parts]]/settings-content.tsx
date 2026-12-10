@@ -296,8 +296,13 @@ const WORKSPACE_PLACEHOLDER = "_workspace"
 
 // Every settings URL change remounts this page (the catch-all segment is keyed
 // by its params), so the last list is kept to paint the next mount at once
-// while it is re-fetched.
-let workspacesCache: Workspace[] | null = null
+// while it is re-fetched. It is keyed by the token that fetched it, so a
+// different session never paints another account's workspaces.
+let workspacesCache: { token: string; list: Workspace[] } | null = null
+
+function cachedWorkspaces(): Workspace[] | null {
+  return workspacesCache && workspacesCache.token === (getAuthToken() || "") ? workspacesCache.list : null
+}
 
 function resolveWorkspace(list: Workspace[], routeWorkspace: string, current: string): string {
   if (list.length === 0) return ""
@@ -371,9 +376,9 @@ export default function SettingsSectionPage() {
   const [hubPublicUrl, setHubPublicUrl] = useState("")
   // null until the first answer: an empty list and "not asked yet" must not
   // look alike, or every load says "No workspaces" before naming one.
-  const [workspaces, setWorkspaces] = useState<Workspace[] | null>(workspacesCache)
+  const [workspaces, setWorkspaces] = useState<Workspace[] | null>(cachedWorkspaces)
   const [workspacesFailed, setWorkspacesFailed] = useState(false)
-  const [selectedWorkspace, setSelectedWorkspace] = useState(() => resolveWorkspace(workspacesCache ?? [], routeWorkspace, ""))
+  const [selectedWorkspace, setSelectedWorkspace] = useState(() => resolveWorkspace(cachedWorkspaces() ?? [], routeWorkspace, ""))
   const workspacesLoading = workspaces === null && !workspacesFailed
   const selectedWorkspaceLabel = selectedWorkspace || (workspacesFailed ? "Workspaces unavailable" : "No workspaces")
   const selectedWorkspaceInitial = selectedWorkspace ? selectedWorkspace.trim()[0].toUpperCase() : "-"
@@ -396,9 +401,10 @@ export default function SettingsSectionPage() {
   }, [])
 
   useEffect(() => {
+    const token = getAuthToken() || ""
     fetchWorkspaces()
       .then((data) => {
-        workspacesCache = data
+        workspacesCache = { token, list: data }
         setWorkspaces(data)
         setWorkspacesFailed(false)
         setSelectedWorkspace((current) => resolveWorkspace(data, routeWorkspace, current))
