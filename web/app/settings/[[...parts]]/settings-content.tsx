@@ -410,9 +410,9 @@ export default function SettingsSectionPage() {
         setSelectedWorkspace((current) => resolveWorkspace(data, routeWorkspace, current))
       })
       .catch(() => {
-        // The cached list was only a stand-in for this answer; a failed
-        // re-fetch must not leave it looking current.
-        workspacesCache = null
+        // This page must not present the cached list as current once its
+        // re-fetch failed. The cache itself stays: the next remount paints
+        // from it while asking again, as any remount does.
         setWorkspaces([])
         setSelectedWorkspace("")
         setWorkspacesFailed(true)
