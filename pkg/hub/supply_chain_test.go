@@ -343,6 +343,22 @@ func TestMCPPackageSupplyChainPolicy(t *testing.T) {
 	}
 }
 
+func TestStrictFlakeWithoutLockRejectsCreate(t *testing.T) {
+	s, db, _ := newClawRetryTestServer(t, "provisioning")
+	s.hubCfg.Security.StrictSupplyChain = true
+	s.hubCfg.Providers = map[string]types.ProviderConfig{"docker": {}}
+	request := httptest.NewRequest(http.MethodPost, "/api/claws", strings.NewReader(`{"name":"test","provider":"docker","files":{"flake.nix":"{}"}}`))
+	response := httptest.NewRecorder()
+	s.handleCreateClaw(response, request, "tenant")
+	if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), "flake.lock") {
+		t.Fatalf("got %d: %s", response.Code, response.Body.String())
+	}
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM claws WHERE name='test'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("rejected request created a claw: count=%d err=%v", count, err)
+	}
+}
+
 func TestInvalidBridgeChecksumsSignatureFailsWithoutStrictMode(t *testing.T) {
 	s := &Server{hubCfg: &types.HubConfig{}}
 	ref := githubReleasesBase + "/v1/claw-bridge-linux-amd64"

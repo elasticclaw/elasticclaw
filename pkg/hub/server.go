@@ -1872,6 +1872,12 @@ func (s *Server) handleCreateClaw(w http.ResponseWriter, r *http.Request, tenant
 	if _, hasFlake := req.Files["flake.nix"]; hasFlake {
 		req.Nix = true
 		log.Printf("[create] claw %s: auto-enabled nix because flake.nix present", req.Name)
+		if _, hasLock := req.Files["flake.lock"]; !hasLock {
+			if err := s.supplyChainViolation("workspace flake.nix has no flake.lock; flake inputs are unpinned"); err != nil {
+				jsonError(w, http.StatusUnprocessableEntity, err.Error())
+				return
+			}
+		}
 	}
 
 	// Store GitHub repos config from template if present
