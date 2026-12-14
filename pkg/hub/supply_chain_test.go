@@ -370,3 +370,30 @@ func TestInvalidBridgeChecksumsSignatureFailsWithoutStrictMode(t *testing.T) {
 		t.Fatalf("non-strict mode accepted an invalid signature: %v", err)
 	}
 }
+
+func TestBridgeDownloadReportsUnpinnedOCIAsUnverified(t *testing.T) {
+	for ref, want := range map[string]string{
+		"ghcr.io/acme/bridge@sha256:" + strings.Repeat("a", 64): "verified by oras against its pinned OCI digest",
+		"ghcr.io/acme/bridge:latest":                            "WARNING: claw-bridge is unverified",
+	} {
+		// Run only the verification tail: stub the download and checksum tools.
+		script := "set -eu\nBRIDGE_SRC='" + ref + "'\nBRIDGE_SHA256=''\nBRIDGE_PATH=/dev/null\n" + bridgeVerificationTail(t)
+		out, err := exec.Command("bash", "-c", script).CombinedOutput()
+		if err != nil || !strings.Contains(string(out), want) {
+			t.Errorf("%s: got %q, %v; want %q", ref, out, err, want)
+		}
+	}
+}
+
+// bridgeVerificationTail extracts the SHA256/OCI verification block that ends
+// the generated bridge download function.
+func bridgeVerificationTail(t *testing.T) string {
+	t.Helper()
+	script := bridgeDownloadShell("ref", "", "/tmp/bridge")
+	start := strings.LastIndex(script, `  if [ -n "$BRIDGE_SHA256" ]; then`)
+	end := strings.LastIndex(script, "\n}")
+	if start < 0 || end < start {
+		t.Fatalf("verification block not found in:\n%s", script)
+	}
+	return script[start:end]
+}

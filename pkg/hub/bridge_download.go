@@ -40,7 +40,10 @@ download_connector_once() {
   if [ -n "$BRIDGE_SHA256" ]; then
     echo "$BRIDGE_SHA256  $BRIDGE_PATH" | sha256sum -c - || { echo "ERROR: claw-bridge SHA256 mismatch"; return 1; }
   else
-    echo "[supply-chain] WARNING: claw-bridge binary SHA256 unavailable (pinned OCI digests are verified by oras)"
+    case "$BRIDGE_SRC" in
+      *@sha256:*) echo "[supply-chain] claw-bridge verified by oras against its pinned OCI digest" ;;
+      *) echo "[supply-chain] WARNING: claw-bridge is unverified (no SHA256 and no pinned OCI digest)" ;;
+    esac
   fi
 }
 `, shellQuote(ref), shellQuote(digest), shellQuote(destination), cliversion.OrasVersion, cliversion.OrasVersion, cliversion.OrasLinuxAMD64SHA256)
