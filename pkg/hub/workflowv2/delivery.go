@@ -288,13 +288,13 @@ func upsertDeliveryPR(ctx context.Context, tx *sql.Tx, runID string, pr *typesv2
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO workflow_v2_delivery_prs(
 		id,run_id,url,repository_name,repository,pr_number,source_branch,base_branch,current_head_sha,state,
-		active,supersedes_id,provenance_json,verified_at,updated_at,registered_only) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)
+		active,supersedes_id,provenance_json,verified_at,updated_at,registered_only,draft) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)
 		ON CONFLICT(run_id,repository,pr_number) DO UPDATE SET url=excluded.url,repository_name=excluded.repository_name,
 		source_branch=excluded.source_branch,base_branch=excluded.base_branch,current_head_sha=excluded.current_head_sha,
 		state=excluded.state,active=1,supersedes_id=COALESCE(NULLIF(excluded.supersedes_id,''),workflow_v2_delivery_prs.supersedes_id),provenance_json=excluded.provenance_json,
-		verified_at=excluded.verified_at,updated_at=excluded.updated_at,registered_only=excluded.registered_only`,
+		verified_at=excluded.verified_at,updated_at=excluded.updated_at,registered_only=excluded.registered_only,draft=excluded.draft`,
 		pr.ID, runID, pr.URL, pr.RepositoryName, pr.Repository, pr.Number, pr.SourceBranch, pr.BaseBranch,
-		pr.HeadSHA, pr.State, pr.Supersedes, provenanceJSON, pr.VerifiedAt.UnixMilli(), now.UnixMilli(), registeredOnly)
+		pr.HeadSHA, pr.State, pr.Supersedes, provenanceJSON, pr.VerifiedAt.UnixMilli(), now.UnixMilli(), registeredOnly, pr.Draft)
 	if err != nil {
 		return false, err
 	}

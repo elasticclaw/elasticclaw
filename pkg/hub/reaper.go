@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/elasticclaw/elasticclaw/pkg/hub/workflowv2"
 	"github.com/elasticclaw/elasticclaw/pkg/types"
 )
 
@@ -504,7 +503,7 @@ func (s *Server) reapWorkflowV2RunTimeouts(n time.Time, take func() bool) {
 		// Use the existing activation-cancellation path so child effects,
 		// effect attempts, control messages, and agent tasks are all cancelled
 		// transactionally with the parent run.
-		if err := workflowv2.NewStore(s.db).CancelActivation(context.Background(), r.id, "run timed out"); err != nil {
+		if err := s.workflowV2Store().CancelActivation(context.Background(), r.id, "run timed out"); err != nil {
 			log.Printf("[reaper] failed to cancel timed-out workflow v2 run %s: %v", r.id, err)
 			continue
 		}

@@ -48,7 +48,7 @@ func (s *Server) handleWorkflowV2Runs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rows, err := workflowv2.NewStore(s.db).ListRunAttempts(r.Context(), tenantFromCtx(r), workspace, workflow, limit, statusFilter)
+	rows, err := s.workflowV2Store().ListRunAttempts(r.Context(), tenantFromCtx(r), workspace, workflow, limit, statusFilter)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "list workflow v2 runs")
 		return
@@ -88,7 +88,7 @@ func (s *Server) handleWorkflowV2RunAttempts(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	attempts, err := workflowv2.NewStore(s.db).ListAttempts(r.Context(), runID)
+	attempts, err := s.workflowV2Store().ListAttempts(r.Context(), runID)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "list workflow v2 attempts")
 		return

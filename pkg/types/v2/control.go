@@ -375,6 +375,7 @@ type VerifiedPullRequest struct {
 	BaseSHA        string             `json:"base_sha,omitempty"`
 	MergeableState string             `json:"mergeable_state,omitempty"`
 	State          string             `json:"state"`
+	Draft          bool               `json:"draft,omitempty"`
 	Supersedes     string             `json:"supersedes,omitempty"`
 	VerifiedAt     time.Time          `json:"verified_at"`
 	Provenance     EvidenceProvenance `json:"provenance"`

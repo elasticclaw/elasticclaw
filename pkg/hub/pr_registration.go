@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/elasticclaw/elasticclaw/pkg/hub/workflowv2"
 	typesv2 "github.com/elasticclaw/elasticclaw/pkg/types/v2"
 )
 
@@ -104,7 +103,7 @@ func (s *Server) registerClawPR(ctx context.Context, clawID, tenantID, repo stri
 	if s.workflowV2OwnsExecution(cc) {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		store := workflowv2.NewStore(s.db)
+		store := s.workflowV2Store()
 		binding, found, bindingErr := store.ActiveControlBinding(ctx, tenantID, clawID)
 		if bindingErr != nil {
 			return false, bindingErr

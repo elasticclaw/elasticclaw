@@ -859,7 +859,7 @@ func migrate(db *sql.DB) error {
 			'task_start','task_completed','run_claimed','run_queued','provision_started','claw_created','agent_started',
 			'creation_failed','provision_failed','bootstrap_failed','model_selected','agent_stopped',
 			'manual_stop_before_delivery','provider_lost','done_without_pr','permission_or_auth_failed',
-			'timeout','unknown_failure','agent_idle','stage_stalled','pr_associated','pr_opened','pr_closed_unmerged','pr_merged',
+			'timeout','unknown_failure','agent_idle','stage_stalled','pr_associated','pr_opened','pr_ci_passed','pr_closed_unmerged','pr_merged',
 			'approval_only_pr_review','human_requested_changes','human_review_comment','human_pr_comment',
 			'human_manual_code_push','human_tracker_update','human_dashboard_message',
 			'human_manual_stop_or_resume','human_settings_or_status_change',
@@ -890,6 +890,8 @@ func migrate(db *sql.DB) error {
 	CREATE INDEX IF NOT EXISTS idx_task_run_events_tenant_run_time ON task_run_events(tenant_id, run_id, event_time, observed_at, event_key);
 	CREATE INDEX IF NOT EXISTS idx_task_run_events_source_event ON task_run_events(tenant_id, source, source_event_id);
 	CREATE INDEX IF NOT EXISTS idx_task_run_events_observed ON task_run_events(tenant_id, observed_at);
+	-- pr_ci_passed is claimed once per tenant and PR head, across task runs.
+	CREATE INDEX IF NOT EXISTS idx_task_run_events_pr_ci_passed ON task_run_events(tenant_id, event_key) WHERE event_type='pr_ci_passed';
 
 	CREATE TABLE IF NOT EXISTS task_run_stages (
 		tenant_id  TEXT NOT NULL,
@@ -1566,7 +1568,7 @@ func rebuildTaskRunEventsAgentIdleV1(db *sql.DB) error {
 		}
 		return fmt.Errorf("read task run events schema: %w", err)
 	}
-	if strings.Contains(schema, "'stage_stalled'") {
+	if strings.Contains(schema, "'pr_ci_passed'") {
 		return nil
 	}
 	tx, err := db.Begin()
@@ -1587,7 +1589,7 @@ func rebuildTaskRunEventsAgentIdleV1(db *sql.DB) error {
 			'task_start','task_completed','run_claimed','run_queued','provision_started','claw_created','agent_started',
 			'creation_failed','provision_failed','bootstrap_failed','model_selected','agent_stopped',
 			'manual_stop_before_delivery','provider_lost','done_without_pr','permission_or_auth_failed',
-			'timeout','unknown_failure','agent_idle','stage_stalled','pr_associated','pr_opened','pr_closed_unmerged','pr_merged',
+			'timeout','unknown_failure','agent_idle','stage_stalled','pr_associated','pr_opened','pr_ci_passed','pr_closed_unmerged','pr_merged',
 			'approval_only_pr_review','human_requested_changes','human_review_comment','human_pr_comment',
 			'human_manual_code_push','human_tracker_update','human_dashboard_message',
 			'human_manual_stop_or_resume','human_settings_or_status_change',
@@ -1636,7 +1638,8 @@ func rebuildTaskRunEventsAgentIdleV1(db *sql.DB) error {
 		CREATE INDEX idx_task_run_events_type_time ON task_run_events(event_type, event_time);
 		CREATE INDEX idx_task_run_events_tenant_run_time ON task_run_events(tenant_id, run_id, event_time, observed_at, event_key);
 		CREATE INDEX idx_task_run_events_source_event ON task_run_events(tenant_id, source, source_event_id);
-		CREATE INDEX idx_task_run_events_observed ON task_run_events(tenant_id, observed_at)`); err != nil {
+		CREATE INDEX idx_task_run_events_observed ON task_run_events(tenant_id, observed_at);
+		CREATE INDEX idx_task_run_events_pr_ci_passed ON task_run_events(tenant_id, event_key) WHERE event_type='pr_ci_passed'`); err != nil {
 		return fmt.Errorf("replace task run events agent_idle v1: %w", err)
 	}
 	return tx.Commit()

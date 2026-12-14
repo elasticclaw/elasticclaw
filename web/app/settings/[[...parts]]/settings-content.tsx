@@ -190,13 +190,16 @@ interface NotifierView {
 interface LifecycleRouteView {
   via: string
   // An empty (or absent) event list is an allow-all: the channel receives
-  // every lifecycle alert type.
+  // every enabled lifecycle alert type. pr_ci_passed reaches an allow-all
+  // route only when the global prCiPassed toggle is true; a route that names
+  // pr_ci_passed in its list receives it unless the toggle is explicitly false.
   events?: string[]
 }
 
 interface LifecycleEventToggles {
   agentStarted?: boolean
   prOpened?: boolean
+  prCiPassed?: boolean
   failures?: boolean
   agentIdle?: boolean
   stageStalled?: boolean
@@ -4573,6 +4576,7 @@ function MCPServersSection({ settings, onSave, saving }: { settings: SettingsDat
 const LIFECYCLE_EVENT_LABELS: Record<string, string> = {
   agent_started: "Agent started",
   pr_opened: "PR opened",
+  pr_ci_passed: "CI passed (workflow v2 PRs with a CI policy)",
   agent_idle: "Agent stalled",
   stage_stalled: "Pipeline stage stalled",
   agent_stopped: "Agent died or failed",
@@ -4586,6 +4590,7 @@ type LifecycleCategory = keyof LifecycleEventToggles
 const LIFECYCLE_EVENT_CATEGORY: Record<string, LifecycleCategory> = {
   agent_started: "agentStarted",
   pr_opened: "prOpened",
+  pr_ci_passed: "prCiPassed",
   agent_idle: "agentIdle",
   stage_stalled: "stageStalled",
   agent_stopped: "failures",
@@ -4595,6 +4600,11 @@ const LIFECYCLE_EVENT_CATEGORY: Record<string, LifecycleCategory> = {
 const LIFECYCLE_CATEGORIES: { id: LifecycleCategory; label: string; description: string }[] = [
   { id: "agentStarted", label: "Agent started", description: "An agent picked up a ticket and started working" },
   { id: "prOpened", label: "PR opened", description: "An agent opened a pull request" },
+  {
+    id: "prCiPassed",
+    label: "CI passed (workflow v2 PRs with a CI policy)",
+    description: "Off: only channels that select it. On: every all-alerts channel too",
+  },
   { id: "failures", label: "Failures", description: "Crashes, timeouts, lost machines, finished without a PR" },
   { id: "agentIdle", label: "Agent stalled", description: "An agent stopped making progress" },
   { id: "stageStalled", label: "Pipeline stage stalled", description: "A pipeline stage stopped making meaningful progress" },
@@ -4837,6 +4847,7 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
   const categoryEnabled: Record<LifecycleCategory, boolean> = {
     agentStarted: lifecycle?.events?.agentStarted ?? true,
     prOpened: lifecycle?.events?.prOpened ?? true,
+    prCiPassed: lifecycle?.events?.prCiPassed ?? false,
     failures: lifecycle?.events?.failures ?? true,
     agentIdle: lifecycle?.events?.agentIdle ?? true,
     stageStalled: lifecycle?.events?.stageStalled ?? true,
@@ -4870,7 +4881,12 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
   // length: a hand-written list of five names the hub no longer knows is not
   // "all alerts", and reading it as one would rewrite the route to receive-all
   // on the next save instead of dropping just the stale entries.
-  const isAllAlerts = (events?: string[]) => !events?.length || eventTypes.every((eventType) => events.includes(eventType))
+  // pr_ci_passed is opt-in: an empty allow-list carries it only while its
+  // toggle is on, so a list naming every type is "all alerts" only then.
+  const isAllAlerts = (events?: string[]) =>
+    !events?.length ||
+    (eventTypes.every((eventType) => events.includes(eventType)) &&
+      (categoryEnabled.prCiPassed || !eventTypes.includes("pr_ci_passed")))
   // A route whose notifier is gone. The hub deliberately accepts this on disk
   // while alerts are paused ("an operator who mutes alerts and then deletes the
   // notifier must not be left with a hub that refuses to load"), but it rejects
@@ -4911,6 +4927,8 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
   const secretMissing = (name?: string) => Boolean(name) && !secretNames.includes(name as string)
 
   const isEventMuted = (eventType: string) => {
+    // Unset, it still reaches the channels that select it; only false mutes it.
+    if (eventType === "pr_ci_passed") return lifecycle?.events?.prCiPassed === false
     const category = LIFECYCLE_EVENT_CATEGORY[eventType]
     return category ? !categoryEnabled[category] : false
   }
@@ -5055,10 +5073,17 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
     // save with nothing on screen announcing it.
     const clampActive = routes.length === 0 && readClampedPause()
     const wantEnabled = next.enabled ?? (enabled || clampActive || neverConfigured)
+    // pr_ci_passed has three states but its switch only two: on is true, off
+    // is unset (still sent to the channels that select it). An untouched
+    // switch writes back what is stored, so an explicit false, which also
+    // mutes those channels, survives unrelated saves.
+    const outEvents = next.events ?? categoryEnabled
+    const outCIPassed =
+      outEvents.prCiPassed === categoryEnabled.prCiPassed ? lifecycle?.events?.prCiPassed : outEvents.prCiPassed || undefined
     const outLifecycle: Record<string, unknown> = {
       enabled: outRoutes.length > 0 && wantEnabled,
       routes: outRoutes,
-      events: next.events ?? categoryEnabled,
+      events: { ...outEvents, prCiPassed: outCIPassed },
     }
     if (lifecycle?.pollInterval) outLifecycle.pollInterval = lifecycle.pollInterval
     if (lifecycle?.idleAfter) outLifecycle.idleAfter = lifecycle.idleAfter
@@ -5779,7 +5804,11 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
               <div key={category.id} className="flex items-start justify-between gap-3 rounded-md border border-border/60 bg-muted/20 px-3 py-2">
                 <div className="min-w-0">
                   <div className="text-sm">{category.label}</div>
-                  <p className="text-xs text-muted-foreground">{category.description}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {category.id === "prCiPassed" && lifecycle?.events?.prCiPassed === false
+                      ? "Muted everywhere, including channels that select it. On: every all-alerts channel too"
+                      : category.description}
+                  </p>
                 </div>
                 <Switch
                   className="mt-0.5"

@@ -140,7 +140,7 @@ func (s *Server) maybeFinishWorkflowV2Parent(ctx context.Context, runID string) 
 	if s == nil || s.db == nil {
 		return
 	}
-	store := workflowv2.NewStore(s.db)
+	store := s.workflowV2Store()
 	run, err := store.GetRun(ctx, runID)
 	if err != nil {
 		log.Printf("[workflow-v2] cannot load run %s for parent cleanup: %v", runID, err)
@@ -281,7 +281,7 @@ func (s *Server) releaseWorkflowV2CronSlot(ctx context.Context, runID string) {
 	// Load and validate the run before consuming the idempotency marker. If the
 	// read fails, a retry can still finish the release because the marker has not
 	// been flipped.
-	run, err := workflowv2.NewStore(s.db).GetRun(ctx, runID)
+	run, err := s.workflowV2Store().GetRun(ctx, runID)
 	if err != nil {
 		log.Printf("[workflow-v2] cannot load run %s for slot release: %v", runID, err)
 		return
@@ -338,7 +338,7 @@ func (s *Server) cancelBoundWorkflowV2Run(ctx context.Context, clawID, reason st
 	if err != nil {
 		return "", fmt.Errorf("failed to find active run for claw %s: %w", shortID(clawID), err)
 	}
-	if err := workflowv2.NewStore(s.db).CancelActivation(ctx, runID, reason); err != nil {
+	if err := s.workflowV2Store().CancelActivation(ctx, runID, reason); err != nil {
 		return "", fmt.Errorf("failed to cancel run %s for claw %s: %w", shortID(runID), shortID(clawID), err)
 	}
 	log.Printf("[workflow-v2] cancelled run %s because claw %s %s", shortID(runID), shortID(clawID), reason)

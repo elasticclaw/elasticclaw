@@ -157,6 +157,7 @@ func (s *Server) workflowV2AdoptionCandidates(ctx context.Context, workspace *ty
 				Number int    `json:"number"`
 				URL    string `json:"html_url"`
 				State  string `json:"state"`
+				Draft  bool   `json:"draft"`
 				User   struct {
 					Login string `json:"login"`
 					Type  string `json:"type"`
@@ -195,7 +196,7 @@ func (s *Server) workflowV2AdoptionCandidates(ctx context.Context, workspace *ty
 			}
 			candidates = append(candidates, typesv2.VerifiedPullRequest{
 				URL: pr.URL, RepositoryName: rule.Repository, Repository: repo.Repository, Number: pr.Number,
-				SourceBranch: pr.Head.Ref, BaseBranch: pr.Base.Ref, HeadSHA: pr.Head.SHA, State: pr.State, VerifiedAt: observed,
+				SourceBranch: pr.Head.Ref, BaseBranch: pr.Base.Ref, HeadSHA: pr.Head.SHA, State: pr.State, Draft: pr.Draft, VerifiedAt: observed,
 				Provenance: typesv2.EvidenceProvenance{Producer: string(workflowv2.ProducerSourceControl), Connection: connection,
 					ExternalID: fmt.Sprintf("%s#%d", repo.Repository, pr.Number), ObservedAt: observed, Reconciled: true},
 			})
