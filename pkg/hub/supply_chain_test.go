@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -339,5 +340,17 @@ func TestMCPPackageSupplyChainPolicy(t *testing.T) {
 		if err := s.checkMCPPackage(tc.source, tc.pkg); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestInvalidBridgeChecksumsSignatureFailsWithoutStrictMode(t *testing.T) {
+	s := &Server{hubCfg: &types.HubConfig{}}
+	ref := githubReleasesBase + "/v1/claw-bridge-linux-amd64"
+	s.bridgeChecksums = map[string]bridgeChecksumEntry{ref: {
+		err:     fmt.Errorf("%w: invalid minisign message signature", install.ErrInvalidChecksumsSignature),
+		expires: time.Now().Add(time.Minute),
+	}}
+	if _, err := s.bridgeSHA256(context.Background(), ref); !errors.Is(err, install.ErrInvalidChecksumsSignature) {
+		t.Fatalf("non-strict mode accepted an invalid signature: %v", err)
 	}
 }

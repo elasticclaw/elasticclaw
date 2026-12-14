@@ -3,6 +3,7 @@ package hub
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -110,6 +111,10 @@ func (s *Server) bridgeSHA256(ctx context.Context, ref string) (string, error) {
 		return "", err
 	}
 	digest, err := s.resolveBridgeSHA256(ctx, ref)
+	if errors.Is(err, install.ErrInvalidChecksumsSignature) {
+		// A signature that fails is evidence of tampering, not a gap to warn about.
+		return "", fmt.Errorf("claw-bridge %q: %w", ref, err)
+	}
 	if err != nil {
 		return "", s.supplyChainViolation("cannot verify claw-bridge %q: %v", ref, err)
 	}

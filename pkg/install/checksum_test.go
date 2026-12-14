@@ -97,7 +97,7 @@ func TestChecksumsBaseURL(t *testing.T) {
 	if err != nil || got != "https://example.com/releases/v1" {
 		t.Fatalf("ChecksumsBaseURL = %q, %v", got, err)
 	}
-	for _, bad := range []string{"", "elasticclaw-linux-amd64", "/binary", "https://example.com/releases/"} {
+	for _, bad := range []string{"", "elasticclaw-linux-amd64", "/binary", "https://example.com/releases/", "https://example.com", "https://example.com/"} {
 		if _, err := ChecksumsBaseURL(bad); err == nil {
 			t.Errorf("ChecksumsBaseURL(%q) returned no error", bad)
 		}

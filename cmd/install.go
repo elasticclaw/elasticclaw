@@ -122,6 +122,32 @@ func runInstall(cmd *cobra.Command, args []string) error {
 		fmt.Printf("OK (%s)\n", addrs[0])
 	}
 
+	// Verify checksums here, before connecting, so a bad URL fails fast and the
+	// remote host needs no signature tooling.
+	binaryURL := install.HubBinaryURL(version)
+	fetchChecksums := install.FetchReleaseChecksums
+	if installHubBinaryURL != "" {
+		// Custom builds (e.g. previews) publish checksums.txt but no release signature.
+		binaryURL = installHubBinaryURL
+		fetchChecksums = install.FetchUnsignedChecksums
+		fmt.Println("Warning: --hub-binary-url checksums are not signature-verified")
+	}
+	checksumsBase, err := install.ChecksumsBaseURL(binaryURL)
+	if err != nil {
+		if installHubBinaryURL != "" {
+			return fmt.Errorf("--hub-binary-url: %w", err)
+		}
+		return err
+	}
+	checksums, err := fetchChecksums(cmd.Context(), nil, checksumsBase)
+	if err != nil {
+		return fmt.Errorf("fetch hub binary checksums: %w", err)
+	}
+	digest, ok := checksums[path.Base(binaryURL)]
+	if !ok {
+		return fmt.Errorf("missing checksum for %s", path.Base(binaryURL))
+	}
+
 	// ── Connect SSH ───────────────────────────────────────────────────────────
 	sshUser, sshHost, err := parseSSHHost(installServer)
 	if err != nil {
@@ -143,27 +169,6 @@ func runInstall(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Verify checksums here so the remote host needs no signature tooling.
-	binaryURL := install.HubBinaryURL(version)
-	fetchChecksums := install.FetchReleaseChecksums
-	if installHubBinaryURL != "" {
-		// Custom builds (e.g. previews) publish checksums.txt but no release signature.
-		binaryURL = installHubBinaryURL
-		fetchChecksums = install.FetchUnsignedChecksums
-		fmt.Println("Warning: --hub-binary-url checksums are not signature-verified")
-	}
-	checksumsBase, err := install.ChecksumsBaseURL(binaryURL)
-	if err != nil {
-		return fmt.Errorf("--hub-binary-url: %w", err)
-	}
-	checksums, err := fetchChecksums(cmd.Context(), nil, checksumsBase)
-	if err != nil {
-		return fmt.Errorf("fetch hub binary checksums: %w", err)
-	}
-	digest, ok := checksums[path.Base(binaryURL)]
-	if !ok {
-		return fmt.Errorf("missing checksum for %s", path.Base(binaryURL))
-	}
 	installBinaryScript := install.ScriptInstallBinaryFromURL(binaryURL, digest, useSudo)
 	steps := []struct {
 		name   string

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +15,7 @@ import (
 	"golang.org/x/crypto/blake2b"
 )
 
-func signedMinisign(t *testing.T, message []byte, algorithm string) (string, []byte) {
+func signedMinisign(t *testing.T, message []byte, algorithm, comment string) (string, []byte) {
 	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -29,7 +30,6 @@ func signedMinisign(t *testing.T, message []byte, algorithm string) (string, []b
 	}
 	sig := ed25519.Sign(private, payload)
 	packet := append(append([]byte(algorithm), id...), sig...)
-	const comment = "elasticclaw test"
 	global := ed25519.Sign(private, append(append([]byte(nil), sig...), []byte(comment)...))
 	return base64.StdEncoding.EncodeToString(key), []byte(fmt.Sprintf("untrusted comment: test signature\n%s\ntrusted comment: %s\n%s\n", base64.StdEncoding.EncodeToString(packet), comment, base64.StdEncoding.EncodeToString(global)))
 }
@@ -38,9 +38,9 @@ func TestVerifyMinisign(t *testing.T) {
 	for _, algorithm := range []string{"Ed", "ED"} {
 		t.Run(algorithm, func(t *testing.T) {
 			message := []byte("release checksums\n")
-			key, signature := signedMinisign(t, message, algorithm)
-			if err := VerifyMinisign(message, signature, "untrusted comment: test key\n"+key); err != nil {
-				t.Fatal(err)
+			key, signature := signedMinisign(t, message, algorithm, "elasticclaw test")
+			if trusted, err := VerifyMinisign(message, signature, "untrusted comment: test key\n"+key); err != nil || trusted != "elasticclaw test" {
+				t.Fatalf("trusted comment %q, %v", trusted, err)
 			}
 			wrongID, _ := base64.StdEncoding.DecodeString(key)
 			wrongID[2] ^= 1
@@ -58,7 +58,7 @@ func TestVerifyMinisign(t *testing.T) {
 			}
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
-					if err := VerifyMinisign(tc.message, tc.signature, tc.key); err == nil {
+					if _, err := VerifyMinisign(tc.message, tc.signature, tc.key); err == nil {
 						t.Fatal("accepted tampered signature")
 					}
 				})
@@ -69,8 +69,11 @@ func TestVerifyMinisign(t *testing.T) {
 
 func TestFetchSignedReleaseChecksums(t *testing.T) {
 	message := []byte(strings.Repeat("a", 64) + "  asset\n")
-	key, signature := signedMinisign(t, message, "ED")
-	for _, mode := range []string{"valid", "missing", "invalid", "tampered"} {
+	key, signature := signedMinisign(t, message, "ED", "elasticclaw v2")
+	_, otherKeySignature := signedMinisign(t, message, "ED", "elasticclaw v2")
+	// A genuine signature from another release (rollback/replay).
+	_, otherRelease := signedMinisign(t, message, "ED", "elasticclaw v1")
+	for _, mode := range []string{"valid", "missing", "invalid", "tampered", "other-key", "other-release"} {
 		t.Run(mode, func(t *testing.T) {
 			client := &http.Client{Transport: checksumTransport(func(req *http.Request) (*http.Response, error) {
 				w := httptest.NewRecorder()
@@ -80,6 +83,10 @@ func TestFetchSignedReleaseChecksums(t *testing.T) {
 						w.WriteHeader(http.StatusNotFound)
 					case "invalid":
 						w.Write([]byte("invalid"))
+					case "other-key":
+						w.Write(otherKeySignature)
+					case "other-release":
+						w.Write(otherRelease)
 					default:
 						w.Write(signature)
 					}
@@ -90,13 +97,21 @@ func TestFetchSignedReleaseChecksums(t *testing.T) {
 				}
 				return w.Result(), nil
 			})}
-			got, err := fetchReleaseChecksums(context.Background(), client, "https://example.com/release", key)
-			if mode == "valid" {
+			got, err := fetchReleaseChecksums(context.Background(), client, "https://example.com/download/v2", key)
+			switch mode {
+			case "valid":
 				if err != nil || got["asset"] != strings.Repeat("a", 64) {
 					t.Fatalf("got %v, %v", got, err)
 				}
-			} else if err == nil {
-				t.Fatal("accepted unverified checksums")
+			case "missing":
+				// Unavailable, not invalid: callers may only warn about it.
+				if err == nil || errors.Is(err, ErrInvalidChecksumsSignature) {
+					t.Fatalf("missing signature: %v", err)
+				}
+			default:
+				if !errors.Is(err, ErrInvalidChecksumsSignature) {
+					t.Fatalf("want ErrInvalidChecksumsSignature, got %v", err)
+				}
 			}
 		})
 	}

@@ -106,7 +106,9 @@ jobs:
           printf '%s\n' "$MINISIGN_SECRET_KEY" > "$KEY_FILE"
           sudo apt-get update
           sudo apt-get install -y minisign
-          minisign -S -s "$KEY_FILE" -m dist/checksums.txt -t "elasticclaw ${GITHUB_REF_NAME}"
+          # The key must be passwordless (minisign -G -W): with no stdin, a
+          # password prompt fails the job instead of hanging it.
+          minisign -S -s "$KEY_FILE" -m dist/checksums.txt -t "elasticclaw ${GITHUB_REF_NAME}" </dev/null
           rm -f "$KEY_FILE"
 
       - name: Create GitHub Release

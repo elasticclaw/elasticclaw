@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,8 +13,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 )
+
+// ErrInvalidChecksumsSignature reports a checksums.txt signature that is
+// present but does not verify. Unlike an unavailable signature it is evidence
+// of tampering, so callers must fail even where they only warn otherwise.
+var ErrInvalidChecksumsSignature = errors.New("invalid checksums signature")
 
 // ParseChecksums parses sha256sum text and returns lowercase digests by filename.
 func ParseChecksums(data []byte) (map[string]string, error) {
@@ -78,10 +85,17 @@ func fetchReleaseChecksums(ctx context.Context, client *http.Client, baseURL, pu
 		log.Print("Warning: release signing key is not configured; skipping checksums.txt signature verification")
 	} else {
 		if sigErr != nil {
-			return nil, fmt.Errorf("fetch checksums signature: %w", sigErr)
+			return nil, fmt.Errorf("checksums.txt.minisig unavailable: %w", sigErr)
 		}
-		if err := VerifyMinisign(data, signature, publicKey); err != nil {
-			return nil, fmt.Errorf("verify checksums signature: %w", err)
+		trusted, err := VerifyMinisign(data, signature, publicKey)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidChecksumsSignature, err)
+		}
+		// release.yaml signs with "elasticclaw <tag>", and release assets live
+		// under .../download/<tag>: a signed checksums.txt from another release
+		// must not stand in for this one.
+		if want := "elasticclaw " + path.Base(baseURL); trusted != want {
+			return nil, fmt.Errorf("%w: signed for %q, want %q", ErrInvalidChecksumsSignature, trusted, want)
 		}
 	}
 	return ParseChecksums(data)
@@ -162,9 +176,10 @@ func VerifyFileSHA256(path, want string) error {
 
 // ChecksumsBaseURL returns the directory URL that holds checksums.txt for a binary URL.
 func ChecksumsBaseURL(binaryURL string) (string, error) {
-	i := strings.LastIndex(binaryURL, "/")
-	if i <= 0 || i == len(binaryURL)-1 {
+	u, err := url.Parse(binaryURL)
+	if err != nil || u.Host == "" || u.Path == "" || strings.HasSuffix(u.Path, "/") {
 		return "", fmt.Errorf("binary URL must include a path to a file: %q", binaryURL)
 	}
+	i := strings.LastIndex(binaryURL, "/")
 	return binaryURL[:i], nil
 }
