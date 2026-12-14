@@ -41,8 +41,14 @@ func isReservedSandboxEnvKey(name string) bool {
 		(strings.HasPrefix(name, "ELASTICCLAW_") && strings.HasSuffix(name, "_VERSION")) {
 		return true
 	}
+	// Every LD_* variable steers the dynamic loader (LD_PRELOAD, LD_AUDIT, ...).
+	if strings.HasPrefix(name, "LD_") {
+		return true
+	}
 	switch name {
-	case "NODE_OPTIONS", "NODE_PATH", "PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "NIX_CONFIG", "NIX_PATH",
+	case "NODE_OPTIONS", "NODE_PATH", "PATH", "NIX_CONFIG", "NIX_PATH",
+		// "0" turns off TLS certificate checks in Node clients.
+		"NODE_TLS_REJECT_UNAUTHORIZED",
 		// Sourced by every non-interactive bootstrap shell.
 		"BASH_ENV", "ENV",
 		// Package indexes for uvx MCP launches.
