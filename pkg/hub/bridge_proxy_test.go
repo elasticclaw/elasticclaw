@@ -53,7 +53,7 @@ func TestBridgeProxyWS(t *testing.T) {
 			s.mux.HandleFunc("/api/proxy-test/", handler)
 			ts := httptest.NewServer(s.Handler())
 			t.Cleanup(ts.Close)
-			conn := connectTestClaw(t, ts, clawID)
+			conn := connectTestClaw(t, s, ts, clawID)
 			t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "done") })
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
