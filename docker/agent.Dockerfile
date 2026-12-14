@@ -1,5 +1,8 @@
 # stage 1: compile claw-bridge statically (no Go required on the host)
 FROM golang:1.25@sha256:699337d620559a59b4a2bb298ad59611e535d2ee755a34cf2d2a98f37578dc80 AS bridge-builder
+# The golang image sets GOTOOLCHAIN=local; let go.mod select its toolchain
+# (downloaded from the Go module proxy and checked against sum.golang.org).
+ENV GOTOOLCHAIN=auto
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
