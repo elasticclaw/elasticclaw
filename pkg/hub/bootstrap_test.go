@@ -1932,9 +1932,17 @@ func TestDaytonaOpenClawLockedInstall(t *testing.T) {
 	for _, tc := range []struct {
 		version string
 		marker  bool
-	}{{"", false}, {cliversion.OpenClawVersion, true}, {cliversion.OpenClawVersion, false}, {"2026.9.40", true}} {
+		lock    string // "embedded", "changed" or "" (absent)
+	}{
+		{"", false, ""},
+		{cliversion.OpenClawVersion, true, "embedded"},
+		{cliversion.OpenClawVersion, true, ""},
+		{cliversion.OpenClawVersion, true, "changed"},
+		{cliversion.OpenClawVersion, false, "embedded"},
+		{"2026.9.40", true, "embedded"},
+	} {
 		version := tc.version
-		t.Run(fmt.Sprintf("installed-%s-marker=%v", version, tc.marker), func(t *testing.T) {
+		t.Run(fmt.Sprintf("installed-%s-marker=%v-lock=%s", version, tc.marker, tc.lock), func(t *testing.T) {
 			home, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
 				t.Fatal(err)
@@ -1959,6 +1967,12 @@ func TestDaytonaOpenClawLockedInstall(t *testing.T) {
 			marker := filepath.Join(runtimeDir, cliversion.OpenClawInstallMarker)
 			if tc.marker {
 				write(marker, cliversion.OpenClawLockSHA256()+"\n", 0644)
+			}
+			switch tc.lock {
+			case "embedded":
+				write(filepath.Join(runtimeDir, "package-lock.json"), string(cliversion.OpenClawPackageLock), 0644)
+			case "changed":
+				write(filepath.Join(runtimeDir, "package-lock.json"), string(cliversion.OpenClawPackageLock)+"\n", 0644)
 			}
 			if err := os.Symlink(node, filepath.Join(bin, "node")); err != nil {
 				t.Fatal(err)
@@ -1988,13 +2002,13 @@ ln -sf ../openclaw/openclaw.mjs node_modules/.bin/openclaw
 				t.Fatalf("install: %v, status %q: %s\n%s", err, status, out, log)
 			}
 			args, err := os.ReadFile(filepath.Join(home, "npm-args"))
-			if version == cliversion.OpenClawVersion && tc.marker {
+			if version == cliversion.OpenClawVersion && tc.marker && tc.lock == "embedded" {
 				if !os.IsNotExist(err) {
-					t.Fatalf("exact version with install marker must skip npm: %s, %v", args, err)
+					t.Fatalf("exact version with install marker and embedded lock must skip npm: %s, %v", args, err)
 				}
 				return
 			}
-			// A matching package.json without the marker is a partial install and must be redone.
+			// A matching package.json without the marker or the embedded lock is redone.
 			if got, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(got)) != cliversion.OpenClawLockSHA256() {
 				t.Fatalf("install marker = %q, %v", got, err)
 			}

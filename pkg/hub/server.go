@@ -5239,7 +5239,9 @@ trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "failed:$rc" > "$STATUS"; fi' EXIT
 mkdir -p "$PREFIX/bin"
 PACKAGE_VERSION="$(node -p "require('%s/node_modules/openclaw/package.json').version" 2>/dev/null || true)"
 MARKER=%s
-if [ "$PACKAGE_VERSION" != %s ] || [ "$(cat "$MARKER" 2>/dev/null)" != %s ]; then
+# Like the bridge, reuse only an install whose lock on disk is still the embedded one.
+LOCK_SHA="$(node -e 'process.stdout.write(require("crypto").createHash("sha256").update(require("fs").readFileSync(process.argv[1])).digest("hex"))' %s 2>/dev/null || true)"
+if [ "$PACKAGE_VERSION" != %s ] || [ "$(cat "$MARKER" 2>/dev/null)" != %s ] || [ "$LOCK_SHA" != %s ]; then
   rm -f "$MARKER"
 %s
 %s
@@ -5251,7 +5253,7 @@ ln -sfn "$PREFIX/lib/openclaw-runtime/node_modules/.bin/openclaw" "$PREFIX/bin/o
 %s
 echo ok > "$STATUS"
 echo "install done"`, runtimeDir, shellQuote(path.Join(runtimeDir, cliversion.OpenClawInstallMarker)),
-		shellQuote(version), lockSHA,
+		shellQuote(path.Join(runtimeDir, "package-lock.json")), shellQuote(version), lockSHA, lockSHA,
 		inlineWriteFileCommand(runtimeDir, "package.json", string(cliversion.OpenClawPackageJSON)),
 		daytonaOpenClawLockCommand(runtimeDir),
 		shellQuote(runtimeDir), lockSHA, daytonaVerifyOpenClawCommand(version))
