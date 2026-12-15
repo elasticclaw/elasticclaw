@@ -7890,8 +7890,8 @@ func buildGitHubCloneScript(repos []types.GitHubRepoAccess) string {
 		if len(parts) == 2 {
 			repoName = parts[1]
 		}
-		fmt.Fprintf(&b, "if [ ! -d %q ]; then git clone https://github.com/%s %s && echo 'Cloned %s' || FAILED=1; else git -C %s pull --ff-only && echo 'Updated %s' || FAILED=1; fi\n",
-			repoName, r.Repo, repoName, r.Repo, repoName, r.Repo)
+		fmt.Fprintf(&b, "if [ ! -d %q ]; then git clone https://github.com/%s %s && echo 'Cloned %s' || FAILED=1; elif [ ! -e %q/.git ]; then %s && echo 'Reattached %s' || FAILED=1; else git -C %s pull --ff-only && echo 'Updated %s' || FAILED=1; fi\n",
+			repoName, r.Repo, repoName, r.Repo, repoName, reattachGitDirScript("https://github.com/"+r.Repo, shellQuote(repoName)), r.Repo, repoName, r.Repo)
 	}
 	return b.String()
 }
@@ -8263,6 +8263,16 @@ func githubBootstrapCloneVerifyTimeout(repoCount int) time.Duration {
 	return d
 }
 
+// reattachGitDirScript returns a shell command that gives an existing repo
+// directory without .git (a checkpoint restore excludes every .git) a fresh
+// clone's git directory and resets the index to its HEAD, keeping the restored
+// worktree files. Without it, git commands in that directory resolve to an
+// enclosing repository (such as the workspace root) instead of the clone.
+func reattachGitDirScript(cloneURL, quotedDir string) string {
+	return fmt.Sprintf(`{ tmp="$(mktemp -d)" && git clone --no-checkout %s "$tmp/repo" && mv "$tmp/repo/.git" %s/.git && rm -rf "$tmp" && git -C %s reset -q; }`,
+		shellQuote(cloneURL), quotedDir, quotedDir)
+}
+
 func buildDaytonaGitHubCloneScript(repos []types.GitHubRepoAccess) string {
 	var b strings.Builder
 	b.WriteString("export HOME=/home/daytona; export GIT_TERMINAL_PROMPT=0; set +x; cd ~/.openclaw/workspace; git config --global --get credential.helper >/dev/null || exit 1; set -o pipefail; ")
@@ -8275,13 +8285,16 @@ func buildDaytonaGitHubCloneScript(repos []types.GitHubRepoAccess) string {
 		}
 		repoName := repoDirectoryName(repo.Repo)
 		cloneURL := "https://github.com/" + repo.Repo + ".git"
-		fmt.Fprintf(&b, "echo %s; if [ ! -d %s ]; then git clone %s %s || { echo %s; exit 1; }; echo %s; else git -C %s remote set-url origin %s || true; git -C %s pull --ff-only || { echo %s; exit 1; }; echo %s; fi; ",
+		fmt.Fprintf(&b, "echo %s; if [ ! -d %s ]; then git clone %s %s || { echo %s; exit 1; }; echo %s; else if [ ! -e %s/.git ]; then %s || { echo %s; exit 1; }; fi; git -C %s remote set-url origin %s || true; git -C %s pull --ff-only || { echo %s; exit 1; }; echo %s; fi; ",
 			shellQuote(fmt.Sprintf("[daytona] cloning %s into %s", repo.Repo, repoName)),
 			shellQuote(repoName),
 			shellQuote(cloneURL),
 			shellQuote(repoName),
 			shellQuote("[daytona] clone FAILED: "+repo.Repo),
 			shellQuote("[daytona] clone OK: "+repo.Repo),
+			shellQuote(repoName),
+			reattachGitDirScript(cloneURL, shellQuote(repoName)),
+			shellQuote("[daytona] clone FAILED: "+repo.Repo),
 			shellQuote(repoName),
 			shellQuote(cloneURL),
 			shellQuote(repoName),
