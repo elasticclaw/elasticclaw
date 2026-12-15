@@ -42,7 +42,17 @@ func TestGitHubCLIWrapperTargetRepoDetection(t *testing.T) {
 	helper := filepath.Join(dir, "credentials")
 	realGh := filepath.Join(dir, "real-gh")
 	capture := filepath.Join(dir, "request")
-	writeScript(t, helper, "#!/bin/bash\ncat > "+capture+"\necho password=tok\n")
+	// The stub records one line per call (the requested path, empty when
+	// unscoped) and rejects repos under deny/ like the hub's 403.
+	writeScript(t, helper, `#!/bin/bash
+path=""
+while IFS= read -r line && [ -n "$line" ]; do
+  case "$line" in path=*) path="${line#path=}" ;; esac
+done
+echo "$path" >> `+capture+`
+case "$path" in deny/*) exit 0 ;; esac
+echo password=tok
+`)
 	writeScript(t, realGh, "#!/bin/bash\nexit 0\n")
 
 	wrapper := heredocBody(t, buildGitHubCLIWrapperInstallScript("https://hub.example.com", "claw-123", "claw-token"), "GHEOF")
@@ -54,22 +64,28 @@ func TestGitHubCLIWrapperTargetRepoDetection(t *testing.T) {
 	tests := []struct {
 		name string
 		args []string
-		want string // expected path= value; "" means unscoped
+		want []string // requested paths in call order; "" means unscoped
 	}{
-		{"repo flag", []string{"pr", "view", "12", "-R", "acme/web"}, "acme/web.git"},
-		{"repo flag equals", []string{"pr", "view", "12", "--repo=acme/web"}, "acme/web.git"},
-		{"repo flag beats positional", []string{"api", "repos/other/thing/pulls", "--repo", "acme/web"}, "acme/web.git"},
-		{"api actions path", []string{"api", "repos/acme/web/actions/runs/123/logs"}, "acme/web.git"},
-		{"api leading slash", []string{"api", "/repos/acme/web/pulls"}, "acme/web.git"},
-		{"api path with query", []string{"api", "repos/acme/web?per_page=1"}, "acme/web.git"},
-		{"github url", []string{"pr", "view", "https://github.com/acme/web/pull/7"}, "acme/web.git"},
-		{"bare owner/repo", []string{"repo", "view", "acme/web.git"}, "acme/web.git"},
-		{"body with slash", []string{"pr", "comment", "7", "--body", "CI fix pushed (3/3) see a/b"}, ""},
-		{"body before repo", []string{"pr", "comment", "7", "-b", "x/y", "-R", "acme/web"}, "acme/web.git"},
-		{"title with owner/repo shape", []string{"pr", "create", "--title", "fix/thing", "--body", "b"}, ""},
-		{"jq filter", []string{"api", "repos/acme/web/pulls", "--jq", ".[] | a/b"}, "acme/web.git"},
-		{"graphql", []string{"api", "graphql", "-f", "query=a/b"}, ""},
-		{"no repo", []string{"auth", "status"}, ""},
+		{"repo flag", []string{"pr", "view", "12", "-R", "acme/web"}, []string{"acme/web.git"}},
+		{"repo flag equals", []string{"pr", "view", "12", "--repo=acme/web"}, []string{"acme/web.git"}},
+		{"repo flag url", []string{"pr", "view", "12", "-R", "https://github.com/acme/web"}, []string{"acme/web.git"}},
+		{"repo flag host prefix", []string{"pr", "view", "12", "-R", "github.com/acme/web"}, []string{"acme/web.git"}},
+		{"repo flag beats positional", []string{"api", "repos/other/thing/pulls", "--repo", "acme/web"}, []string{"acme/web.git"}},
+		{"repo flag after boolean short flag", []string{"pr", "merge", "7", "-m", "--repo=acme/web"}, []string{"acme/web.git"}},
+		{"api actions path", []string{"api", "repos/acme/web/actions/runs/123/logs"}, []string{"acme/web.git"}},
+		{"api leading slash", []string{"api", "/repos/acme/web/pulls"}, []string{"acme/web.git"}},
+		{"api path with query", []string{"api", "repos/acme/web?per_page=1"}, []string{"acme/web.git"}},
+		{"api non-repo path", []string{"api", "orgs/acme"}, []string{""}},
+		{"github url", []string{"pr", "view", "https://github.com/acme/web/pull/7"}, []string{"acme/web.git"}},
+		{"bare owner/repo", []string{"repo", "view", "acme/web.git"}, []string{"acme/web.git"}},
+		{"body with slash", []string{"pr", "comment", "7", "--body", "CI fix pushed (3/3) see a/b"}, []string{""}},
+		{"body before repo", []string{"pr", "comment", "7", "-b", "x/y", "-R", "acme/web"}, []string{"acme/web.git"}},
+		{"title with owner/repo shape", []string{"pr", "create", "--title", "fix/thing", "--body", "b"}, []string{""}},
+		{"branch flag", []string{"run", "list", "--branch", "fix/thing"}, []string{""}},
+		{"jq filter", []string{"api", "repos/acme/web/pulls", "--jq", ".[] | a/b"}, []string{"acme/web.git"}},
+		{"graphql", []string{"api", "graphql", "-f", "query=a/b"}, []string{""}},
+		{"rejected guess falls back to unscoped", []string{"pr", "checkout", "deny/thing"}, []string{"deny/thing.git", ""}},
+		{"no repo", []string{"auth", "status"}, []string{""}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,14 +98,9 @@ func TestGitHubCLIWrapperTargetRepoDetection(t *testing.T) {
 			if err != nil {
 				t.Fatalf("credential helper not called: %v", err)
 			}
-			got := ""
-			for _, line := range strings.Split(string(raw), "\n") {
-				if strings.HasPrefix(line, "path=") {
-					got = strings.TrimPrefix(line, "path=")
-				}
-			}
-			if got != tc.want {
-				t.Fatalf("path = %q, want %q", got, tc.want)
+			got := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("requests = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -112,6 +123,7 @@ func TestDaytonaCredentialHelperRetryPolicy(t *testing.T) {
 		{"401 fails fast", []int{401}, 1, false},
 		{"503 then success retries", []int{503, 200}, 2, true},
 		{"404 then success retries", []int{404, 200}, 2, true},
+		{"persistent 503 gives up after 10", []int{503}, 10, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -128,6 +140,9 @@ func TestDaytonaCredentialHelperRetryPolicy(t *testing.T) {
 			defer srv.Close()
 
 			helper := heredocBody(t, buildDaytonaCredentialHelperScript(srv.URL+"/api/github/token/c?claw_token=x"), "CREDEOF")
+			if !strings.Contains(helper, "sleep 3") {
+				t.Fatal("helper no longer sleeps 3s between retries; update this test")
+			}
 			helper = strings.ReplaceAll(helper, "sleep 3", "sleep 0")
 			path := filepath.Join(t.TempDir(), "helper")
 			writeScript(t, path, helper)

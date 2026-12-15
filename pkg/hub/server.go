@@ -8042,43 +8042,64 @@ if [ -x /usr/local/bin/elasticclaw-git-credentials ]; then
   # Try to figure out which repo this command targets so the hub can mint a
   # token from the correct GitHub App installation. Only trust unambiguous
   # shapes: -R/--repo, an API path (repos/OWNER/REPO/...), a github.com URL, or
-  # a bare OWNER/REPO positional. Free-text flag values (--body, --title, ...)
-  # are skipped: guessing wrong makes the hub answer 403 for every call.
+  # a bare OWNER/REPO positional outside "gh api". Free-text flag values
+  # (--body, --title, ...) are skipped: guessing wrong makes the hub answer 403.
   target_repo=""
-  candidate_repo=""
+  # Pass 1: an explicit -R/--repo always wins.
   prev=""
   for arg in "$@"; do
     case "$prev" in
       --repo|-R) target_repo="$arg"; break ;;
-      --body|-b|--body-file|--title|-t|--message|-m|--field|-f|--raw-field|-F|--input|--jq|-q|--template|--header|-H|--head|--base|-B|--method|-X|--hostname|--label|-l|--assignee|-a|--reviewer|-r|--milestone)
-        prev=""
-        continue
-        ;;
     esac
     case "$arg" in
       --repo=*) target_repo="${arg#--repo=}"; break ;;
       -R?*) target_repo="${arg#-R}"; break ;;
-      -*) prev="$arg"; continue ;;
     esac
-    prev=""
-    [ -n "$candidate_repo" ] && continue
-    if [[ "$arg" =~ ^/?repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]] \
-      || [[ "$arg" =~ ^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]] \
-      || [[ "$arg" =~ ^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$ ]]; then
-      candidate_repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
-    fi
+    prev="$arg"
   done
-  [ -n "$target_repo" ] || target_repo="$candidate_repo"
+  target_repo="${target_repo#https://}"
+  target_repo="${target_repo#github.com/}"
+  # Pass 2: infer the repo from positional arguments.
+  if [ -z "$target_repo" ]; then
+    prev=""
+    subcommand=""
+    for arg in "$@"; do
+      case "$prev" in
+        --body|-b|--body-file|--title|-t|--field|-f|--raw-field|-F|--input|--jq|-q|--template|--header|-H|--head|--base|-B|--method|-X|--hostname|--label|-l|--add-label|--remove-label|--assignee|--add-assignee|--remove-assignee|--reviewer|--add-reviewer|--remove-reviewer|--milestone|--branch|--ref|--search|-S|--json|--workflow|--pattern|-p|--dir|-D|--notes|-n|--notes-file|--target|--message)
+          prev=""
+          continue
+          ;;
+      esac
+      case "$arg" in
+        -*) prev="$arg"; continue ;;
+      esac
+      prev=""
+      if [ -z "$subcommand" ]; then
+        subcommand="$arg"
+        continue
+      fi
+      if [[ "$arg" =~ ^/?repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]] \
+        || [[ "$arg" =~ ^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]] \
+        || { [ "$subcommand" != "api" ] && [[ "$arg" =~ ^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$ ]]; }; then
+        target_repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+        break
+      fi
+    done
+  fi
   target_repo="${target_repo%.git}"
+  token=""
   if [ -n "$target_repo" ]; then
     token="$(printf 'protocol=https\nhost=github.com\npath=%s.git\n\n' "$target_repo" | /usr/local/bin/elasticclaw-git-credentials get 2>/dev/null | sed -n 's/^password=//p' | head -n1)"
-  else
+  fi
+  # A wrong guess (e.g. a branch named fix/thing) is rejected by the hub; fall
+  # back to an unscoped token instead of running gh unauthenticated.
+  if [ -z "$token" ]; then
     token="$(printf 'protocol=https\nhost=github.com\n\n' | /usr/local/bin/elasticclaw-git-credentials get 2>/dev/null | sed -n 's/^password=//p' | head -n1)"
   fi
   if [ -n "$token" ]; then
     export GH_TOKEN="$token"
   fi
-  unset token target_repo candidate_repo prev arg
+  unset token target_repo subcommand prev arg
 fi
 # Only creation commands need to return through the reporting path.
 report_kind=""
