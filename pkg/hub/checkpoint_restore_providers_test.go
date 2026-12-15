@@ -196,11 +196,11 @@ func TestCheckpointRestoreReappliesExtraProviders(t *testing.T) {
 				".openclaw/agents/main/agent/auth-profiles.json": staleCheckpointAuthProfiles,
 				"workspace/notes.md":                             "notes",
 			})
-			restore := func() error {
+			restore := func() (string, error) {
 				id := s.pendingRestoreCheckpoint("claw")
 				files, err := s.restoreCheckpointFiles(id)
 				if err != nil {
-					return err
+					return "", err
 				}
 				if err := s.restoreCheckpointFilesTo(context.Background(), "claw", id, files, func(path string) string {
 					return restoreRemotePath(path, tc.home, tc.workspace)
@@ -211,14 +211,14 @@ func TestCheckpointRestoreReappliesExtraProviders(t *testing.T) {
 					}
 					return os.WriteFile(local, data, 0o644)
 				}); err != nil {
-					return err
+					return "", err
 				}
 				s.markRestoreApplied("claw", id)
 				// The overlay alone drops the registration (the bug).
 				if got := openAIWildcardRuntime(readJSONFile(t, openclawJSON)); got != "" {
 					t.Errorf("stale checkpoint did not overwrite openclaw.json: openai/* runtime %q", got)
 				}
-				return nil
+				return id, nil
 			}
 			ran := false
 			if err := s.restoreCheckpointThenReapply("claw", b.RestoreReapply, restore, func(script string) error {
@@ -281,9 +281,9 @@ func TestCheckpointRestoreSingleProviderUnchanged(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	stageReadyCheckpoint(t, s, map[string]string{".openclaw/openclaw.json": staleCheckpointOpenClawJSON})
 	restored := 0
-	if err := s.restoreCheckpointThenReapply("claw", "", func() error {
+	if err := s.restoreCheckpointThenReapply("claw", "", func() (string, error) {
 		restored++
-		return nil
+		return "cp-1", nil
 	}, func(string) error {
 		t.Fatal("single-provider claw ran a reapply step")
 		return nil
@@ -299,19 +299,41 @@ func TestCheckpointRestoreThenReapplyGating(t *testing.T) {
 	const reapply = "echo reapply"
 	t.Run("no pending checkpoint", func(t *testing.T) {
 		s := newCheckpointCompletionTestServer(t)
-		if err := s.restoreCheckpointThenReapply("claw", reapply, func() error { return nil }, func(string) error {
+		if err := s.restoreCheckpointThenReapply("claw", reapply, func() (string, error) { return "", nil }, func(string) error {
 			t.Fatal("reapply ran without a restored checkpoint")
 			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
 	})
-	t.Run("restore failure skips reapply", func(t *testing.T) {
+	t.Run("checkpoint claimed after provisioning started is reapplied", func(t *testing.T) {
+		// Nothing is pending when the wrapper starts; restore then finds and
+		// applies a checkpoint claimed in between, so reapply must still run.
 		s := newCheckpointCompletionTestServer(t)
 		t.Setenv("HOME", t.TempDir())
-		stageReadyCheckpoint(t, s, map[string]string{"workspace/a": "a"})
+		got := ""
+		if err := s.restoreCheckpointThenReapply("claw", reapply, func() (string, error) {
+			stageReadyCheckpoint(t, s, map[string]string{"workspace/a": "a"})
+			id := s.pendingRestoreCheckpoint("claw")
+			if id == "" {
+				t.Fatal("staged checkpoint is not pending")
+			}
+			s.markRestoreApplied("claw", id)
+			return id, nil
+		}, func(script string) error {
+			got = script
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got != reapply {
+			t.Fatalf("reapply script = %q, want %q", got, reapply)
+		}
+	})
+	t.Run("restore failure skips reapply", func(t *testing.T) {
+		s := newCheckpointCompletionTestServer(t)
 		restoreErr := errors.New("write failed")
-		err := s.restoreCheckpointThenReapply("claw", reapply, func() error { return restoreErr }, func(string) error {
+		err := s.restoreCheckpointThenReapply("claw", reapply, func() (string, error) { return "", restoreErr }, func(string) error {
 			t.Fatal("reapply ran after a failed restore")
 			return nil
 		})
@@ -321,10 +343,8 @@ func TestCheckpointRestoreThenReapplyGating(t *testing.T) {
 	})
 	t.Run("reapply failure is non-fatal", func(t *testing.T) {
 		s := newCheckpointCompletionTestServer(t)
-		t.Setenv("HOME", t.TempDir())
-		stageReadyCheckpoint(t, s, map[string]string{"workspace/a": "a"})
 		got := ""
-		if err := s.restoreCheckpointThenReapply("claw", reapply, func() error { return nil }, func(script string) error {
+		if err := s.restoreCheckpointThenReapply("claw", reapply, func() (string, error) { return "cp-1", nil }, func(script string) error {
 			got = script
 			return errors.New("ssh down")
 		}); err != nil {

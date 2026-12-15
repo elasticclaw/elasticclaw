@@ -60,9 +60,9 @@ func loadClawLLMProvidersRaw(db *sql.DB, clawID string) []string {
 // already selected, without touching the database: the stored array (filtered
 // like loadClawLLMProvidersRaw), or for NULL (and invalid JSON) the provider
 // resolveClawLLMKey computes for the claw, or nil when that is empty too.
-func clawLLMProvidersFromRow(cfg *types.HubConfig, raw sql.NullString, llmKey, defaultModel string) []string {
+func clawLLMProvidersFromRow(cfg *types.HubConfig, clawID string, raw sql.NullString, llmKey, defaultModel string) []string {
 	if raw.Valid {
-		if providers, ok := parseClawLLMProviders("", raw.String); ok {
+		if providers, ok := parseClawLLMProviders(clawID, raw.String); ok {
 			return providers
 		}
 	}
@@ -112,7 +112,7 @@ func (s *Server) clawLLMProviders(clawID string) []string {
 	s.mu.RLock()
 	cfg := s.hubCfg
 	s.mu.RUnlock()
-	return clawLLMProvidersFromRow(cfg, raw, llmKey, defaultModel)
+	return clawLLMProvidersFromRow(cfg, clawID, raw, llmKey, defaultModel)
 }
 
 // clawLLMProvidersForCreate returns the value for claws.llm_providers ("" =

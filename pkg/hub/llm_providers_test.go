@@ -473,11 +473,18 @@ func TestClawLLMProvidersFromRow(t *testing.T) {
 		{"null, invalid provider name", &types.HubConfig{}, sql.NullString{}, "", "Bad Provider/x", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := clawLLMProvidersFromRow(tc.cfg, tc.raw, tc.llmKey, tc.defaultModel); !reflect.DeepEqual(got, tc.want) {
+			if got := clawLLMProvidersFromRow(tc.cfg, "claw-1", tc.raw, tc.llmKey, tc.defaultModel); !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("clawLLMProvidersFromRow = %q, want %q", got, tc.want)
 			}
 		})
 	}
+	t.Run("invalid json is logged with the claw id", func(t *testing.T) {
+		logs := captureLLMProviderLogs(t)
+		clawLLMProvidersFromRow(cfg, "claw-1234abcd", valid(`not json`), "", "")
+		if want := "claw " + shortID("claw-1234abcd") + ": ignoring invalid llm_providers value"; !strings.Contains(logs.String(), want) {
+			t.Fatalf("log = %q, want it to contain %q", logs.String(), want)
+		}
+	})
 
 	s, db := newReaperTestServer(t, cfg)
 	if _, err := db.Exec(`INSERT INTO claws(id,tenant_id,name,provider,status,created_at,llm_key,default_model,llm_providers) VALUES

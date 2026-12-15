@@ -1727,7 +1727,7 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 		if ghLogin != "" && !canViewClaw(accessCfg, ghLogin, c.Tags) {
 			continue
 		}
-		c.LLMProviders = clawLLMProvidersFromRow(cfg, llmProviders, llmKey, defaultModel)
+		c.LLMProviders = clawLLMProvidersFromRow(cfg, c.ID, llmProviders, llmKey, defaultModel)
 		out = append(out, c)
 		llmKeys = append(llmKeys, llmKey)
 	}
@@ -2271,7 +2271,7 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	cfg := s.hubCfg
 	s.mu.RUnlock()
-	c.LLMProviders = clawLLMProvidersFromRow(cfg, llmProviders, llmKey, defaultModel)
+	c.LLMProviders = clawLLMProvidersFromRow(cfg, c.ID, llmProviders, llmKey, defaultModel)
 	c.LimitedProviders = s.clawLimitedProviders(cfg, s.llmUsageLimitRecords(), llmKey, c.LLMProviders)
 	if lastSeen.Valid {
 		c.LastSeen = lastSeen.Time
@@ -4946,7 +4946,7 @@ gh auth status`
 		}
 	}
 
-	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrapDaytona.RestoreReapply, func() error {
+	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrapDaytona.RestoreReapply, func() (string, error) {
 		return s.restoreCheckpointToDaytona(ctx, clawID, instanceID, p)
 	}, func(script string) error {
 		return exec("reapply openclaw extra providers", 30*time.Second, daytonaOpenClawEnv+llmKeyEnvDaytona+script)
@@ -6045,7 +6045,7 @@ func (s *Server) bootstrapExedev(ctx context.Context, clawID, vmName string, p *
 			return fmt.Errorf("workspace files incomplete: %s", sanitizeBootstrapError(err))
 		}
 	}
-	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrap.RestoreReapply, func() error {
+	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrap.RestoreReapply, func() (string, error) {
 		return s.restoreCheckpointToExedev(ctx, clawID, vmName, p)
 	}, func(script string) error {
 		return p.SetupScript(ctx, vmName, bridgeOpenClawShell(llmKeyEnv, script))
@@ -7695,7 +7695,7 @@ This should return "username=x-access-token" and a password. The helper is the s
 		log.Printf("Template files written for claw %s", clawName)
 	}
 
-	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrap.RestoreReapply, func() error {
+	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrap.RestoreReapply, func() (string, error) {
 		return s.restoreCheckpointToSSH(clawID, sshUser, sshHost)
 	}, func(script string) error {
 		return s.sshRun(sshUser, sshHost, bridgeOpenClawShell(llmKeyEnv, script))
