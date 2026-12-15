@@ -59,7 +59,11 @@ func TestDockerGitHubCloneScriptReattachesRestoredRepoWithoutGitDir(t *testing.T
 	if top := git(repo, "rev-parse", "--show-toplevel"); top != resolved {
 		t.Fatalf("repo resolves to %q, want %q", top, resolved)
 	}
-	if got, _ := os.ReadFile(filepath.Join(repo, "tracked.txt")); string(got) != "upstream\n" {
-		t.Fatalf("existing repo should be reset to origin, tracked.txt = %q", got)
+	// Restored files are kept: the tracked edit shows as a change, not a reset.
+	if got, _ := os.ReadFile(filepath.Join(repo, "tracked.txt")); string(got) != "restored edit\n" {
+		t.Fatalf("restored edit should be kept, tracked.txt = %q", got)
+	}
+	if status := git(repo, "status", "--porcelain"); !strings.Contains(status, "M tracked.txt") {
+		t.Fatalf("restored edit should show as a modification, status:\n%s", status)
 	}
 }
