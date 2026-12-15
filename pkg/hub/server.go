@@ -4758,52 +4758,7 @@ cp "$BIN" /tmp/claw-bridge.download && chmod +x /tmp/claw-bridge.download && mv 
 		tokenURL := fmt.Sprintf("%s/api/github/token/%s?claw_token=%s", s.clawHubURL(), clawID, clawToken)
 
 		// Step 5a: write the credential helper binary
-		// NOTE: %% escapes are for fmt.Sprintf — the written shell script must
-		// still contain single % for bash parameter expansion (${p%.git}, etc.).
-		credHelperScript := fmt.Sprintf(`export HOME=/home/daytona
-sudo tee /usr/local/bin/elasticclaw-git-credentials > /dev/null << 'CREDEOF'
-#!/bin/bash
-# Parse git credential protocol fields (path enables single-repo token minting).
-repo_query=""
-while IFS= read -r line; do
-  [ -z "$line" ] && break
-  case "$line" in
-    path=*)
-      p="${line#path=}"
-      p="${p#/}"
-      p="${p%%.git}"
-      # Accept owner/repo or nested path ending in owner/repo
-      case "$p" in
-        */*)
-          owner="${p%%%%/*}"
-          rest="${p#*/}"
-          name="${rest%%%%/*}"
-          if [ -n "$owner" ] && [ -n "$name" ] && [ "$owner" != "$p" ]; then
-            repo_query="&repo=$(printf '%%s' "$owner/$name" | python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(), safe=""))')"
-          fi
-          ;;
-      esac
-      ;;
-  esac
-done
-# Retry up to 10 times — hub token endpoint may not be ready immediately
-base_url=%q
-for i in $(seq 1 10); do
-  response=$(curl -sf --max-time 35 "${base_url}${repo_query}")
-  if [ $? -eq 0 ] && [ -n "$response" ]; then break; fi
-  sleep 3
-done
-if [ -z "$response" ]; then exit 1; fi
-token=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
-echo "protocol=https"
-echo "host=github.com"
-echo "username=x-access-token"
-echo "password=$token"
-CREDEOF
-sudo chmod +x /usr/local/bin/elasticclaw-git-credentials
-git config --global credential.helper /usr/local/bin/elasticclaw-git-credentials
-git config --global credential.useHttpPath true
-echo 'credential helper installed'`, tokenURL)
+		credHelperScript := buildDaytonaCredentialHelperScript(tokenURL)
 		if err := exec("install git credential helper", 20*time.Second, credHelperScript); err != nil {
 			return fmt.Errorf("install git credential helper: %w", err)
 		} else {
@@ -7941,6 +7896,66 @@ func buildGitHubCloneScript(repos []types.GitHubRepoAccess) string {
 	return b.String()
 }
 
+// buildDaytonaCredentialHelperScript installs the git credential helper on a
+// Daytona sandbox. The helper retries transient failures (the token endpoint
+// may lag right after the claw row is created) but fails fast on permanent
+// 4xx rejections.
+//
+// NOTE: %% escapes are for fmt.Sprintf — the written shell script must
+// still contain single % for bash parameter expansion (${p%.git}, etc.).
+func buildDaytonaCredentialHelperScript(tokenURL string) string {
+	return fmt.Sprintf(`export HOME=/home/daytona
+sudo tee /usr/local/bin/elasticclaw-git-credentials > /dev/null << 'CREDEOF'
+#!/bin/bash
+# Parse git credential protocol fields (path enables single-repo token minting).
+repo_query=""
+while IFS= read -r line; do
+  [ -z "$line" ] && break
+  case "$line" in
+    path=*)
+      p="${line#path=}"
+      p="${p#/}"
+      p="${p%%.git}"
+      # Accept owner/repo or nested path ending in owner/repo
+      case "$p" in
+        */*)
+          owner="${p%%%%/*}"
+          rest="${p#*/}"
+          name="${rest%%%%/*}"
+          if [ -n "$owner" ] && [ -n "$name" ] && [ "$owner" != "$p" ]; then
+            repo_query="&repo=$(printf '%%s' "$owner/$name" | python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.stdin.read().strip(), safe=""))')"
+          fi
+          ;;
+      esac
+      ;;
+  esac
+done
+# Retry up to 10 times — hub token endpoint may not be ready immediately
+base_url=%q
+response=""
+for i in $(seq 1 10); do
+  out=$(curl -s --max-time 35 -w '\n%%{http_code}' "${base_url}${repo_query}")
+  status="${out##*$'\n'}"
+  body="${out%%$'\n'*}"
+  if [ "$status" = "200" ] && [ -n "$body" ]; then response="$body"; break; fi
+  # 400/401/403 are permanent (bad request, wrong claw token, repo not on the
+  # claw's allowlist): retrying only floods the hub with the same rejection.
+  case "$status" in 400|401|403) break ;; esac
+  sleep 3
+done
+if [ -z "$response" ]; then exit 1; fi
+token=$(echo "$response" | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])")
+echo "protocol=https"
+echo "host=github.com"
+echo "username=x-access-token"
+echo "password=$token"
+CREDEOF
+sudo chmod +x /usr/local/bin/elasticclaw-git-credentials
+git config --global credential.helper /usr/local/bin/elasticclaw-git-credentials
+git config --global credential.useHttpPath true
+echo 'credential helper installed'`, tokenURL)
+}
+
 func buildGitHubTokenProfileScript() string {
 	return `# ElasticClaw GitHub App token refresh for gh.
 # This intentionally resolves through the credential helper instead of storing
@@ -8025,40 +8040,66 @@ set +x
 REAL_GH="__ELASTICCLAW_REAL_GH__"
 if [ -x /usr/local/bin/elasticclaw-git-credentials ]; then
   # Try to figure out which repo this command targets so the hub can mint a
-  # token from the correct GitHub App installation.
+  # token from the correct GitHub App installation. Only trust unambiguous
+  # shapes: -R/--repo, an API path (repos/OWNER/REPO/...), a github.com URL, or
+  # a bare OWNER/REPO positional outside "gh api". Free-text flag values
+  # (--body, --title, ...) are skipped: guessing wrong makes the hub answer 403.
   target_repo=""
+  # Pass 1: an explicit -R/--repo always wins.
   prev=""
   for arg in "$@"; do
-    if [ "$prev" = "--repo" ] || [ "$prev" = "-R" ]; then
-      target_repo="$arg"
-      break
-    fi
+    case "$prev" in
+      --repo|-R) target_repo="$arg"; break ;;
+    esac
     case "$arg" in
-      -*) ;;
-      */*)
-        target_repo="$arg"
-        break
-        ;;
+      --repo=*) target_repo="${arg#--repo=}"; break ;;
+      -R?*) target_repo="${arg#-R}"; break ;;
     esac
     prev="$arg"
   done
-  if [ -n "$target_repo" ]; then
-    target_repo="${target_repo%.git}"
-    target_repo="${target_repo#/}"
-    if [[ "$target_repo" =~ ^repos/[^/]+/[^/]+/pulls$ ]]; then
-      target_repo="${target_repo#repos/}"
-      target_repo="${target_repo%/pulls}"
-    fi
+  target_repo="${target_repo#https://}"
+  target_repo="${target_repo#github.com/}"
+  # Pass 2: infer the repo from positional arguments.
+  if [ -z "$target_repo" ]; then
+    prev=""
+    subcommand=""
+    for arg in "$@"; do
+      case "$prev" in
+        --body|-b|--body-file|--title|-t|--field|-f|--raw-field|-F|--input|--jq|-q|--template|--header|-H|--head|--base|-B|--method|-X|--hostname|--label|-l|--add-label|--remove-label|--assignee|--add-assignee|--remove-assignee|--reviewer|--add-reviewer|--remove-reviewer|--milestone|--branch|--ref|--search|-S|--json|--workflow|--pattern|-p|--dir|-D|--notes|-n|--notes-file|--target|--message)
+          prev=""
+          continue
+          ;;
+      esac
+      case "$arg" in
+        -*) prev="$arg"; continue ;;
+      esac
+      prev=""
+      if [ -z "$subcommand" ]; then
+        subcommand="$arg"
+        continue
+      fi
+      if [[ "$arg" =~ ^/?repos/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]] \
+        || [[ "$arg" =~ ^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+) ]] \
+        || { [ "$subcommand" != "api" ] && [[ "$arg" =~ ^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$ ]]; }; then
+        target_repo="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+        break
+      fi
+    done
   fi
+  target_repo="${target_repo%.git}"
+  token=""
   if [ -n "$target_repo" ]; then
     token="$(printf 'protocol=https\nhost=github.com\npath=%s.git\n\n' "$target_repo" | /usr/local/bin/elasticclaw-git-credentials get 2>/dev/null | sed -n 's/^password=//p' | head -n1)"
-  else
+  fi
+  # A wrong guess (e.g. a branch named fix/thing) is rejected by the hub; fall
+  # back to an unscoped token instead of running gh unauthenticated.
+  if [ -z "$token" ]; then
     token="$(printf 'protocol=https\nhost=github.com\n\n' | /usr/local/bin/elasticclaw-git-credentials get 2>/dev/null | sed -n 's/^password=//p' | head -n1)"
   fi
   if [ -n "$token" ]; then
     export GH_TOKEN="$token"
   fi
-  unset token target_repo prev arg
+  unset token target_repo subcommand prev arg
 fi
 # Only creation commands need to return through the reporting path.
 report_kind=""
@@ -9132,6 +9173,11 @@ func (s *Server) handleGitHubToken(w http.ResponseWriter, r *http.Request) {
 		want = strings.TrimSuffix(want, ".git")
 		matched := effectiveRepoAccess(want, allRepos)
 		if matched == nil {
+			logged := want
+			if len(logged) > 120 {
+				logged = logged[:120] + "..."
+			}
+			log.Printf("[github] claw %s requested token for repo %q not configured on this claw", clawID, logged)
 			http.Error(w, "requested repo is not configured on this claw", http.StatusForbidden)
 			return
 		}
