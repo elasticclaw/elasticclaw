@@ -475,7 +475,7 @@ func TestClawLimitedProvidersMarksExtraInactive(t *testing.T) {
 
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
-	clawWS := connectTestClaw(t, ts, multi)
+	clawWS := connectTestClaw(t, s, ts, multi)
 	t.Cleanup(func() { _ = clawWS.Close(websocket.StatusNormalClosure, "done") })
 	if got := readTestHubMessage(t, clawWS).Content; got != "lp-dashboard-message" {
 		t.Fatalf("delivered %q, want the queued dashboard message", got)
