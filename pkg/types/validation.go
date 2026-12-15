@@ -277,15 +277,19 @@ func (w *WorkflowConfig) Validate() error {
 	return validateWorkflowStageModels(w)
 }
 
-// validateWorkflowStageModels applies the stage `model` rules to w.Stages or,
-// when Stages is empty, to the stages of w.PipelineYAML. A PipelineYAML syntax
-// error is already reported by validateWorkflowTriggerSources, so it is ignored.
+// validateWorkflowStageModels applies the stage `model` rules to the stages of
+// w.RawConfig, else w.Stages, else the stages of w.PipelineYAML. A RawConfig
+// that does not parse is an error; a PipelineYAML syntax error is already
+// reported by validateWorkflowTriggerSources, so it is ignored.
 func validateWorkflowStageModels(w *WorkflowConfig) error {
 	var refs []StageModelRef
 	if strings.TrimSpace(w.RawConfig) != "" {
 		// The raw document is what gets persisted and keeps a null `model:` that
 		// the typed Stages cannot represent, so it is the authoritative source.
-		refs, _ = PipelineStageModels(w.RawConfig)
+		var err error
+		if refs, err = PipelineStageModels(w.RawConfig); err != nil {
+			return fmt.Errorf("workflow %q: raw config: %w", w.Name, err)
+		}
 	} else if len(w.Stages) > 0 {
 		refs = make([]StageModelRef, len(w.Stages))
 		for i, stage := range w.Stages {

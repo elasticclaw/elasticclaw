@@ -36,6 +36,17 @@ func TestWorkflowConfigValidateUsesRawConfigForStageModels(t *testing.T) {
 			}
 		})
 	}
+	// A raw document that does not parse must fail instead of skipping the
+	// stage model rules.
+	for name, raw := range map[string]string{
+		"syntax error":    "stages:\n  - id: a\n    model: [codex/x\n",
+		"stages not list": "stages:\n  id: a\n  model: codex/x\n",
+	} {
+		w := &WorkflowConfig{Name: "wf", RawConfig: raw}
+		if err := validateWorkflowStageModels(w); err == nil || !strings.Contains(err.Error(), `workflow "wf": raw config`) {
+			t.Fatalf("validateWorkflowStageModels(%s) = %v, want a raw config error", name, err)
+		}
+	}
 	valid := &WorkflowConfig{Name: "wf", RawConfig: "stages:\n  - id: a\n    entry: true\n    model: openai/gpt-5.5\n  - id: done\n    terminal: true\n"}
 	if err := validateWorkflowStageModels(valid); err != nil {
 		t.Fatalf("valid raw config rejected: %v", err)
