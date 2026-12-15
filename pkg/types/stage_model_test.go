@@ -17,7 +17,6 @@ func TestParseStageModel(t *testing.T) {
 		{"fireworks/accounts/fireworks/models/x", "fireworks"},
 		{"ollama/qwen2.5-coder:1.5b", "ollama"},
 		{"grok/grok-4", "grok"},
-		{"  openai/gpt-5.5\t\n", "openai"},
 		{"openai/" + maxModel, "openai"},
 	}
 	for _, tc := range valid {
@@ -81,6 +80,9 @@ func TestParseStageModel(t *testing.T) {
 		{"whitespace only", " \t\n ", "model must not be empty"},
 		{"codex", "codex/gpt-5.5", "codex/* is a CLI runtime and not supported as a stage model"},
 		{"unknown provider", "groq/llama", `unknown provider "groq"`},
+		{"leading space", " openai/gpt-5.5", `model " openai/gpt-5.5" must not have leading or trailing whitespace`},
+		{"trailing space", "openai/gpt-5.5 ", `model "openai/gpt-5.5 " must not have leading or trailing whitespace`},
+		{"surrounding whitespace", "  openai/gpt-5.5\t\n", `model "  openai/gpt-5.5\t\n" must not have leading or trailing whitespace`},
 	}
 	for _, tc := range exact {
 		t.Run(tc.name, func(t *testing.T) {

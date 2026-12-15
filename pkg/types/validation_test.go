@@ -1238,7 +1238,8 @@ func TestWorkflowConfigValidateStageModels(t *testing.T) {
 		wantErr  string
 	}{
 		{name: "valid anthropic", model: str("anthropic/claude-sonnet-4-6")},
-		{name: "valid openai with spaces", model: str("  openai/gpt-5.5  ")},
+		{name: "valid openai", model: str("openai/gpt-5.5")},
+		{name: "padded with spaces", model: str("  openai/gpt-5.5  "), wantErr: "must not have leading or trailing whitespace"},
 		{name: "valid fireworks", model: str("fireworks/accounts/fireworks/models/x")},
 		{name: "absent"},
 		{name: "terminal without model", terminal: true},

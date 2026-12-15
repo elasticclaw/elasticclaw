@@ -975,6 +975,7 @@ func TestValidateWorkflowStateModels(t *testing.T) {
 	}{
 		{name: "valid anthropic", model: `anthropic/claude-sonnet-4-6`},
 		{name: "valid openai", model: `openai/gpt-5.5`},
+		{name: "padded with spaces", model: `" openai/gpt-5.5 "`, wantErr: "must not have leading or trailing whitespace"},
 		{name: "valid ollama", model: `"ollama/qwen2.5-coder:1.5b"`},
 		{name: "absent"},
 		{name: "terminal without model", terminal: true},

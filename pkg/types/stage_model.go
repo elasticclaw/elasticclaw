@@ -22,12 +22,17 @@ type StageModelRef struct {
 var stageModelPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$`)
 
 // ParseStageModel validates a present `provider/model` stage model and returns its provider.
+// Leading or trailing whitespace is rejected rather than trimmed, so the stored
+// value is always the validated value.
 // Callers apply the presence and terminal rules: a present model on a terminal
 // stage is rejected even when empty.
 func ParseStageModel(raw string) (provider string, err error) {
-	value := strings.TrimSpace(raw)
-	if value == "" {
+	value := raw
+	if strings.TrimSpace(value) == "" {
 		return "", fmt.Errorf("model must not be empty")
+	}
+	if value != strings.TrimSpace(value) {
+		return "", fmt.Errorf("model %q must not have leading or trailing whitespace", value)
 	}
 	if !stageModelPattern.MatchString(value) {
 		return "", fmt.Errorf("model %q must be \"<provider>/<model>\" (letters, digits and . _ : / + - only, at most 128 characters after the provider)", value)
