@@ -747,7 +747,7 @@ func (s *Server) clawLimitedProviders(cfg *types.HubConfig, records []llmUsageLi
 	for i, provider := range providers {
 		identity := llmKey
 		if i > 0 || !llmKeyServesProvider(cfg, llmKey, provider) {
-			key, status := providerKey(keys, provider)
+			key, status := providerKey(keys, llmKey, provider)
 			if status != providerKeyOK {
 				continue
 			}

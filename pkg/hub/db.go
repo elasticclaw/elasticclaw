@@ -202,7 +202,10 @@ func migrate(db *sql.DB) error {
 	}
 	// llm_providers is the JSON array of LLM provider names a claw may use (its
 	// initial provider plus the providers of its workflow stage models),
-	// computed once at creation. Nullable on purpose: NULL means a claw from
+	// computed once at creation and never rewritten. Invariant: a workflow edit
+	// affects only claws created afterwards; re-provisioning, retrying and
+	// restoring a claw read this snapshot, never the live workflow (pinned by
+	// TestWorkflowEditAffectsOnlyFutureClaws). Nullable on purpose: NULL means a claw from
 	// before this column, one registered by the bridge without a creation
 	// path, or one with no derivable provider, all read as "initial provider
 	// only". Existing rows are not backfilled.

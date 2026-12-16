@@ -10,6 +10,7 @@ func TestProviderKey(t *testing.T) {
 	cases := []struct {
 		name     string
 		keys     types.LLMKeysList
+		selected string
 		provider string
 		want     string // key name; "" when none
 		status   providerKeyStatus
@@ -37,12 +38,21 @@ func TestProviderKey(t *testing.T) {
 			provider: "anthropic", status: providerKeyNone,
 		},
 		{
-			name: "two entries none default is ambiguous",
+			name: "two entries none default: first entry, as exported",
 			keys: types.LLMKeysList{
 				{Name: "openai-a", Provider: "openai", APIKey: "sk-test-a"},
 				{Name: "openai-b", Provider: "openai", APIKey: "sk-test-b"},
 			},
-			provider: "openai", status: providerKeyAmbiguous,
+			provider: "openai", want: "openai-a", status: providerKeyOK,
+		},
+		{
+			name: "selected non-default entry wins for its own provider",
+			keys: types.LLMKeysList{
+				{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-a", Default: true},
+				{Name: "anthropic-team", Provider: "anthropic", APIKey: "sk-test-b"},
+			},
+			selected: "anthropic-team",
+			provider: "anthropic", want: "anthropic-team", status: providerKeyOK,
 		},
 		{
 			name: "two defaults first wins",
@@ -53,9 +63,9 @@ func TestProviderKey(t *testing.T) {
 			provider: "anthropic", want: "anthropic-a", status: providerKeyOK,
 		},
 		{
-			name:     "anthropic without api key",
+			name:     "anthropic without any credential",
 			keys:     types.LLMKeysList{{Name: "anthropic-main", Provider: "anthropic", Default: true}},
-			provider: "anthropic", status: providerKeyNoAPIKey,
+			provider: "anthropic", status: providerKeyNone,
 		},
 		{
 			name:     "openai auth-profile-only entry has no api key",
@@ -68,12 +78,20 @@ func TestProviderKey(t *testing.T) {
 			provider: "anthropic", status: providerKeyNoAPIKey,
 		},
 		{
-			name: "default without api key does not fall back to another entry",
+			name: "default without any credential: the next entry, as exported",
 			keys: types.LLMKeysList{
 				{Name: "openai-a", Provider: "openai", APIKey: "sk-test-a"},
 				{Name: "openai-b", Provider: "openai", Default: true},
 			},
-			provider: "openai", status: providerKeyNoAPIKey,
+			provider: "openai", want: "openai-a", status: providerKeyOK,
+		},
+		{
+			name: "auth-profile-only default fills the env var, so no api key",
+			keys: types.LLMKeysList{
+				{Name: "anthropic-oauth", Provider: "anthropic", AuthProfile: "anthropic-sub", Default: true},
+				{Name: "anthropic-api", Provider: "anthropic", APIKey: "sk-test-a"},
+			},
+			provider: "anthropic", status: providerKeyNoAPIKey,
 		},
 		{
 			name:     "grok auth profile satisfies llmKeyHasRequiredAPIKey",
@@ -88,7 +106,7 @@ func TestProviderKey(t *testing.T) {
 		{
 			name:     "fireworks without credential",
 			keys:     types.LLMKeysList{{Name: "fireworks-main", Provider: "fireworks", Default: true}},
-			provider: "fireworks", status: providerKeyNoAPIKey,
+			provider: "fireworks", status: providerKeyNone,
 		},
 		{
 			name:     "codex entry never serves openai",
@@ -106,7 +124,7 @@ func TestProviderKey(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			key, status := providerKey(tc.keys, tc.provider)
+			key, status := providerKey(tc.keys, tc.selected, tc.provider)
 			if status != tc.status {
 				t.Fatalf("status = %d, want %d", status, tc.status)
 			}

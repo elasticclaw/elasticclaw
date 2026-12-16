@@ -1947,12 +1947,12 @@ func TestExtraLLMProviders(t *testing.T) {
 		{name: "unsupported providers dropped", keys: allKeys, providers: []string{"anthropic", "fireworks", "ollama", "grok"}, active: "anthropic", wantExtras: nil},
 		{name: "order stable and deduplicated", keys: allKeys, providers: []string{"fireworks", "openai", "anthropic", "openai", "anthropic"}, active: "fireworks", wantExtras: []string{"openai", "anthropic"}, wantSeed: true},
 		{name: "openai without key", keys: anthropicOnly, providers: []string{"anthropic", "openai"}, active: "anthropic"},
-		{name: "openai ambiguous", keys: ambiguousOpenAI, providers: []string{"anthropic", "openai"}, active: "anthropic"},
+		{name: "several openai entries use the exported first", keys: ambiguousOpenAI, providers: []string{"anthropic", "openai"}, active: "anthropic", wantExtras: []string{"openai"}, wantSeed: true},
 		{name: "openai without api key", keys: noAPIKeyOpenAI, providers: []string{"anthropic", "openai"}, active: "anthropic"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			extras := extraLLMProviders(tc.keys, tc.providers, tc.active)
+			extras := extraLLMProviders(tc.keys, "", tc.providers, tc.active)
 			if !slices.Equal(extras, tc.wantExtras) {
 				t.Fatalf("extraLLMProviders = %q, want %q", extras, tc.wantExtras)
 			}
@@ -2069,7 +2069,7 @@ func TestBuildOpenClawExtraAPIKeyAuthSyncShell(t *testing.T) {
 		{"anthropic", "anthropic:default", "ANTHROPIC_API_KEY", "anthropic-main", "sk-test-anthropic"},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
-			shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{tc.provider})
+			shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{tc.provider})
 			assertContains(t, shell, "openclaw models auth paste-api-key", "uses OpenClaw to persist the auth store")
 			assertContains(t, shell, "--provider "+tc.provider, "writes the provider's auth")
 			assertContains(t, shell, "--profile-id "+tc.profile, "uses the provider's default profile id")
@@ -2080,20 +2080,20 @@ func TestBuildOpenClawExtraAPIKeyAuthSyncShell(t *testing.T) {
 		})
 	}
 	t.Run("both extras in order", func(t *testing.T) {
-		shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{"openai", "anthropic"})
+		shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{"openai", "anthropic"})
 		if i, j := strings.Index(shell, "--provider openai"), strings.Index(shell, "--provider anthropic"); i < 0 || j < 0 || i > j {
 			t.Fatalf("expected openai block before anthropic block:\n%s", shell)
 		}
 	})
 	t.Run("provider without P2 key gets no block", func(t *testing.T) {
 		anthropicOnly := types.LLMKeysList{{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true}}
-		if shell := buildOpenClawExtraAPIKeyAuthSyncShell(anthropicOnly, []string{"openai"}); shell != "" {
+		if shell := buildOpenClawExtraAPIKeyAuthSyncShell(anthropicOnly, "", []string{"openai"}); shell != "" {
 			t.Fatalf("expected no block, got %q", shell)
 		}
 	})
 	t.Run("provider outside the closed table gets no block", func(t *testing.T) {
 		grok := types.LLMKeysList{{Name: "grok-main", Provider: "grok", APIKey: "sk-test-grok"}}
-		if shell := buildOpenClawExtraAPIKeyAuthSyncShell(grok, []string{"grok"}); shell != "" {
+		if shell := buildOpenClawExtraAPIKeyAuthSyncShell(grok, "", []string{"grok"}); shell != "" {
 			t.Fatalf("expected no block, got %q", shell)
 		}
 	})
@@ -2131,7 +2131,7 @@ func TestExtraAPIKeyAuthSyncPassesKeyOnStdinOnly(t *testing.T) {
 		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
 		{Name: "openai-main", Provider: "openai", APIKey: sentinel, Default: true},
 	}
-	shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{"openai"})
+	shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{"openai"})
 	assertNotContains(t, shell, sentinel, "the key value")
 
 	home, path := fakeOpenClawHome(t, "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$HOME/argv\"\ncat > \"$HOME/stdin\"\n")
@@ -2240,7 +2240,7 @@ func TestBuildOpenClawLLMBootstrapOrder(t *testing.T) {
 		if b.ProviderConfig != extraConfig+"\n"+today.ProviderConfig {
 			t.Fatalf("ProviderConfig is not extra snippet + today's snippet:\n%s", b.ProviderConfig)
 		}
-		extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{"openai"})
+		extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{"openai"})
 		if extraAuth == "" || b.APIKeyAuthSync != extraAuth+"\n"+today.APIKeyAuthSync {
 			t.Fatalf("APIKeyAuthSync is not extra block + today's block:\n%s", b.APIKeyAuthSync)
 		}
@@ -2257,7 +2257,7 @@ func TestBuildOpenClawLLMBootstrapOrder(t *testing.T) {
 		if today.APIKeyAuthSync != "" {
 			t.Fatalf("today's openai auth sync is expected to be empty, got %q", today.APIKeyAuthSync)
 		}
-		if want := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{"anthropic"}); b.APIKeyAuthSync != want {
+		if want := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{"anthropic"}); b.APIKeyAuthSync != want {
 			t.Fatalf("APIKeyAuthSync = %q, want the anthropic extra block only", b.APIKeyAuthSync)
 		}
 		if b.OAuthAuthSync != today.OAuthAuthSync || b.OnboardFlags != today.OnboardFlags || b.Provider != "openai" {

@@ -7841,51 +7841,14 @@ func buildLinearEnv(token string) string {
 	return fmt.Sprintf("export LINEAR_API_KEY=%q", token)
 }
 
-// buildLLMKeyEnv converts llm_keys slice to shell env var export lines.
-// If selectedKeyName is non-empty, the selected key is prioritized over default keys.
-// All keys are exported so each claw has access to whichever provider it needs.
+// buildLLMKeyEnv converts llm_keys to shell env var export lines: one line per
+// env var, with the key resolveLLMEnvKeys picks for it (the selected key first,
+// then default keys, then the rest). Every provider with a credential is
+// exported so each claw has access to whichever provider it needs.
 func buildLLMKeyEnv(keys []*types.LLMKeyConfig, selectedKeyName string) string {
-	if len(keys) == 0 {
-		return ""
-	}
 	var b strings.Builder
-	seen := map[string]bool{}
-
-	// First pass: export the selected key if specified
-	if selectedKeyName != "" {
-		for _, k := range keys {
-			if k.Name == selectedKeyName && llmKeyHasRequiredAPIKey(k) {
-				envVar := k.EnvVarName()
-				seen[envVar] = true
-				fmt.Fprintf(&b, "export %s=%q\n", envVar, k.APIKey)
-				break
-			}
-		}
-	}
-
-	// Second pass: export default keys for providers not yet seen
-	for _, k := range keys {
-		if !k.Default || !llmKeyHasRequiredAPIKey(k) {
-			continue
-		}
-		envVar := k.EnvVarName()
-		if seen[envVar] {
-			continue
-		}
-		seen[envVar] = true
-		fmt.Fprintf(&b, "export %s=%q\n", envVar, k.APIKey)
-	}
-	// Third pass: export non-default keys for providers not yet seen
-	for _, k := range keys {
-		if !llmKeyHasRequiredAPIKey(k) {
-			continue
-		}
-		envVar := k.EnvVarName()
-		if seen[envVar] {
-			continue
-		}
-		seen[envVar] = true
-		fmt.Fprintf(&b, "export %s=%q\n", envVar, k.APIKey)
+	for _, k := range resolveLLMEnvKeys(keys, selectedKeyName) {
+		fmt.Fprintf(&b, "export %s=%q\n", k.EnvVarName(), k.APIKey)
 	}
 	return b.String()
 }

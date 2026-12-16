@@ -136,8 +136,9 @@ var openClawExtraAPIKeyProfiles = map[string]string{
 // NULL claws keep today's bootstrap. Otherwise it keeps, in input order and
 // without duplicates, each provider that differs from active also after
 // canonicalization (codex and openai share a runtime), is anthropic or openai
-// (the Stage A registration scope) and has a usable P2 key (providerKey).
-func extraLLMProviders(keys []*types.LLMKeyConfig, providers []string, active string) []string {
+// (the Stage A registration scope) and has a usable key (providerKey, the
+// same entry buildLLMKeyEnv exports).
+func extraLLMProviders(keys []*types.LLMKeyConfig, selectedKeyName string, providers []string, active string) []string {
 	if distinctProviderCount(providers) <= 1 {
 		return nil
 	}
@@ -149,7 +150,7 @@ func extraLLMProviders(keys []*types.LLMKeyConfig, providers []string, active st
 		if _, ok := openClawExtraAPIKeyProfiles[p]; !ok {
 			continue
 		}
-		if _, status := providerKey(keys, p); status != providerKeyOK {
+		if _, status := providerKey(keys, selectedKeyName, p); status != providerKeyOK {
 			continue
 		}
 		extras = append(extras, p)
@@ -210,17 +211,18 @@ PYEOF`
 // "[auth-sync] <provider>: paste failed", so the blocks never abort bootstrap.
 // A block is skipped when its env var is empty at run time. The script names
 // the env var only, never a key value or a key name.
-func buildOpenClawExtraAPIKeyAuthSyncShell(keys []*types.LLMKeyConfig, extras []string) string {
+func buildOpenClawExtraAPIKeyAuthSyncShell(keys []*types.LLMKeyConfig, selectedKeyName string, extras []string) string {
 	var blocks []string
 	for _, p := range extras {
 		profileID, ok := openClawExtraAPIKeyProfiles[p]
 		if !ok {
 			continue
 		}
-		key, status := providerKey(keys, p)
+		key, status := providerKey(keys, selectedKeyName, p)
 		if status != providerKeyOK {
 			continue
 		}
+		// The same entry buildLLMKeyEnv exported into this env var.
 		envVar := key.EnvVarName()
 		blocks = append(blocks, fmt.Sprintf(`if [ -n "${%[1]s:-}" ]; then
   python3 - <<'PYEOF'
@@ -281,9 +283,9 @@ type openClawLLMBootstrap struct {
 // exactly today's builder output and RestoreReapply is "".
 func buildOpenClawLLMBootstrap(keys []*types.LLMKeyConfig, llmKeyName, defaultModel string, providers []string) openClawLLMBootstrap {
 	active := resolveActiveProvider(keys, llmKeyName)
-	extras := extraLLMProviders(keys, providers, active)
+	extras := extraLLMProviders(keys, llmKeyName, providers, active)
 	extraConfig := buildOpenClawExtraProviderConfig(seedOpenAIWildcard(providers, active, extras))
-	extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, extras)
+	extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, llmKeyName, extras)
 	return openClawLLMBootstrap{
 		Provider:       active,
 		ProviderConfig: joinShell(extraConfig, buildOpenClawProviderConfig(keys, llmKeyName)),

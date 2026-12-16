@@ -365,14 +365,25 @@ func TestClawLimitedProvidersTable(t *testing.T) {
 			want:    []types.ClawLimitedProvider{lpEntry("anthropic", t1, types.LLMLimitUsage, false)},
 		},
 		{
-			name: "ambiguous provider keys are skipped",
+			name: "several provider keys: the exported first entry counts",
 			cfg: &types.HubConfig{LLMKeys: types.LLMKeysList{
 				keys[0],
 				{Name: "oai-a", Provider: "openai", APIKey: "a"},
 				{Name: "oai-b", Provider: "openai", APIKey: "b"},
 			}},
 			llmKey: lpAnthropicKey, providers: both,
-			records: []llmUsageLimitRecord{rec("oai-a", types.LLMLimitUsage, t1), rec("oai-b", types.LLMLimitUsage, t1)},
+			records: []llmUsageLimitRecord{rec("oai-a", types.LLMLimitUsage, t1)},
+			want:    []types.ClawLimitedProvider{lpEntry("openai", t1, types.LLMLimitUsage, false)},
+		},
+		{
+			name: "several provider keys: a limit on a key that is not exported is ignored",
+			cfg: &types.HubConfig{LLMKeys: types.LLMKeysList{
+				keys[0],
+				{Name: "oai-a", Provider: "openai", APIKey: "a"},
+				{Name: "oai-b", Provider: "openai", APIKey: "b"},
+			}},
+			llmKey: lpAnthropicKey, providers: both,
+			records: []llmUsageLimitRecord{rec("oai-b", types.LLMLimitUsage, t1)},
 		},
 		{
 			name: "provider key without an api key is skipped",

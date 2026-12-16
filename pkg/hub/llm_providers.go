@@ -120,6 +120,12 @@ func (s *Server) clawLLMProviders(clawID string) []string {
 // array: the initial provider first, then the distinct providers of the
 // present models on non-terminal stages, sorted. It takes s.mu.RLock to read
 // s.hubCfg and releases it before returning; callers must not hold s.mu.
+//
+// The value is a creation-time snapshot (see the llm_providers column in
+// db.go): only INSERT INTO claws writes it, so a later workflow edit never
+// changes the providers of an existing or live claw. Stage switching (Stage B,
+// AIEDEV-29) must read stage models from the run's pinned workflow and this
+// stored set, never from the live workflow.
 func (s *Server) clawLLMProvidersForCreate(defaultModel, llmKey string, stageModels []types.StageModelRef) (providersJSON string, warnings []string) {
 	s.mu.RLock()
 	cfg := s.hubCfg
@@ -182,7 +188,7 @@ func llmProvidersForCreate(cfg *types.HubConfig, defaultModel, llmKey string, st
 			// Registered as the initial key's provider by today's bootstrap.
 			continue
 		}
-		if reason := llmProviderWarningReason(keys, p, active); reason != "" {
+		if reason := llmProviderWarningReason(keys, key, p, active); reason != "" {
 			warnings = append(warnings, fmt.Sprintf("[hub] Model provider %q from the workflow is not set up in this agent: %s", p, reason))
 		}
 	}
@@ -193,18 +199,16 @@ func llmProvidersForCreate(cfg *types.HubConfig, defaultModel, llmKey string, st
 // multi-provider claw will not be registered in OpenClaw next to the active
 // (initial key's) provider, or returns "" when it will be. It mirrors
 // extraLLMProviders and never names a key.
-func llmProviderWarningReason(keys []*types.LLMKeyConfig, p, active string) string {
+func llmProviderWarningReason(keys []*types.LLMKeyConfig, selectedKeyName, p, active string) string {
 	if canonicalModelProvider(p) == canonicalModelProvider(active) {
 		return "it would share the OpenAI runtime with the initial codex key; CLI runtimes are not supported."
 	}
 	if _, ok := openClawExtraAPIKeyProfiles[p]; !ok {
 		return "registering this provider is not supported yet."
 	}
-	switch _, status := providerKey(keys, p); status {
+	switch _, status := providerKey(keys, selectedKeyName, p); status {
 	case providerKeyNone:
 		return "no LLM key for this provider is configured."
-	case providerKeyAmbiguous:
-		return "several LLM keys exist for this provider and none is its default."
 	case providerKeyNoAPIKey:
 		return "its LLM key has no API key."
 	}

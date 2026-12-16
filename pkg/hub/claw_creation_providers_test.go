@@ -18,7 +18,7 @@ import (
 // derives the set or publishes warnings with s.mu held deadlocks here instead
 // of in production.
 
-const llmProvAmbiguousOpenAIWarning = `[hub] Model provider "openai" from the workflow is not set up in this agent: several LLM keys exist for this provider and none is its default.`
+const llmProvUnusableOpenAIWarning = `[hub] Model provider "openai" from the workflow is not set up in this agent: its LLM key has no API key.`
 
 const llmProvOpenAIStagePipelineYAML = `stages:
   - id: plan
@@ -52,13 +52,13 @@ execution:
   provider: noop
 `
 
-// llmProvAmbiguousKeys: anthropic is the default (initial) key; openai has
-// two entries and no default, so it is stored but not registered.
-func llmProvAmbiguousKeys() types.LLMKeysList {
+// llmProvUnusableOpenAIKeys: anthropic is the default (initial) key; the only
+// openai entry has an auth profile but no API key, so openai is stored but not
+// registered.
+func llmProvUnusableOpenAIKeys() types.LLMKeysList {
 	return types.LLMKeysList{
 		llmProvAnthropicKey(true),
-		llmProvOpenAIKey("openai-team-alias", false),
-		llmProvOpenAIKey("openai-personal-alias", false),
+		{Name: "openai-profile-alias", Provider: "openai", AuthProfile: "openai-profile"},
 	}
 }
 
@@ -248,7 +248,7 @@ func TestCreationPathsStoreLLMProviders(t *testing.T) {
 				ConcurrencyGroups: []*types.ConcurrencyGroup{{Name: "global", Limit: 2}},
 				Providers:         map[string]types.ProviderConfig{"noop": {Type: "noop"}},
 				Factories:         []*types.FactoryConfig{factory},
-				LLMKeys:           llmProvAmbiguousKeys(),
+				LLMKeys:           llmProvUnusableOpenAIKeys(),
 			})
 			seedLLMProvQueue(t, db)
 			if err := runWithHubLockContention(t, s, func() error { return tc.create(t, s, factory) }); err != nil {
@@ -266,10 +266,10 @@ func TestCreationPathsStoreLLMProviders(t *testing.T) {
 				t.Fatalf("llm_providers = %+v, want [\"anthropic\",\"openai\"]", got)
 			}
 			notices := llmProvProviderNotices(llmProvHubNotices(t, db, id))
-			if len(notices) != 1 || notices[0] != llmProvAmbiguousOpenAIWarning {
-				t.Fatalf("provider notices = %q, want exactly [%q]", notices, llmProvAmbiguousOpenAIWarning)
+			if len(notices) != 1 || notices[0] != llmProvUnusableOpenAIWarning {
+				t.Fatalf("provider notices = %q, want exactly [%q]", notices, llmProvUnusableOpenAIWarning)
 			}
-			assertLLMProviderWarningIsSafe(t, notices[0], llmProvAmbiguousKeys())
+			assertLLMProviderWarningIsSafe(t, notices[0], llmProvUnusableOpenAIKeys())
 		})
 	}
 }
@@ -282,7 +282,7 @@ func TestWorkflowCreationPublishesLLMProviderWarnings(t *testing.T) {
 	s, db := newReaperTestServer(t, &types.HubConfig{
 		ConcurrencyGroups: []*types.ConcurrencyGroup{{Name: "global", Limit: 2}},
 		Providers:         map[string]types.ProviderConfig{"noop": {Type: "noop"}},
-		LLMKeys:           llmProvAmbiguousKeys(),
+		LLMKeys:           llmProvUnusableOpenAIKeys(),
 	})
 	seedLLMProvQueue(t, db)
 	model := "openai/gpt-5.5"
@@ -309,10 +309,74 @@ func TestWorkflowCreationPublishesLLMProviderWarnings(t *testing.T) {
 		t.Fatalf("llm_providers = %+v, want it to contain openai", providers)
 	}
 	notices := llmProvHubNotices(t, db, id)
-	if len(notices) != 1 || notices[0] != llmProvAmbiguousOpenAIWarning {
-		t.Fatalf("hub notices = %q, want exactly [%q]", notices, llmProvAmbiguousOpenAIWarning)
+	if len(notices) != 1 || notices[0] != llmProvUnusableOpenAIWarning {
+		t.Fatalf("hub notices = %q, want exactly [%q]", notices, llmProvUnusableOpenAIWarning)
 	}
-	assertLLMProviderWarningIsSafe(t, notices[0], llmProvAmbiguousKeys())
+	assertLLMProviderWarningIsSafe(t, notices[0], llmProvUnusableOpenAIKeys())
+}
+
+// Invariant: claws.llm_providers is the snapshot taken at creation. A workflow
+// edit affects only claws created afterwards; re-provisioning or restoring an
+// existing claw reads the stored set and builds the same bootstrap.
+func TestWorkflowEditAffectsOnlyFutureClaws(t *testing.T) {
+	t.Setenv("ELASTICCLAW_NOOP_PROVIDER", "1")
+	t.Setenv("ELASTICCLAW_HUB_CONFIG", t.TempDir()+"/hub.yaml")
+	keys := types.LLMKeysList{llmProvAnthropicKey(true), llmProvOpenAIKey("openai-team-alias", false)}
+	s, db := newReaperTestServer(t, &types.HubConfig{
+		ConcurrencyGroups: []*types.ConcurrencyGroup{{Name: "global", Limit: 2}},
+		Providers:         map[string]types.ProviderConfig{"noop": {Type: "noop"}, "docker": {}},
+		LLMKeys:           keys,
+		ClawToken:         "claw-token",
+		URL:               "http://localhost:8080",
+	})
+	seedLLMProvQueue(t, db)
+	workspace := &types.WorkspaceConfig{Name: "providers-workspace", Files: map[string]string{"README.md": "providers"}}
+	workflow := &types.WorkflowConfig{Name: "providers-v1", Provider: "noop", Stages: []types.WorkflowStage{
+		{ID: "plan", Entry: true},
+		{ID: "implement"},
+		{ID: "merged", Terminal: true},
+	}}
+	existing, _, err := s.createClawFromWorkflowWithOptions(workspace, workflow, workflowCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := llmProvClawProviders(t, db, existing)
+	if !before.Valid || before.String != `["anthropic"]` {
+		t.Fatalf("llm_providers at creation = %+v, want [\"anthropic\"]", before)
+	}
+
+	// The workflow now moves a stage to OpenAI.
+	model := "openai/gpt-5.5"
+	workflow.Stages[1].Model = &model
+	future, _, err := s.createClawFromWorkflowWithOptions(workspace, workflow, workflowCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainLLMProvQueue(t, s, db)
+	if got := llmProvClawProviders(t, db, future); !got.Valid || got.String != `["anthropic","openai"]` {
+		t.Fatalf("claw created after the edit: llm_providers = %+v, want both providers", got)
+	}
+
+	// Re-provision (the restore and retry path) the claw created before the edit.
+	if _, err := db.Exec(`UPDATE claws SET provider='docker', template_files='{}' WHERE id=?`, existing); err != nil {
+		t.Fatal(err)
+	}
+	env := captureDockerEnv(t)
+	s.provisionStoredClaw(existing)
+	got := env()
+	if got == nil {
+		t.Fatal("re-provisioning did not reach Docker container creation")
+	}
+	want := buildOpenClawLLMBootstrap(keys, "", got["OPENCLAW_DEFAULT_MODEL"], []string{"anthropic"})
+	if got["ELASTICCLAW_PROVIDER_CONFIG"] != want.ProviderConfig || got["ELASTICCLAW_API_KEY_AUTH_SYNC"] != want.APIKeyAuthSync {
+		t.Fatal("re-provisioning built a different bootstrap than the creation-time set")
+	}
+	if strings.Contains(got["ELASTICCLAW_API_KEY_AUTH_SYNC"], "openai:default") {
+		t.Fatal("re-provisioning registered openai from the edited workflow")
+	}
+	if after := llmProvClawProviders(t, db, existing); after != before {
+		t.Fatalf("llm_providers after re-provisioning = %+v, want the creation snapshot %+v", after, before)
+	}
 }
 
 // T-A3.7, POST /api/claws: no workflow, so the stored set is the initial
@@ -324,7 +388,7 @@ func TestCreateClawAPIStoresLLMProviders(t *testing.T) {
 		body string
 		want sql.NullString
 	}{
-		{"default anthropic key", llmProvAmbiguousKeys(), `{"name":"api-claw","provider":"noop"}`, sql.NullString{String: `["anthropic"]`, Valid: true}},
+		{"default anthropic key", llmProvUnusableOpenAIKeys(), `{"name":"api-claw","provider":"noop"}`, sql.NullString{String: `["anthropic"]`, Valid: true}},
 		{"named openai key", types.LLMKeysList{llmProvAnthropicKey(true), llmProvOpenAIKey("openai-team-alias", false)},
 			`{"name":"api-claw","provider":"noop","llm_key":"openai-team-alias"}`, sql.NullString{String: `["openai"]`, Valid: true}},
 		{"explicit model of another provider", types.LLMKeysList{llmProvAnthropicKey(true)},

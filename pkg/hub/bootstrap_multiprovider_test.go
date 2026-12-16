@@ -86,13 +86,13 @@ func TestExtraLLMProvidersCanonicalAndKeyRules(t *testing.T) {
 		{name: "codex is not a Stage A extra", keys: codexMultiProviderKeys(), providers: []string{"anthropic", "codex"}, active: "anthropic"},
 		{name: "provider match is exact", keys: codexMultiProviderKeys(), providers: []string{"anthropic", "OpenAI"}, active: "anthropic"},
 		{
-			name: "default openai entry without api key does not fall back to another entry",
+			name: "default openai entry without any credential: the exported next entry",
 			keys: types.LLMKeysList{
 				&anthropic,
 				{Name: "openai-a", Provider: "openai", APIKey: "sk-test-a"},
 				{Name: "openai-b", Provider: "openai", Default: true},
 			},
-			providers: []string{"anthropic", "openai"}, active: "anthropic",
+			providers: []string{"anthropic", "openai"}, active: "anthropic", want: []string{"openai"},
 		},
 		{
 			name: "default openai entry wins among several",
@@ -111,7 +111,7 @@ func TestExtraLLMProvidersCanonicalAndKeyRules(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := extraLLMProviders(tc.keys, tc.providers, tc.active); !slices.Equal(got, tc.want) {
+			if got := extraLLMProviders(tc.keys, "", tc.providers, tc.active); !slices.Equal(got, tc.want) {
 				t.Fatalf("extraLLMProviders = %q, want %q", got, tc.want)
 			}
 		})
@@ -131,10 +131,6 @@ func TestBootstrapBundleWithoutUsableExtraIsUnchanged(t *testing.T) {
 		providers    []string
 	}{
 		{"openai without key", types.LLMKeysList{&anthropic}, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}},
-		{"openai ambiguous", types.LLMKeysList{&anthropic,
-			{Name: "openai-a", Provider: "openai", APIKey: "sk-test-a"},
-			{Name: "openai-b", Provider: "openai", APIKey: "sk-test-b"},
-		}, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}},
 		{"openai auth profile only", types.LLMKeysList{&anthropic,
 			{Name: "openai-profile", Provider: "openai", AuthProfile: "openai-oauth", Default: true},
 		}, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}},
@@ -169,7 +165,7 @@ func TestBuildOpenClawLLMBootstrapPartialExtras(t *testing.T) {
 		if today.APIKeyAuthSync != "" {
 			t.Fatalf("today's codex API-key auth sync is expected to be empty, got %q", today.APIKeyAuthSync)
 		}
-		if want := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{"anthropic"}); want == "" || b.APIKeyAuthSync != want {
+		if want := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{"anthropic"}); want == "" || b.APIKeyAuthSync != want {
 			t.Fatalf("APIKeyAuthSync = %q, want the anthropic extra block only", b.APIKeyAuthSync)
 		}
 		assertNotContains(t, b.APIKeyAuthSync, "--provider openai", "an openai block next to codex")
@@ -339,7 +335,7 @@ func runExtraAPIKeyAuthSync(t *testing.T, shell, home, path string, env ...strin
 
 func TestExtraAPIKeyAuthSyncStripsLegacyProfiles(t *testing.T) {
 	requireBashAndPython(t)
-	shell := buildOpenClawExtraAPIKeyAuthSyncShell(multiProviderKeys(), []string{"openai"})
+	shell := buildOpenClawExtraAPIKeyAuthSyncShell(multiProviderKeys(), "", []string{"openai"})
 	writeAuth := func(t *testing.T, home string, auth map[string]any) {
 		t.Helper()
 		p := authProfilesPath(home)
@@ -423,7 +419,7 @@ func TestExtraAPIKeyAuthSyncStripsLegacyProfiles(t *testing.T) {
 
 func TestExtraAPIKeyAuthSyncSkipsWithoutEnvKey(t *testing.T) {
 	requireBashAndPython(t)
-	shell := buildOpenClawExtraAPIKeyAuthSyncShell(multiProviderKeys(), []string{"openai", "anthropic"})
+	shell := buildOpenClawExtraAPIKeyAuthSyncShell(multiProviderKeys(), "", []string{"openai", "anthropic"})
 	for name, env := range map[string][]string{"unset": nil, "empty": {"OPENAI_API_KEY=", "ANTHROPIC_API_KEY="}} {
 		t.Run(name, func(t *testing.T) {
 			home, path := fakeOpenClawHome(t, recordingOpenClaw)

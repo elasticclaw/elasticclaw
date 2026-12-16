@@ -106,7 +106,7 @@ func TestCheckpointRestoreReappliesExtraProviders(t *testing.T) {
 	keys := multiProviderKeys()
 	b := buildOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"})
 	extraConfig := buildOpenClawExtraProviderConfig(true)
-	extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, []string{"openai"})
+	extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{"openai"})
 	if b.RestoreReapply != extraConfig+"\n"+extraAuth {
 		t.Fatalf("RestoreReapply is not the extra config + extra auth snippets:\n%s", b.RestoreReapply)
 	}
