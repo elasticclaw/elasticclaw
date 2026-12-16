@@ -3,6 +3,7 @@ package hub
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -838,7 +839,7 @@ stages:
 		t.Fatalf("expected delivered proceed notice, got %d", noticeCount)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testWaitTimeout)
 	for s.getPipelineStage(clawID) != "implement" && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -849,7 +850,7 @@ stages:
 	// The stage is recorded before its on_enter actions run, so wait for the
 	// asynchronously routed inject rather than assuming the stage update means
 	// the inject has already been persisted.
-	deadline = time.Now().Add(2 * time.Second)
+	deadline = time.Now().Add(testWaitTimeout)
 	for time.Now().Before(deadline) {
 		if err := db.QueryRow(
 			`SELECT COUNT(*) FROM messages WHERE claw_id=? AND content=? AND delivered_at IS NULL`,
@@ -2610,7 +2611,7 @@ stages:
 		t.Fatal(err)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(testWaitTimeout)
 	for s.getPipelineStage(clawID) != "ci_passed" && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -2624,7 +2625,16 @@ stages:
 	if gateDelivered == nil {
 		t.Fatal("routed gate bookkeeping was left pending for agent delivery")
 	}
-	if err := db.QueryRow(`SELECT delivered_at FROM messages WHERE claw_id=? AND content='Inspect every review thread.'`, clawID).Scan(&stageDelivered); err != nil {
+	// The stage flips before on_enter queues its prompt, so wait for the row.
+	stagePrompt := func() error {
+		return db.QueryRow(`SELECT delivered_at FROM messages WHERE claw_id=? AND content='Inspect every review thread.'`, clawID).Scan(&stageDelivered)
+	}
+	err := stagePrompt()
+	for errors.Is(err, sql.ErrNoRows) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		err = stagePrompt()
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	if stageDelivered != nil {

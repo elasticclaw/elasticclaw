@@ -508,6 +508,13 @@ type S3ArtifactStorageConfig struct {
 	PathStyle       bool   `yaml:"path_style,omitempty" json:"pathStyle,omitempty"`
 }
 
+// SecurityConfig controls supply-chain enforcement.
+type SecurityConfig struct {
+	// StrictSupplyChain is off by default. When off, supply-chain checks that
+	// cannot be satisfied log a warning and continue; when on, they fail closed.
+	StrictSupplyChain bool `yaml:"strict_supply_chain"`
+}
+
 type HubConfig struct {
 	// SchemaVersion is the schema version of this hub config file.
 	// Defaults to "v1" if not specified for backward compatibility.
@@ -525,9 +532,13 @@ type HubConfig struct {
 	Providers map[string]ProviderConfig `yaml:"providers,omitempty"`
 	// SSHPublicKeys are extra keys added to every provisioned VM for debug access.
 	SSHPublicKeys []string `yaml:"ssh_public_keys,omitempty"`
-	// BridgeImage is the OCI artifact reference for the claw-bridge binary.
-	// Defaults to ghcr.io/elasticclaw/claw-bridge:latest if not set.
+	// BridgeImage is an HTTPS URL or OCI artifact reference for claw-bridge.
+	// Defaults to the hub version's GitHub release asset if not set.
 	BridgeImage string `yaml:"bridge_image,omitempty"`
+	// BridgeSHA256 is the expected SHA256 for a custom bridge_image download URL.
+	BridgeSHA256 string `yaml:"bridge_sha256,omitempty"`
+	// Security holds supply-chain enforcement settings.
+	Security SecurityConfig `yaml:"security,omitempty"`
 	// DefaultModel is the model used by all claws unless overridden in the template.
 	// Format: provider/model, e.g. anthropic/claude-sonnet-4-6
 	DefaultModel string `yaml:"default_model,omitempty"`
@@ -645,6 +656,7 @@ type ScheduledNotificationConfig struct {
 var LifecycleEventTypes = []string{
 	"agent_started",
 	"pr_opened",
+	"pr_ci_passed",
 	"agent_stopped",
 	"agent_idle",
 	"stage_stalled",
@@ -684,7 +696,8 @@ func IsInfraEventType(event string) bool {
 }
 
 // LifecycleRoute sends lifecycle events through a named notifier. An empty
-// Events list receives all lifecycle event types.
+// Events list receives all lifecycle event types except pr_ci_passed, which
+// it receives only while events.pr_ci_passed is true.
 type LifecycleRoute struct {
 	Via    string   `yaml:"via" json:"via"`
 	Events []string `yaml:"events,omitempty" json:"events,omitempty"`
@@ -726,7 +739,7 @@ type LifecycleNotificationsConfig struct {
 	// compatibility and cannot be set with Routes.
 	Via string `yaml:"via" json:"via"`
 	// Routes maps lifecycle events to named notifiers. A route with no Events
-	// receives all lifecycle event types.
+	// receives all lifecycle event types except the opt-in pr_ci_passed.
 	Routes []LifecycleRoute `yaml:"routes,omitempty" json:"routes,omitempty"`
 	// PollInterval is how often the notifier scans for new events. Default "5s".
 	PollInterval string `yaml:"poll_interval,omitempty" json:"pollInterval,omitempty"`
@@ -741,7 +754,8 @@ type LifecycleNotificationsConfig struct {
 	// StageProgressAfter alerts when a pipeline stage receives no meaningful
 	// progress for this duration. Empty disables this opt-in alert.
 	StageProgressAfter string `yaml:"stage_progress_after,omitempty" json:"stageProgressAfter,omitempty"`
-	// Events toggles individual event categories. All default true when absent.
+	// Events toggles individual event categories. All default true when
+	// absent, except pr_ci_passed (see LifecycleEventToggles.PRCIPassed).
 	Events *LifecycleEventToggles `yaml:"events,omitempty" json:"events,omitempty"`
 }
 
@@ -767,10 +781,15 @@ func (c *LifecycleNotificationsConfig) EffectiveRoutes() []LifecycleRoute {
 }
 
 // LifecycleEventToggles enables/disables individual lifecycle notification
-// categories. All default true when the block is absent.
+// categories. All default true when absent, except PRCIPassed.
 type LifecycleEventToggles struct {
 	AgentStarted *bool `yaml:"agent_started,omitempty" json:"agentStarted,omitempty"`
 	PROpened     *bool `yaml:"pr_opened,omitempty" json:"prOpened,omitempty"`
+	// PRCIPassed is opt-in so existing configurations do not start sending a
+	// second message per PR. Unset, only routes whose events list names
+	// pr_ci_passed receive it; true also sends it to routes without an events
+	// list; false mutes it everywhere.
+	PRCIPassed   *bool `yaml:"pr_ci_passed,omitempty" json:"prCiPassed,omitempty"`
 	Failures     *bool `yaml:"failures,omitempty" json:"failures,omitempty"`
 	AgentIdle    *bool `yaml:"agent_idle,omitempty" json:"agentIdle,omitempty"`
 	StageStalled *bool `yaml:"stage_stalled,omitempty" json:"stageStalled,omitempty"`

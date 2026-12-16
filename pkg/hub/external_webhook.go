@@ -493,6 +493,7 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 	}
 
 	// Build env vars
+	envFilter := sandboxEnvFilter{}
 	env := map[string]string{
 		"ELASTICCLAW_HUB_URL":    s.clawHubURL(),
 		"ELASTICCLAW_CLAW_TOKEN": clawToken,
@@ -513,6 +514,9 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 		for _, ref := range tmplCfg.Secrets {
 			val, envName, ok := resolveSecretRefLocal(integrations, ref, factory)
 			if ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				log.Printf("[factory:%s] injected template secret %s as %s into claw env",
 					factory.Name, ref.Type, envName)
@@ -524,6 +528,9 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 	if tmplCfg != nil && len(tmplCfg.SecretRefs) > 0 {
 		for envName, secretRef := range tmplCfg.SecretRefs {
 			if val, ok := secrets[secretRef]; ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				log.Printf("[factory:%s] injected template secret_ref %s as %s into claw env",
 					factory.Name, secretRef, envName)
@@ -535,6 +542,9 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 	if len(factory.SecretRefs) > 0 {
 		for envName, secretRef := range factory.SecretRefs {
 			if val, ok := secrets[secretRef]; ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				log.Printf("[factory:%s] injected factory secret_ref %s as %s into claw env",
 					factory.Name, secretRef, envName)
@@ -609,6 +619,7 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 
 	// Insert claw record
 	clawID := uuid.New().String()
+	envFilter.log(clawID)
 	filesJSON, _ := json.Marshal(templateFiles)
 	createdAt := now()
 
@@ -653,13 +664,13 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 	})
 
 	if isPending {
-		go s.promotePendingClaws()
+		s.goBG("promotePendingClaws", func() { s.promotePendingClaws() })
 		return clawID, nil
 	}
 
 	// Provision asynchronously
 	provCfg, _ := providers[provider]
-	go func() {
+	s.goBG("provision external webhook claw", func() {
 		var currentStatus string
 		_ = s.db.QueryRow(`SELECT status FROM claws WHERE id=?`, clawID).Scan(&currentStatus)
 		if currentStatus == "deleted" {
@@ -688,7 +699,7 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 			s.recordPipelineFailureRecord(clawID, "provision", "provision", "FATAL", provErr.Error(), map[string]interface{}{"error.type": "provision_failed"})
 			s.stopAgentWithReason(clawID, fmt.Sprintf("Factory provision failed: %v", provErr), false)
 		}
-	}()
+	})
 
 	return clawID, nil
 }

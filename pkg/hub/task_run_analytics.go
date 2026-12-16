@@ -77,6 +77,7 @@ const (
 	taskRunEventClawCreated              = "claw_created"
 	taskRunEventPRAssociated             = "pr_associated"
 	taskRunEventPROpened                 = "pr_opened"
+	taskRunEventPRCIPassed               = "pr_ci_passed"
 	taskRunEventPRMerged                 = "pr_merged"
 	taskRunEventPRClosedUnmerged         = "pr_closed_unmerged"
 	taskRunEventDoneWithoutPR            = "done_without_pr"

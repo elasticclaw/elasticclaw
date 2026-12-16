@@ -2,7 +2,6 @@ package hub
 
 import (
 	"context"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -13,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/elasticclaw/elasticclaw/pkg/hub/workflowv2"
 	typesv2 "github.com/elasticclaw/elasticclaw/pkg/types/v2"
 )
 
@@ -24,10 +22,7 @@ func (s *Server) handleClawPRRegistration(w http.ResponseWriter, r *http.Request
 	if clawToken == "" {
 		clawToken = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	}
-	s.mu.RLock()
-	hubClawToken := s.hubCfg.ClawToken
-	s.mu.RUnlock()
-	if clawToken == "" || subtle.ConstantTimeCompare([]byte(clawToken), []byte(hubClawToken)) != 1 {
+	if !s.validClawToken(clawToken, r.PathValue("id")) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -104,7 +99,7 @@ func (s *Server) registerClawPR(ctx context.Context, clawID, tenantID, repo stri
 	if s.workflowV2OwnsExecution(cc) {
 		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		store := workflowv2.NewStore(s.db)
+		store := s.workflowV2Store()
 		binding, found, bindingErr := store.ActiveControlBinding(ctx, tenantID, clawID)
 		if bindingErr != nil {
 			return false, bindingErr
@@ -117,7 +112,7 @@ func (s *Server) registerClawPR(ctx context.Context, clawID, tenantID, repo stri
 			typesv2.PullRequestClaim{URL: prURL}, s.workflowV2PullRequestVerifier())
 		if err == nil {
 			err = s.associateWorkflowV2TaskRunPR(clawID, pr)
-			go s.maybeFinishWorkflowV2Parent(context.Background(), binding.RunID)
+			s.goBG("maybeFinishWorkflowV2Parent", func() { s.maybeFinishWorkflowV2Parent(context.Background(), binding.RunID) })
 		}
 	} else {
 		registered, err = s.storePRRegistration(clawID, repo, number, prURL, source)

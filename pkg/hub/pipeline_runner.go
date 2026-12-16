@@ -512,6 +512,15 @@ func newPipelineLogRecord(at time.Time, severity, body string, attrs map[string]
 	return pipelineLogRecord{TS: at.UnixMilli(), Sev: severity, SeverityNumber: pipelineSeverityNumber(severity), Body: body, Attrs: attrs}
 }
 
+// executePipelineRunActionTracked marks the claw's stage command as running so
+// the idle alert and auto-resume skip it. The mark is cleared by defer: a
+// panicking command must not leave the claw exempt from both forever.
+func (s *Server) executePipelineRunActionTracked(clawID string, action pipeline.RunAction) (*pipelineRunResult, error) {
+	s.stageCommandsRunning.Store(clawID, struct{}{})
+	defer s.stageCommandsRunning.Delete(clawID)
+	return s.executePipelineRunAction(clawID, action)
+}
+
 func (s *Server) executePipelineRunAction(clawID string, action pipeline.RunAction) (*pipelineRunResult, error) {
 	command := strings.TrimSpace(action.Command)
 	if command == "" {
@@ -1376,9 +1385,7 @@ func (s *Server) runOnEnter(clawID string, stage pipeline.Stage, ctx pipelineCon
 		}
 		s.publishHubNotice(clawID, startMsg)
 		log.Printf("[pipeline] running workflow command for claw %s stage %q: %s", clawID[:8], stage.ID, stage.OnEnter.Run.Command)
-		s.stageCommandsRunning.Store(clawID, struct{}{})
-		result, err := s.executePipelineRunAction(clawID, stage.OnEnter.Run)
-		s.stageCommandsRunning.Delete(clawID)
+		result, err := s.executePipelineRunActionTracked(clawID, stage.OnEnter.Run)
 		// Persist output so later stages can reference it via {{ .Outputs.<name>.<key> }}
 		if stage.OnEnter.Run.Output != "" && result != nil {
 			s.persistPipelineOutput(clawID, stage.ID, stage.OnEnter.Run.Output, result)
@@ -1667,11 +1674,11 @@ func (s *Server) runOnEnter(clawID string, stage pipeline.Stage, ctx pipelineCon
 	}
 
 	if stage.OnEnter.MergePR {
-		go s.mergePRForClaw(clawID)
+		s.goBG("mergePRForClaw", func() { s.mergePRForClaw(clawID) })
 	}
 
 	if stage.OnEnter.CloseIssue {
-		go s.closeGitHubIssueForClaw(clawID)
+		s.goBG("closeGitHubIssueForClaw", func() { s.closeGitHubIssueForClaw(clawID) })
 	}
 
 	// Handle add_labels / remove_labels for GitHub Issues
@@ -2278,7 +2285,7 @@ func (s *Server) transitionResolvedPipelineStageWithContext(clawID string, stage
 		})
 
 		if providerID != "" {
-			go s.terminateVMForClaw(clawID, provider, providerID)
+			s.goBG("terminateVMForClaw", func() { s.terminateVMForClaw(clawID, provider, providerID) })
 		}
 	}
 	return true, injectDelivered
@@ -2665,10 +2672,10 @@ func (s *Server) stopAgentTerminalWithReason(clawID, reason string, skipVMTermin
 
 	// 5. Terminate VM if still running
 	if providerID != "" && !skipVMTerminate {
-		go func() {
+		s.goBG("terminate stopped claw VM", func() {
 			s.captureGatewayLog(clawID, provider, providerID)
 			s.terminateVMForClaw(clawID, provider, providerID)
-		}()
+		})
 	}
 
 	log.Printf("[stopAgent] claw %s stopped: %s", clawID[:8], reason)
@@ -2687,7 +2694,7 @@ func (s *Server) dispatchStopComment(clawID string, deliver func()) {
 		return
 	}
 	if rows, _ := res.RowsAffected(); rows == 1 {
-		go deliver()
+		s.goBG("stop feedback delivery", deliver)
 	}
 }
 

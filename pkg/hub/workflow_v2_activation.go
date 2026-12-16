@@ -80,7 +80,7 @@ func (s *Server) triggerWorkflowV2Config(w http.ResponseWriter, r *http.Request,
 			if err := s.db.QueryRow(`SELECT id FROM task_runs WHERE claw_id=? ORDER BY created_at DESC LIMIT 1`, clawID).Scan(&taskRunID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("lookup parent task run for claw %s: %w", clawID, err)
 			}
-			store := workflowv2.NewStore(s.db)
+			store := s.workflowV2Store()
 			run, err := store.CreateRun(ctx, workflowv2.CreateRunRequest{
 				ID: runID, TenantID: tenantID, InitialClawID: clawID, TaskRunID: taskRunID,
 				WorkspaceYAML: workspaceYAML, WorkflowYAML: workflowYAML, ActivationPending: true,
@@ -118,7 +118,7 @@ func (s *Server) triggerWorkflowV2Config(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if startCommand := v2WorkflowStartCommand(workflow.RawConfig); startCommand != "" && !finishedAtActivation {
-		store := workflowv2.NewStore(s.db)
+		store := s.workflowV2Store()
 		if _, err := store.ApplyCommand(r.Context(), runID, startCommand, workflowv2.CommandInput{
 			ID:        uuid.NewString(),
 			MessageID: runID + "/manual-start",
@@ -131,7 +131,7 @@ func (s *Server) triggerWorkflowV2Config(w http.ResponseWriter, r *http.Request,
 			log.Printf("[workflow-v2] manual trigger start command for run %s: %v", runID, err)
 		}
 		// The start command may have transitioned straight to a terminal state.
-		go s.maybeFinishWorkflowV2Parent(context.Background(), runID)
+		s.goBG("maybeFinishWorkflowV2Parent", func() { s.maybeFinishWorkflowV2Parent(context.Background(), runID) })
 	}
 	status := "created"
 	if finishedAtActivation {
@@ -166,7 +166,7 @@ func (s *Server) signalWorkflowV2ManualTrigger(w http.ResponseWriter, r *http.Re
 		}
 	}
 	unlock = cs.lockSignal(sw.key)
-	status, targets, handled, err := cs.signalOpenRuns(workflowv2.NewStore(s.db), sw, tenantID, time.Now().UTC())
+	status, targets, handled, err := cs.signalOpenRuns(s.workflowV2Store(), sw, tenantID, time.Now().UTC())
 	if !handled {
 		return unlock, false
 	}
