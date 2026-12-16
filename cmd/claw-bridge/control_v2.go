@@ -277,8 +277,12 @@ func (w *controlSocketWriter) write(ctx context.Context, frame typesv2.ControlFr
 	return wsjson.Write(writeCtx, w.conn, frame)
 }
 
+// controlShutdownGrace bounds how long shutdown waits for cancelled tasks.
+const controlShutdownGrace = 5 * time.Second
+
 type controlSupervisor struct {
 	ctx    context.Context
+	stop   context.CancelFunc
 	wsURL  string
 	clawID string
 	token  string
@@ -291,21 +295,83 @@ type controlSupervisor struct {
 	connected   bool
 	snapshot    *typesv2.WorkflowSnapshot
 	gateway     *gatewaySession
+	activity    func(agentActivity)
 	activeTasks map[string]*activeTaskCancellation
 	recovered   map[workflowControlBinding]bool
+	// tasks joins the task goroutines; closed (under mu) stops new ones.
+	tasks  sync.WaitGroup
+	closed bool
 }
 
 func newControlSupervisor(ctx context.Context, wsURL, clawID, token string,
 	bridge typesv2.BridgeRegistration, store *bridgeControlStore) *controlSupervisor {
-	return &controlSupervisor{ctx: ctx, wsURL: wsURL, clawID: clawID, token: token,
+	ctx, stop := context.WithCancel(ctx)
+	return &controlSupervisor{ctx: ctx, stop: stop, wsURL: wsURL, clawID: clawID, token: token,
 		bridge: bridge, store: store, activeTasks: map[string]*activeTaskCancellation{},
 		recovered: map[workflowControlBinding]bool{}}
+}
+
+// goTask runs fn as a task goroutine that close waits for. It reports false,
+// without running fn, once the supervisor is closed.
+func (s *controlSupervisor) goTask(fn func()) bool {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return false
+	}
+	s.tasks.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.tasks.Done()
+		fn()
+	}()
+	return true
+}
+
+// close cancels the supervisor and its tasks, then waits up to grace for the
+// task goroutines to return. They keep writing to the store after emitting
+// their terminal event, so the store must only be closed afterwards. It
+// reports whether every task returned in time.
+func (s *controlSupervisor) close(grace time.Duration) bool {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.stop()
+	s.cancelAllTasks()
+	done := make(chan struct{})
+	go func() {
+		s.tasks.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(grace):
+		return false
+	}
 }
 
 func (s *controlSupervisor) setGatewaySession(session *gatewaySession) {
 	s.mu.Lock()
 	s.gateway = session
 	s.mu.Unlock()
+}
+
+// setActivitySink routes task activity to the current hub connection so the
+// UI shows what the agent is doing while a workflow task runs.
+func (s *controlSupervisor) setActivitySink(sink func(agentActivity)) {
+	s.mu.Lock()
+	s.activity = sink
+	s.mu.Unlock()
+}
+
+func (s *controlSupervisor) reportActivity(activity agentActivity) {
+	s.mu.RLock()
+	sink := s.activity
+	s.mu.RUnlock()
+	if sink != nil {
+		sink(activity)
+	}
 }
 
 func (s *controlSupervisor) updateBinding(binding *workflowControlBinding) {
@@ -548,7 +614,12 @@ func (s *controlSupervisor) acceptHubEnvelope(ctx context.Context, binding workf
 		s.cancelAllTasks()
 	}
 	if envelope.Kind == typesv2.MessageExecRunAssign || envelope.Kind == typesv2.MessageDependencyUpdateAssign {
-		s.startCommandTask(ctx, binding, envelope.MessageID, envelope.Kind, envelope.TaskID, envelope.Payload)
+		// Hub-side transitions (webhooks, auto-promoted PRs) are not pushed to
+		// the bridge; the assignment carries the version its completion must match.
+		if envelope.ExpectedStateVersion != nil {
+			s.observeStateVersion(binding, *envelope.ExpectedStateVersion)
+		}
+		s.startCommandTask(ctx, binding, envelope)
 	}
 	return typesv2.ControlReceipt{MessageID: envelope.MessageID,
 		Disposition: typesv2.DispositionAccepted, StateVersion: s.stateVersion(binding)}, task, nil
@@ -560,7 +631,12 @@ func (s *controlSupervisor) acceptHubEnvelope(ctx context.Context, binding workf
 func (s *controlSupervisor) startTask(ctx context.Context, binding workflowControlBinding,
 	assignmentMessageID string, task typesv2.AgentTask) {
 	taskCtx, cancel, activeCancellation := s.prepareTaskExecution(ctx, task)
-	go s.executeTask(taskCtx, binding, assignmentMessageID, task, cancel, activeCancellation)
+	if !s.goTask(func() {
+		s.executeTask(taskCtx, binding, assignmentMessageID, task, cancel, activeCancellation)
+	}) {
+		cancel()
+		s.unregisterTaskCancellation(task.ID, activeCancellation)
+	}
 }
 
 func (s *controlSupervisor) prepareTaskExecution(ctx context.Context,
@@ -620,7 +696,9 @@ func (s *controlSupervisor) executeTask(taskCtx context.Context, binding workflo
 		}
 	}()
 	prompt := workflowV2TaskPrompt(task)
-	response, sendErr := gateway.SendMessage(taskCtx, prompt, assignmentMessageID, func(string) {}, func(agentActivity) {})
+	// A turn OpenClaw ends without a deliverable answer fails the task, so the
+	// workflow does not advance as if the agent had done the work.
+	response, sendErr := gateway.SendMessage(requireDeliverableTurn(taskCtx), prompt, assignmentMessageID, func(string) {}, s.reportActivity)
 	close(heartbeatDone)
 	<-heartbeatStopped
 	if sendErr != nil {
@@ -782,6 +860,22 @@ func (s *controlSupervisor) updateReceiptVersion(binding workflowControlBinding,
 		s.snapshot.StateVersion = receipt.StateVersion
 		snapshot := *s.snapshot
 		_ = s.store.saveSnapshot(snapshot)
+	}
+}
+
+// observeStateVersion advances the local snapshot to a newer hub version.
+func (s *controlSupervisor) observeStateVersion(binding workflowControlBinding, version uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.binding == nil || !s.binding.equal(binding) {
+		return
+	}
+	if s.snapshot == nil {
+		s.snapshot = &typesv2.WorkflowSnapshot{RunID: binding.RunID, AttemptID: binding.AttemptID}
+	}
+	if version > s.snapshot.StateVersion {
+		s.snapshot.StateVersion = version
+		_ = s.store.saveSnapshot(*s.snapshot)
 	}
 }
 

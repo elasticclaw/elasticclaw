@@ -11,7 +11,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
@@ -608,6 +607,7 @@ func (s *Server) createClawForShortcutStory(factory *types.FactoryConfig, action
 	clawToken := s.hubCfg.ClawToken
 	s.mu.RUnlock()
 
+	envFilter := sandboxEnvFilter{}
 	env := map[string]string{
 		"ELASTICCLAW_HUB_URL":    s.clawHubURL(),
 		"ELASTICCLAW_CLAW_TOKEN": clawToken,
@@ -622,6 +622,9 @@ func (s *Server) createClawForShortcutStory(factory *types.FactoryConfig, action
 		for _, ref := range tmplCfg.Secrets {
 			val, envName, ok := s.resolveSecretRef(ref, factory)
 			if ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				log.Printf("[factory:%s] injected template secret %s as %s into claw env", factory.Name, ref.Type, envName)
 			} else {
@@ -634,6 +637,9 @@ func (s *Server) createClawForShortcutStory(factory *types.FactoryConfig, action
 	if tmplCfg != nil && len(tmplCfg.SecretRefs) > 0 {
 		for envName, secretRef := range tmplCfg.SecretRefs {
 			if val, ok := s.hubCfg.Secrets[secretRef]; ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				log.Printf("[factory:%s] injected template secret_ref %s as %s into claw env", factory.Name, secretRef, envName)
 			} else {
@@ -646,6 +652,9 @@ func (s *Server) createClawForShortcutStory(factory *types.FactoryConfig, action
 	if len(factory.SecretRefs) > 0 {
 		for envName, secretRef := range factory.SecretRefs {
 			if val, ok := s.hubCfg.Secrets[secretRef]; ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				log.Printf("[factory:%s] injected factory secret_ref %s as %s into claw env", factory.Name, secretRef, envName)
 			} else {
@@ -732,12 +741,13 @@ func (s *Server) createClawForShortcutStory(factory *types.FactoryConfig, action
 
 	activeCount := s.countActiveClawsInGroup(groupName)
 	isPending := false
-	if groupLimit > 0 && activeCount >= groupLimit {
+	if groupLimit > 0 && (activeCount >= groupLimit || s.hasPendingInGroup(groupName)) {
 		isPending = true
 		log.Printf("[factory] concurrency limit reached for group %q (active=%d, limit=%d) — queueing claw for Shortcut story %s as pending", groupName, activeCount, groupLimit, storyID)
 	}
 
 	clawID := uuid.New().String()
+	envFilter.log(clawID)
 	filesJSON, _ := json.Marshal(templateFiles)
 	now := now()
 
@@ -789,6 +799,7 @@ func (s *Server) createClawForShortcutStory(factory *types.FactoryConfig, action
 	}
 
 	if isPending {
+		s.goBG("promotePendingClaws", func() { s.promotePendingClaws() })
 		return nil
 	}
 
@@ -799,7 +810,7 @@ func (s *Server) createClawForShortcutStory(factory *types.FactoryConfig, action
 		ProviderName: "ec-" + clawID[:8],
 	}
 
-	go func() {
+	s.goBG("provision shortcut claw", func() {
 		var currentStatus string
 		_ = s.db.QueryRow(`SELECT status FROM claws WHERE id=?`, clawID).Scan(&currentStatus)
 		if currentStatus == "deleted" {
@@ -809,31 +820,12 @@ func (s *Server) createClawForShortcutStory(factory *types.FactoryConfig, action
 		for k, v := range templateFiles {
 			fileBytes[k] = []byte(v)
 		}
-		var provErr error
-		switch provider {
-		case "replicated":
-			provErr = s.provisionReplicated(context.Background(), clawID, req, provCfg, env)
-		case "daytona":
-			provErr = s.provisionDaytona(context.Background(), clawID, req, provCfg, fileBytes, env)
-		case "exedev":
-			provErr = s.provisionExedev(context.Background(), clawID, req, provCfg, fileBytes, env)
-		case "lambda-microvms":
-			provErr = s.provisionLambdaMicroVMs(context.Background(), clawID, req, provCfg, fileBytes)
-		case "noop":
-			if os.Getenv("ELASTICCLAW_NOOP_PROVIDER") == "" {
-				provErr = fmt.Errorf("noop provider requires ELASTICCLAW_NOOP_PROVIDER=1 (test use only)")
-			} else {
-				providerID := "noop-vm-" + clawID[:8]
-				_, _ = s.db.Exec(`UPDATE claws SET status='connected', provider='noop', provider_id=? WHERE id=? AND status NOT IN ('idle','deleted','error')`, providerID, clawID)
-			}
-		default:
-			provErr = fmt.Errorf("unsupported provider: %s", provider)
-		}
+		provErr := s.provisionWithProvider(context.Background(), provider, clawID, req, provCfg, fileBytes, env)
 		if provErr != nil {
 			log.Printf("[factory:%s] provision failed for %s: %v", factory.Name, clawID[:8], provErr)
 			s.stopAgentWithReason(clawID, fmt.Sprintf("Factory provision failed: %v", provErr), false)
 		}
-	}()
+	})
 
 	return nil
 }

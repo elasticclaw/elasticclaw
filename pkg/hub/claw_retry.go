@@ -49,7 +49,7 @@ func retryableAgentFailure(kind agentFailureKind) bool {
 
 func taskRunFailureTypeForAgentFailure(kind agentFailureKind) string {
 	switch kind {
-	case agentFailureProvisioning:
+	case agentFailureProvisioning, agentFailureProviderQuota:
 		return taskRunFailureProvisionFailed
 	case agentFailureSandboxTerminated, agentFailureProviderLost:
 		return taskRunFailureProviderLost
@@ -59,7 +59,7 @@ func taskRunFailureTypeForAgentFailure(kind agentFailureKind) string {
 		// is starting. Folding them into bootstrap_failed made the two
 		// indistinguishable in analytics.
 		return taskRunFailureWorkspaceUnresponsive
-	case agentFailureBootstrap, agentFailureRestore, agentFailureWorkspaceFiles:
+	case agentFailureBootstrap, agentFailureBridgeArtifact, agentFailureRestore, agentFailureWorkspaceFiles:
 		return taskRunFailureBootstrapFailed
 	case agentFailureGitHubCredentials:
 		return taskRunFailurePermissionOrAuth
@@ -299,11 +299,15 @@ func (s *Server) scheduleClawRetry(clawID, reason string) clawRetryDisposition {
 	})
 
 	delay := retryDelay(clawRetryBackoff, plan.attempt-2)
-	go func() {
+	s.goBG("claw instance replacement", func() {
+		// A hub that shuts down during the backoff leaves the retry scheduled,
+		// exactly as when the process used to exit under this goroutine.
+		if !s.bgSleep(delay) {
+			return
+		}
 		err := retryOperation(retryOptions{
 			Label:    "claw instance replacement",
 			Attempts: 1,
-			Delays:   []time.Duration{delay},
 			Run: func() error {
 				return s.replaceClawInstance(context.Background(), plan.tenantID, clawID, reason, plan.attempt)
 			},
@@ -312,7 +316,7 @@ func (s *Server) scheduleClawRetry(clawID, reason string) clawRetryDisposition {
 			log.Printf("[claw-retry] replacement failed for %s: %v", shortID(clawID), err)
 			s.stopAgentTerminalWithReason(clawID, fmt.Sprintf("Restore failed: %v", err), false)
 		}
-	}()
+	})
 	return clawRetryScheduled
 }
 
@@ -344,10 +348,10 @@ func (s *Server) replaceClawInstance(ctx context.Context, tenantID, clawID, reas
 	}
 	s.mu.Unlock()
 	if providerID != "" {
-		go func() {
+		s.goBG("terminate replaced VM", func() {
 			s.captureGatewayLog(clawID, provider, providerID)
 			s.terminateVM(provider, providerID)
-		}()
+		})
 	}
 
 	bootstrapStatus := fmt.Sprintf("retrying (attempt %d/%d)", attempt, maxClawAttempts)
@@ -394,7 +398,7 @@ func (s *Server) replaceClawInstance(ctx context.Context, tenantID, clawID, reas
 	} else {
 		log.Printf("[claw-retry] replacing %s after %s (attempt %d/%d, checkpoint=%q)", shortID(clawID), sanitizeFailureDetails(reason), attempt, maxClawAttempts, checkpointID)
 	}
-	go s.provisionStoredClaw(clawID)
+	s.goBG("provisionStoredClaw", func() { s.provisionStoredClaw(clawID) })
 	return nil
 }
 
@@ -535,16 +539,18 @@ func (s *Server) resetClawForRetry(tenantID, clawID, checkpointID, bootstrapStat
 	// which is an upper bound rather than a permanent veto (see
 	// TestAgentIdleResumeFiresAfterTheBlindWindowElapses).
 	//
-	// bridge_error_auto_resumes is re-armed for the new sandbox, but
-	// bridge_error_pause_kind is cleared WITHOUT lifting no_progress_paused: a
-	// transport-error pause that survives into a replacement stays human-only,
-	// as before NEXT-1293. Both auto-lift messages assume continuity that a
-	// checkpoint restore cannot guarantee.
+	// bridge_error_auto_resumes is re-armed for the new sandbox. A pause tagged
+	// with a bridge_error_pause_kind blamed the sandbox being replaced, so it is
+	// lifted here; otherwise the re-brief waits behind it until a human types
+	// (NEXT-1407: 63h). No auto-lift message is sent: the re-brief already says
+	// the session is new, which was the NEXT-1293 concern. Untagged pauses
+	// (genuine no-progress, human) stay latched. The CASE reads the old row, so
+	// it sees the kind before the same SET clears it.
 	res, err := s.db.Exec(`
 		UPDATE claws
-		   SET status='provisioning', bootstrap_ok=0, bootstrap_status=?, bootstrap_diagnostic=?,
+		   SET status='provisioning', no_progress_paused=CASE WHEN bridge_error_pause_kind!='' THEN 0 ELSE no_progress_paused END, bootstrap_ok=0, bootstrap_status=?, bootstrap_diagnostic=?,
 		       provider_id='', ssh_host='', ssh_port=0, ssh_user='', restore_checkpoint_id=?,
-		       rebrief_pending=1, idle_resume_count=0, bridge_error_auto_resumes=0, bridge_error_pause_kind='', idle_resume_at=0, session_loss_streak=0, session_loss_progress_mark=''
+		       rebrief_pending=1, idle_resume_count=0, lost_turn_recovery_count=0, bridge_error_auto_resumes=0, bridge_error_pause_kind='', idle_resume_at=0, session_loss_streak=0, session_loss_progress_mark=''
 		 WHERE id=? AND tenant_id=? AND status IN ('error','offline')`,
 		bootstrapStatus, bootstrapDiagnostic, checkpointID, clawID, tenantID)
 	if err != nil {
@@ -552,6 +558,12 @@ func (s *Server) resetClawForRetry(tenantID, clawID, checkpointID, bootstrapStat
 	}
 	rows, _ := res.RowsAffected()
 	if rows > 0 {
+		// The reaper ages provisioning/starting claws by first-seen time keyed on
+		// claw ID and status. The successor reuses both, so without this reset it
+		// would inherit the predecessor's age and be reaped again within a tick
+		// instead of getting its own provisioningMaxAge window.
+		s.firstSeen(reaperClawKey(clawID, "provisioning"), false, time.Time{})
+		s.firstSeen(reaperClawKey(clawID, "starting"), false, time.Time{})
 		// The gateway health counters are keyed by claw ID, and a retry reuses
 		// the ID while replacing the sandbox behind it. They must be cleared for
 		// the same reason idle_resume_count is cleared above: the successor is a

@@ -13,7 +13,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,7 +36,7 @@ const (
 	checkpointMinInterval        = 5 * time.Minute
 	checkpointRequestTimeout     = 2 * time.Minute
 	checkpointTerminationTimeout = 90 * time.Second
-	maxCheckpointBlobBytes       = 256 << 20
+	maxCheckpointBlobBytes       = types.MaxCheckpointBlobBytes
 
 	defaultCheckpointRestoreParallelism = 8
 	checkpointRestoreFileTimeout        = 2 * time.Minute
@@ -180,11 +182,12 @@ func (s *Server) requestIdleCheckpoints() {
 		if s.hasRecentCheckpoint(item.id, checkpointMinInterval) {
 			continue
 		}
-		go func(clawID string) {
+		clawID := item.id
+		s.goBG("idle checkpoint", func() {
 			if _, err := s.requestCheckpoint(context.Background(), clawID, "idle-timer", "hub", false, checkpointRequestTimeout); err != nil {
 				log.Printf("[checkpoint] idle request for %s failed: %v", shortID(clawID), err)
 			}
-		}(item.id)
+		})
 	}
 }
 
@@ -379,7 +382,7 @@ func (s *Server) restoreClawFromCheckpoint(ctx context.Context, tenantID, clawID
 	}
 	s.mu.Unlock()
 	if providerID != "" {
-		go s.terminateVM(provider, providerID)
+		s.goBG("terminateVM", func() { s.terminateVM(provider, providerID) })
 	}
 
 	if err := s.beginRestoreProvision(tenantID, clawID, checkpointID); err != nil {
@@ -389,7 +392,7 @@ func (s *Server) restoreClawFromCheckpoint(ctx context.Context, tenantID, clawID
 		Type:    "claw_status",
 		Payload: map[string]string{"claw_id": clawID, "status": "provisioning", "bootstrap_status": "Restoring checkpoint"},
 	})
-	go s.provisionStoredClaw(clawID)
+	s.goBG("provisionStoredClaw", func() { s.provisionStoredClaw(clawID) })
 	return nil
 }
 
@@ -532,19 +535,7 @@ func (s *Server) provisionStoredClaw(clawID string) {
 		req.TTL = stored.tmplCfg.TTL
 	}
 	ctx := context.Background()
-	var provErr error
-	switch stored.provider {
-	case "daytona":
-		provErr = s.provisionDaytona(ctx, clawID, req, provCfg, fileBytes, stored.env)
-	case "replicated":
-		provErr = s.provisionReplicated(ctx, clawID, req, provCfg, stored.env)
-	case "exedev":
-		provErr = s.provisionExedev(ctx, clawID, req, provCfg, fileBytes, stored.env)
-	case "lambda-microvms":
-		provErr = s.provisionLambdaMicroVMs(ctx, clawID, req, provCfg, fileBytes)
-	default:
-		provErr = fmt.Errorf("unsupported provider: %s", stored.provider)
-	}
+	provErr := s.provisionWithProvider(ctx, stored.provider, clawID, req, provCfg, fileBytes, stored.env)
 	if provErr != nil {
 		log.Printf("[restore] provision failed for claw %s: %v", clawID, provErr)
 		s.recordPipelineFailureRecord(clawID, "provision", "provision", "FATAL", provErr.Error(), map[string]interface{}{"error.type": "provision_failed"})
@@ -702,15 +693,18 @@ func (s *Server) drainPendingCheckpoint(clawID string) {
 	if checkpointID == "" || reason == "" || inProgress {
 		return
 	}
-	go func() {
+	s.goBG("queued checkpoint", func() {
 		if _, err := s.dispatchCheckpoint(context.Background(), cc, clawID, checkpointID, reason, false, checkpointRequestTimeout); err != nil {
 			log.Printf("[checkpoint] queued request for %s failed: %v", shortID(clawID), err)
 		}
-	}()
+	})
 }
 
+// checkpointBeforeTermination is best effort: it waits for the bridge up to
+// checkpointTerminationTimeout, and gives up early when the hub shuts down so
+// the caller's teardown is not left hanging on a bridge that never answers.
 func (s *Server) checkpointBeforeTermination(clawID, reason string) {
-	if _, err := s.requestCheckpoint(context.Background(), clawID, "termination:"+reason, "hub", true, checkpointTerminationTimeout); err != nil {
+	if _, err := s.requestCheckpoint(s.bgContext(), clawID, "termination:"+reason, "hub", true, checkpointTerminationTimeout); err != nil {
 		log.Printf("[checkpoint] termination checkpoint for %s failed: %v", shortID(clawID), err)
 	}
 }
@@ -1197,7 +1191,19 @@ func (s *Server) restoreCheckpointFiles(checkpointID string) ([]types.Checkpoint
 	if err := s.db.QueryRow(`SELECT root_tree_sha256 FROM claw_checkpoints WHERE id=? AND status='ready'`, checkpointID).Scan(&rootSHA); err != nil {
 		return nil, err
 	}
-	return s.filesForTree(rootSHA)
+	files, err := s.filesForTree(rootSHA)
+	if err != nil {
+		return nil, err
+	}
+	// Checkpoints taken by older bridges still carry the OpenClaw agent
+	// database's -wal and -shm files; restoring them corrupts the live one.
+	kept := files[:0]
+	for _, f := range files {
+		if !types.IsOpenClawAgentDBFile(f.Path) {
+			kept = append(kept, f)
+		}
+	}
+	return kept, nil
 }
 
 func restoreRemotePath(path, home, workspace string) string {
@@ -1267,6 +1273,62 @@ func (s *Server) restoreCheckpointFilesTo(ctx context.Context, clawID, checkpoin
 		return err
 	}
 	log.Printf("[checkpoint] claw %s: restore complete (%d files)", clawID, total)
+	return nil
+}
+
+// dockerCheckpointManifest is the .complete marker the bridge reads to
+// overlay staged checkpoint files; Files[i] is staged as files/<i>.
+type dockerCheckpointManifest struct {
+	Files []dockerCheckpointManifestFile `json:"files"`
+}
+
+type dockerCheckpointManifestFile struct {
+	Path string `json:"path"`
+	Mode int64  `json:"mode"`
+}
+
+func (s *Server) restoreCheckpointToDocker(ctx context.Context, clawID, containerID, homeDir string, p interface {
+	CopyIn(context.Context, string, string, []byte) error
+}) error {
+	checkpointID := s.pendingRestoreCheckpoint(clawID)
+	if checkpointID == "" {
+		return nil
+	}
+	s.setBootstrapStatus(clawID, "Restoring checkpoint files")
+	files, err := s.restoreCheckpointFiles(checkpointID)
+	if err != nil {
+		return err
+	}
+	// Stage files flat under files/<index> and describe them in the marker:
+	// CopyIn chowns only a file's directory and its parent, so a nested
+	// layout would leave root-owned ancestors the bridge cannot clean up,
+	// and CopyIn writes every file 0644, so modes travel in the manifest.
+	stagingDir := path.Join(homeDir, ".elasticclaw", "checkpoint-restore")
+	manifest := dockerCheckpointManifest{Files: make([]dockerCheckpointManifestFile, len(files))}
+	index := make(map[string]int, len(files))
+	for i, f := range files {
+		clean := path.Clean(f.Path)
+		if path.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, "../") {
+			return fmt.Errorf("checkpoint path escapes restore root: %q", f.Path)
+		}
+		manifest.Files[i] = dockerCheckpointManifestFile{Path: f.Path, Mode: f.Mode}
+		index[f.Path] = i
+	}
+	marker, err := json.Marshal(manifest)
+	if err != nil {
+		return err
+	}
+	if err := s.restoreCheckpointFilesTo(ctx, clawID, checkpointID, files, func(rel string) string {
+		return path.Join(stagingDir, "files", strconv.Itoa(index[rel]))
+	}, defaultCheckpointRestoreParallelism, func(ctx context.Context, remote string, data []byte) error {
+		return p.CopyIn(ctx, containerID, remote, data)
+	}); err != nil {
+		return err
+	}
+	if err := p.CopyIn(ctx, containerID, path.Join(stagingDir, ".complete"), marker); err != nil {
+		return err
+	}
+	s.markRestoreApplied(clawID, checkpointID)
 	return nil
 }
 

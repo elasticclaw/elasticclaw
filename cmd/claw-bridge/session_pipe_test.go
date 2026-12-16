@@ -56,6 +56,20 @@ func dialPipeGateway(t *testing.T, handler http.Handler) *websocket.Conn {
 	return conn
 }
 
+// writeTestFrame writes a frame from a fake gateway or hub handler and reports
+// whether it was written. It writes with a background context: cancelling a
+// request or test context in the tail of a write fails that write even though
+// the peer already received the frame. A failed write only fails the test
+// while it is still running; afterwards the connection is being torn down.
+func writeTestFrame(t *testing.T, conn *websocket.Conn, frame any) bool {
+	t.Helper()
+	err := wsjson.Write(context.Background(), conn, frame)
+	if err != nil && t.Context().Err() == nil {
+		t.Errorf("fake peer write: %v", err)
+	}
+	return err == nil
+}
+
 func TestGatewaySessionClearsTurnMessageIDAfterSuccess(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	// Wait for the fake gateway to return before the pipe is torn down, so its
@@ -78,14 +92,10 @@ func TestGatewaySessionClearsTurnMessageIDAfterSuccess(t *testing.T) {
 			t.Errorf("read sessions.send: %s, %v", req.Method, err)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: req.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: req.ID, OK: true}) {
 			return
 		}
-		// The bridge may close the connection as soon as it reads this final
-		// frame, so the write can report an error after delivering it. The
-		// turnMessageID check below is what proves the frame arrived.
-		_ = wsjson.Write(ctx, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]any{
+		writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]any{
 			"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "end"},
 		})})
 		<-ctx.Done()
@@ -99,5 +109,49 @@ func TestGatewaySessionClearsTurnMessageIDAfterSuccess(t *testing.T) {
 	defer gs.infMu.Unlock()
 	if gs.turnMessageID != "" {
 		t.Fatalf("idle reconnect would report stale interrupted_message_id %q", gs.turnMessageID)
+	}
+}
+
+func TestSessionCacheTokensRetriesFailedPollWithinThrottle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	handlerDone := make(chan struct{})
+	defer func() {
+		cancel()
+		<-handlerDone
+	}()
+	conn := dialPipeGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		for _, ok := range []bool{false, true} {
+			var req gwFrame
+			if err := wsjson.Read(ctx, conn, &req); err != nil || req.Method != "sessions.usage" {
+				t.Errorf("read sessions.usage: %s, %v", req.Method, err)
+				return
+			}
+			res := gwFrame{Type: "res", ID: req.ID, OK: ok, Error: &gwError{Message: "timeout"}}
+			if ok {
+				res.Error, res.Payload = nil, mustJSON(map[string]any{"sessions": []any{map[string]any{"key": "s", "usage": map[string]int{"cacheRead": 2000, "cacheWrite": 100}}}})
+			}
+			if !writeTestFrame(t, conn, res) {
+				return
+			}
+		}
+		<-ctx.Done()
+	}))
+	stale, n := 1000, 10
+	// A recent success must not hold back the retry of a later failed poll.
+	gs := &gatewaySession{sessionKey: "s", conn: conn, pending: make(map[string]chan gwFrame), cacheUsagePolledAt: time.Now(), usage: gatewayUsage{sessionKey: "s", inputTokens: &n, cacheReadTokens: &stale}}
+	go gs.readLoop(ctx)
+	if read, _ := gs.sessionCacheTokens(ctx, "s", true); read == nil || *read != stale {
+		t.Fatalf("failed poll read = %v, want stale %d", read, stale)
+	}
+	// The failed poll lifts the throttle window.
+	if read, write := gs.sessionCacheTokens(ctx, "s", false); read == nil || write == nil || *read != 2000 || *write != 100 {
+		t.Fatalf("retry = %v/%v, want 2000/100", read, write)
 	}
 }

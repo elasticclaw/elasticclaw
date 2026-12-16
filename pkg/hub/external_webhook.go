@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"path"
 	"strings"
 
@@ -494,6 +493,7 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 	}
 
 	// Build env vars
+	envFilter := sandboxEnvFilter{}
 	env := map[string]string{
 		"ELASTICCLAW_HUB_URL":    s.clawHubURL(),
 		"ELASTICCLAW_CLAW_TOKEN": clawToken,
@@ -514,6 +514,9 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 		for _, ref := range tmplCfg.Secrets {
 			val, envName, ok := resolveSecretRefLocal(integrations, ref, factory)
 			if ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				log.Printf("[factory:%s] injected template secret %s as %s into claw env",
 					factory.Name, ref.Type, envName)
@@ -525,6 +528,9 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 	if tmplCfg != nil && len(tmplCfg.SecretRefs) > 0 {
 		for envName, secretRef := range tmplCfg.SecretRefs {
 			if val, ok := secrets[secretRef]; ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				log.Printf("[factory:%s] injected template secret_ref %s as %s into claw env",
 					factory.Name, secretRef, envName)
@@ -536,6 +542,9 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 	if len(factory.SecretRefs) > 0 {
 		for envName, secretRef := range factory.SecretRefs {
 			if val, ok := secrets[secretRef]; ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				log.Printf("[factory:%s] injected factory secret_ref %s as %s into claw env",
 					factory.Name, secretRef, envName)
@@ -610,6 +619,7 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 
 	// Insert claw record
 	clawID := uuid.New().String()
+	envFilter.log(clawID)
 	filesJSON, _ := json.Marshal(templateFiles)
 	createdAt := now()
 
@@ -622,7 +632,7 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 
 	activeCount := s.countActiveClawsInGroup(groupName)
 	isPending := false
-	if groupLimit > 0 && activeCount >= groupLimit {
+	if groupLimit > 0 && (activeCount >= groupLimit || s.hasPendingInGroup(groupName)) {
 		isPending = true
 		log.Printf("[factory] concurrency limit reached for group %q (active=%d, limit=%d) — queueing claw for external trigger %s as pending",
 			groupName, activeCount, groupLimit, triggerID)
@@ -654,12 +664,13 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 	})
 
 	if isPending {
+		s.goBG("promotePendingClaws", func() { s.promotePendingClaws() })
 		return clawID, nil
 	}
 
 	// Provision asynchronously
 	provCfg, _ := providers[provider]
-	go func() {
+	s.goBG("provision external webhook claw", func() {
 		var currentStatus string
 		_ = s.db.QueryRow(`SELECT status FROM claws WHERE id=?`, clawID).Scan(&currentStatus)
 		if currentStatus == "deleted" {
@@ -682,32 +693,13 @@ func (s *Server) createClawForExternalEvent(factory *types.FactoryConfig, payloa
 			fileBytes[k] = []byte(v)
 		}
 
-		var provErr error
-		switch provider {
-		case "replicated":
-			provErr = s.provisionReplicated(ctx, clawID, req, provCfg, env)
-		case "daytona":
-			provErr = s.provisionDaytona(ctx, clawID, req, provCfg, fileBytes, env)
-		case "exedev":
-			provErr = s.provisionExedev(ctx, clawID, req, provCfg, fileBytes, env)
-		case "lambda-microvms":
-			provErr = s.provisionLambdaMicroVMs(ctx, clawID, req, provCfg, fileBytes)
-		case "noop":
-			if os.Getenv("ELASTICCLAW_NOOP_PROVIDER") == "" {
-				provErr = fmt.Errorf("noop provider requires ELASTICCLAW_NOOP_PROVIDER=1")
-			} else {
-				providerID := "noop-vm-" + clawID[:8]
-				_, _ = s.execStatusLogged("connect claw "+clawID, `UPDATE claws SET status='connected', provider='noop', provider_id=? WHERE id=? AND status NOT IN ('idle','deleted','error')`, providerID, clawID)
-			}
-		default:
-			provErr = fmt.Errorf("unsupported provider: %s", provider)
-		}
+		provErr := s.provisionWithProvider(ctx, provider, clawID, req, provCfg, fileBytes, env)
 		if provErr != nil {
 			log.Printf("[factory] provision failed for %s: %v", clawID, provErr)
 			s.recordPipelineFailureRecord(clawID, "provision", "provision", "FATAL", provErr.Error(), map[string]interface{}{"error.type": "provision_failed"})
 			s.stopAgentWithReason(clawID, fmt.Sprintf("Factory provision failed: %v", provErr), false)
 		}
-	}()
+	})
 
 	return clawID, nil
 }

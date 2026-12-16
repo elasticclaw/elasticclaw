@@ -682,6 +682,7 @@ func (s *Server) createClawForGitHubIssue(factory *types.FactoryConfig, payload 
 	}
 
 	// Build env vars
+	envFilter := sandboxEnvFilter{}
 	env := map[string]string{
 		"ELASTICCLAW_HUB_URL":    s.clawHubURL(),
 		"ELASTICCLAW_CLAW_TOKEN": s.hubCfg.ClawToken,
@@ -701,6 +702,9 @@ func (s *Server) createClawForGitHubIssue(factory *types.FactoryConfig, payload 
 		for _, ref := range tmplCfg.Secrets {
 			secretVal, envName, ok := s.resolveSecretRef(ref, factory)
 			if ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = secretVal
 				resolvedSecrets[envName] = secretVal
 				log.Printf("[factory:%s] injected template secret %s as %s into claw env", factory.Name, ref.Type, envName)
@@ -714,6 +718,9 @@ func (s *Server) createClawForGitHubIssue(factory *types.FactoryConfig, payload 
 	if tmplCfg != nil && len(tmplCfg.SecretRefs) > 0 {
 		for envName, secretRef := range tmplCfg.SecretRefs {
 			if val, ok := s.hubCfg.Secrets[secretRef]; ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				resolvedSecrets[envName] = val
 				log.Printf("[factory:%s] injected template secret_ref %s as %s into claw env", factory.Name, secretRef, envName)
@@ -727,6 +734,9 @@ func (s *Server) createClawForGitHubIssue(factory *types.FactoryConfig, payload 
 	if len(factory.SecretRefs) > 0 {
 		for envName, secretRef := range factory.SecretRefs {
 			if val, ok := s.hubCfg.Secrets[secretRef]; ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				resolvedSecrets[envName] = val
 				log.Printf("[factory:%s] injected factory secret_ref %s as %s into claw env", factory.Name, secretRef, envName)
@@ -835,13 +845,14 @@ func (s *Server) createClawForGitHubIssue(factory *types.FactoryConfig, payload 
 
 	activeCount := s.countActiveClawsInGroup(groupName)
 	isPending := false
-	if groupLimit > 0 && activeCount >= groupLimit {
+	if groupLimit > 0 && (activeCount >= groupLimit || s.hasPendingInGroup(groupName)) {
 		isPending = true
 		log.Printf("[factory] concurrency limit reached for group %q (active=%d, limit=%d) — queueing claw for GitHub issue %s as pending", groupName, activeCount, groupLimit, issueID)
 	}
 
 	// Insert claw record
 	clawID := uuid.New().String()
+	envFilter.log(clawID)
 	filesJSON, _ := json.Marshal(templateFiles)
 	now := now()
 
@@ -907,12 +918,13 @@ func (s *Server) createClawForGitHubIssue(factory *types.FactoryConfig, payload 
 	}
 
 	if isPending {
+		s.goBG("promotePendingClaws", func() { s.promotePendingClaws() })
 		return nil
 	}
 
 	// Provision asynchronously
 	provCfg, _ := s.hubCfg.Providers[provider]
-	go func() {
+	s.goBG("provision github issue claw", func() {
 		var currentStatus string
 		_ = s.db.QueryRow(`SELECT status FROM claws WHERE id=?`, clawID).Scan(&currentStatus)
 		if currentStatus == "deleted" {
@@ -934,21 +946,7 @@ func (s *Server) createClawForGitHubIssue(factory *types.FactoryConfig, payload 
 			fileBytes[k] = []byte(v)
 		}
 
-		var provErr error
-		switch provider {
-		case "replicated":
-			provErr = s.provisionReplicated(ctx, clawID, req, provCfg, env)
-		case "daytona":
-			provErr = s.provisionDaytona(ctx, clawID, req, provCfg, fileBytes, env)
-		case "exedev":
-			provErr = s.provisionExedev(ctx, clawID, req, provCfg, fileBytes, env)
-		case "lambda-microvms":
-			provErr = s.provisionLambdaMicroVMs(ctx, clawID, req, provCfg, fileBytes)
-		case "noop":
-			// Noop provider is not implemented; skip
-		default:
-			provErr = fmt.Errorf("unknown provider %s", provider)
-		}
+		provErr := s.provisionWithProvider(ctx, provider, clawID, req, provCfg, fileBytes, env)
 
 		if provErr != nil {
 			log.Printf("[factory] claw %s provision failed: %v", clawID[:8], provErr)
@@ -956,7 +954,7 @@ func (s *Server) createClawForGitHubIssue(factory *types.FactoryConfig, payload 
 			return
 		}
 		log.Printf("[factory] claw %s provisioned successfully", clawID[:8])
-	}()
+	})
 
 	return nil
 }
@@ -1008,7 +1006,7 @@ func (s *Server) terminateClawForGitHubIssue(issueID string) {
 		Payload: map[string]string{"claw_id": clawID, "status": "deleted"},
 	})
 	// Promote any pending claws now that a slot is free
-	go s.promotePendingClaws()
+	s.goBG("promotePendingClaws", func() { s.promotePendingClaws() })
 }
 
 func (s *Server) resolveGitHubIssuesTokenForFactory(factory *types.FactoryConfig) string {

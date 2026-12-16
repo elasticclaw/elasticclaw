@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -747,7 +746,7 @@ func (s *Server) terminateClawForIssue(issueID string) {
 		s.trackFactoryTermination(factoryName, issueID, clawID, "issue left trigger status")
 	}
 	// Promote any pending claws now that a slot is free
-	go s.promotePendingClaws()
+	s.goBG("promotePendingClaws", func() { s.promotePendingClaws() })
 }
 
 func (s *Server) defaultProvider() string {
@@ -896,19 +895,41 @@ func (s *Server) countActiveClaws() int {
 // Legacy rows (created before the migration) have concurrency_group = ” and
 // are treated as belonging to the "global" group.
 func (s *Server) countActiveClawsInGroup(groupName string) int {
-	var count int
+	// A finished claw keeps its slot while it still holds a writable workflow
+	// volume lease (checkpoint and volume sync run after the terminal
+	// transition), so the next claw does not fail its attach on the held lease.
+	// The heartbeat bound stops a lease left behind by a failed sync from
+	// holding the slot until the lease expires.
+	now := time.Now().UTC()
+	query := `
+		SELECT COUNT(*) FROM claws c
+		WHERE (c.status IN ('provisioning','starting','connected','running','idle')
+		    OR EXISTS (SELECT 1 FROM volume_leases l
+		               WHERE l.claw_id = c.id AND l.mode = 'rw' AND l.released_at IS NULL
+		                 AND l.expires_at > ? AND l.heartbeat_at > ?))
+		  AND `
+	args := []any{now, now.Add(-volumeLeaseSlotGrace)}
 	if groupName == "global" {
-		_ = s.db.QueryRow(`
-			SELECT COUNT(*) FROM claws
-			WHERE status IN ('provisioning','starting','connected','running','idle')
-			  AND (concurrency_group = 'global' OR concurrency_group = '')`).Scan(&count)
+		query += `(c.concurrency_group = 'global' OR c.concurrency_group = '')`
 	} else {
-		_ = s.db.QueryRow(`
-			SELECT COUNT(*) FROM claws
-			WHERE status IN ('provisioning','starting','connected','running','idle')
-			  AND concurrency_group = ?`, groupName).Scan(&count)
+		query += `c.concurrency_group = ?`
+		args = append(args, groupName)
 	}
+	var count int
+	_ = s.db.QueryRow(query, args...).Scan(&count)
 	return count
+}
+
+// hasPendingInGroup reports whether a new claw must queue behind older work.
+// Legacy rows with an empty concurrency group belong to the global group.
+func (s *Server) hasPendingInGroup(groupName string) bool {
+	var pending bool
+	if groupName == "" || groupName == "global" {
+		_ = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM claws WHERE status='pending' AND concurrency_group IN ('global',''))`).Scan(&pending)
+	} else {
+		_ = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM claws WHERE status='pending' AND concurrency_group=?)`, groupName).Scan(&pending)
+	}
+	return pending
 }
 
 // resolveGroupLimit returns the concurrency group name and limit for a factory.
@@ -964,6 +985,11 @@ func (s *Server) promotePendingClaws() {
 		if err := rows.Scan(&clawID, &tenantID, &groupName); err != nil {
 			continue
 		}
+		if _, activating := s.activatingClaws.Load(clawID); activating {
+			// Workflow v2 activation may still finish the run without
+			// provisioning; its creator promotes again once it decides.
+			continue
+		}
 		if groupName == "" {
 			groupName = "global"
 		}
@@ -1011,7 +1037,7 @@ func (s *Server) promotePendingClaws() {
 		})
 
 		// Start provisioning asynchronously
-		go s.provisionPendingClaw(clawID)
+		s.goBG("provisionPendingClaw", func() { s.provisionPendingClaw(clawID) })
 	}
 }
 
@@ -1080,6 +1106,8 @@ func (s *Server) provisionPendingClaw(clawID string) {
 	s.mu.RLock()
 	clawToken := s.hubCfg.ClawToken
 	s.mu.RUnlock()
+	envFilter := sandboxEnvFilter{}
+	defer envFilter.log(clawID)
 	env := map[string]string{
 		"ELASTICCLAW_HUB_URL":    s.clawHubURL(),
 		"ELASTICCLAW_CLAW_TOKEN": clawToken,
@@ -1125,6 +1153,9 @@ func (s *Server) provisionPendingClaw(clawID string) {
 		for _, ref := range tmplCfg.Secrets {
 			secretVal, envName, ok := s.resolveSecretRef(ref, factory)
 			if ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = secretVal
 				log.Printf("[factory] injected template secret %s as %s into pending claw %s env", ref.Type, envName, clawID[:8])
 			} else {
@@ -1137,6 +1168,9 @@ func (s *Server) provisionPendingClaw(clawID string) {
 	if tmplCfg != nil && len(tmplCfg.SecretRefs) > 0 {
 		for envName, secretRef := range tmplCfg.SecretRefs {
 			if val, ok := s.hubCfg.Secrets[secretRef]; ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				log.Printf("[factory] injected template secret_ref %s as %s into pending claw %s env", secretRef, envName, clawID[:8])
 			} else {
@@ -1149,6 +1183,9 @@ func (s *Server) provisionPendingClaw(clawID string) {
 	if factory != nil && len(factory.SecretRefs) > 0 {
 		for envName, secretRef := range factory.SecretRefs {
 			if val, ok := s.hubCfg.Secrets[secretRef]; ok {
+				if !envFilter.allow(envName) {
+					continue
+				}
 				env[envName] = val
 				log.Printf("[factory] injected factory secret_ref %s as %s into pending claw %s env", secretRef, envName, clawID[:8])
 			} else {
@@ -1182,32 +1219,13 @@ func (s *Server) provisionPendingClaw(clawID string) {
 		fileBytes[k] = []byte(v)
 	}
 
-	var provErr error
-	switch provider {
-	case "replicated":
-		provErr = s.provisionReplicated(ctx, clawID, req, provCfg, env)
-	case "daytona":
-		provErr = s.provisionDaytona(ctx, clawID, req, provCfg, fileBytes, env)
-	case "exedev":
-		provErr = s.provisionExedev(ctx, clawID, req, provCfg, fileBytes, env)
-	case "lambda-microvms":
-		provErr = s.provisionLambdaMicroVMs(ctx, clawID, req, provCfg, fileBytes)
-	case "noop":
-		if os.Getenv("ELASTICCLAW_NOOP_PROVIDER") == "" {
-			provErr = fmt.Errorf("noop provider requires ELASTICCLAW_NOOP_PROVIDER=1")
-		} else {
-			providerID := "noop-vm-" + clawID[:8]
-			_, _ = s.execStatusLogged("connect claw "+clawID, `UPDATE claws SET status='connected', provider='noop', provider_id=? WHERE id=? AND status NOT IN ('idle','deleted','error')`, providerID, clawID)
-		}
-	default:
-		provErr = fmt.Errorf("unsupported provider: %s", provider)
-	}
+	provErr := s.provisionWithProvider(ctx, provider, clawID, req, provCfg, fileBytes, env)
 	if provErr != nil {
 		log.Printf("[factory] provision failed for pending claw %s: %v", clawID, provErr)
 		s.stopAgentWithReason(clawID, fmt.Sprintf("Factory provision failed: %v", provErr), false)
 		// Slot is now free (error claws don't count toward limit); try to
 		// promote the next pending claw.
-		go s.promotePendingClaws()
+		s.goBG("promotePendingClaws", func() { s.promotePendingClaws() })
 		return
 	}
 
@@ -1320,6 +1338,10 @@ func (s *Server) handleClawDoneSignal(clawID, rawMessage string) {
 	if !pipeline.MessageSignals(rawMessage, doneSignalToken) {
 		return
 	}
+	s.nudgeRejectedPipelineSignals(clawID, rawMessage)
+	if s.pipelineRejectsMessageSignal(clawID, doneSignalToken) {
+		return
+	}
 	// Get the issue ID and tenant for this claw. Workflow claws may not have an
 	// issue, but [DONE] must still give those runs a terminal path.
 	var issueID, tenantID string
@@ -1329,7 +1351,7 @@ func (s *Server) handleClawDoneSignal(clawID, rawMessage string) {
 
 	// Extract PR URLs from the [DONE] line.
 	// Expected format: [DONE] https://github.com/org/repo/pull/1 https://...
-	prURLs := extractDonePRURLs(rawMessage)
+	prURLs, fallback := s.donePRURLs(clawID, rawMessage)
 
 	if pipelineCtx, stage, ok := s.pipelineStageForMessageContains(clawID, rawMessage); ok {
 		// Match the legacy [DONE] path: a failed required gate must block both
@@ -1341,10 +1363,22 @@ func (s *Server) handleClawDoneSignal(clawID, rawMessage string) {
 			s.injectUserMessage(clawID, msg)
 			return
 		}
+		if fallback && s.rejectInvalidDoneFallback(clawID, prURLs) {
+			return
+		}
 		// Pipeline stages that match [DONE] return before the legacy store path
 		// below. Register PRs here so merge/close monitoring and review injects
 		// still arm; without this, claws can live forever after a PR merges.
-		if errURL := s.registerDonePRURLs(clawID, prURLs); errURL != "" {
+		// Under the signal lock, as in the turn-completion path, so a branch
+		// sweep cannot nudge between registration and the drop.
+		signalLock := s.clawSignalLock(clawID)
+		signalLock.Lock()
+		errURL := s.registerDonePRURLs(clawID, prURLs)
+		if errURL == "" {
+			s.dropSweptPRNudges(clawID)
+		}
+		signalLock.Unlock()
+		if errURL != "" {
 			s.injectUserMessage(clawID, fmt.Sprintf("[factory] Failed to register PR %s: internal error. Please resend: [DONE] %s", errURL, strings.Join(prURLs, " ")))
 			return
 		}
@@ -1420,7 +1454,7 @@ func (s *Server) handleClawDoneSignal(clawID, rawMessage string) {
 	if pipelineCtx, ok := s.findPipelineContextForIssue(issueID); ok {
 		s.trackDoneSignal(pipelineCtx.Name(), issueID, clawID, len(prURLs))
 		if pl := parsePipelineForContext(pipelineCtx); pl != nil {
-			if stage := pl.StageForMessageContains(rawMessage); stage != nil {
+			if stage := pl.StageForMessageContains(rawMessage, s.getPipelineStage(clawID)); stage != nil {
 				s.transitionPipelineStageWithContext(clawID, *stage, pipelineCtx)
 				pipelineHandledDone = true
 			}
@@ -1440,7 +1474,7 @@ func (s *Server) handleClawDoneSignal(clawID, rawMessage string) {
 	}
 	if !pipelineHandledDone {
 		if pl := parsePipelineForFactory(factory); pl != nil {
-			if stage := pl.StageForMessageContains(rawMessage); stage != nil {
+			if stage := pl.StageForMessageContains(rawMessage, s.getPipelineStage(clawID)); stage != nil {
 				s.transitionPipelineStage(clawID, *stage, factory, issueID)
 				pipelineHandledDone = true
 			}
@@ -1468,7 +1502,7 @@ func (s *Server) handleClawDoneSignal(clawID, rawMessage string) {
 		// The move is retried with backoff; run it off the done-signal path so
 		// a slow or failing tracker cannot delay marking the claw idle.
 		factoryCopy := *factory
-		go s.moveFactoryIssueToStatus(&factoryCopy, issueID, targetStatus)
+		s.goBG("moveFactoryIssueToStatus", func() { s.moveFactoryIssueToStatus(&factoryCopy, issueID, targetStatus) })
 	}
 
 	// Keep the claw running — it stays connected to watch for CI failures,
@@ -1636,7 +1670,7 @@ func (s *Server) completeNoPRDoneClaw(clawID, tenantID, issueID string) {
 		delete(s.claws, clawID)
 	}
 	s.mu.Unlock()
-	go func() {
+	s.goBG("terminate completed claw", func() {
 		s.checkpointBeforeTermination(clawID, "task-completed")
 		if providerID != "" {
 			s.terminateVMForClaw(clawID, provider, providerID)
@@ -1644,7 +1678,7 @@ func (s *Server) completeNoPRDoneClaw(clawID, tenantID, issueID string) {
 		// Keep messages (including agent activity logs) for post-mortem diagnosis.
 		_, _ = s.db.Exec(`DELETE FROM claw_prs WHERE claw_id=?`, clawID)
 		s.promotePendingClaws()
-	}()
+	})
 }
 
 // handleClawTerminateSignal is called when a claw sends a message containing [TERMINATE].
@@ -1655,6 +1689,10 @@ func (s *Server) handleClawTerminateSignal(clawID, rawMessage string) {
 	// Same rule as handleClawDoneSignal: the teardown decision is re-made from
 	// the message here, not inherited from the caller's substring test.
 	if !pipeline.MessageSignals(rawMessage, terminateSignalToken) {
+		return
+	}
+	if s.pipelineRejectsMessageSignal(clawID, terminateSignalToken) {
+		s.nudgeRejectedPipelineSignals(clawID, rawMessage)
 		return
 	}
 	// Get the tenant ID and issue ID for this claw
@@ -1745,7 +1783,7 @@ func (s *Server) handleClawTerminateSignal(clawID, rawMessage string) {
 
 	// Terminate the provider VM asynchronously
 	if providerID != "" {
-		go s.terminateVM(provider, providerID)
+		s.goBG("terminateVM", func() { s.terminateVM(provider, providerID) })
 	}
 
 	// Track analytics
@@ -1754,9 +1792,49 @@ func (s *Server) handleClawTerminateSignal(clawID, rawMessage string) {
 	}
 
 	// Promote any pending claws now that a slot is free
-	go s.promotePendingClaws()
+	s.goBG("promotePendingClaws", func() { s.promotePendingClaws() })
 
 	log.Printf("[terminate] claw %s terminated successfully", clawID[:8])
+}
+
+// donePRURLs uses the claw's delivered or registered (created) open PRs only
+// when the signal omits URLs. The PR that triggered a PR-driven claw is not
+// the claw's delivery, so a bare [DONE] there keeps its previous meaning; rows
+// stored before claw_prs.source existed cannot be told apart and are skipped.
+func (s *Server) donePRURLs(clawID, message string) ([]string, bool) {
+	urls := extractDonePRURLs(message)
+	if len(urls) > 0 {
+		return urls, false
+	}
+	rows, err := s.db.Query(`SELECT pr_url FROM claw_prs WHERE claw_id=? AND source IN ('done','gate','gh_create','branch_sweep')
+		AND (mention_only=0 OR source IN ('gh_create','branch_sweep'))
+		AND state NOT IN ('merged','closed') ORDER BY pr_url`, clawID)
+	if err != nil {
+		log.Printf("[factory] failed to load delivered PRs for claw %s: %v", shortID(clawID), err)
+		return nil, false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var prURL string
+		if err := rows.Scan(&prURL); err != nil {
+			return nil, false
+		}
+		urls = append(urls, prURL)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false
+	}
+	return urls, len(urls) > 0
+}
+
+func (s *Server) rejectInvalidDoneFallback(clawID string, urls []string) bool {
+	if token := s.resolveGitHubToken(); token != "" {
+		if rejected, reason := s.validateDonePRs(clawID, urls, token); rejected {
+			s.injectUserMessage(clawID, reason)
+			return true
+		}
+	}
+	return false
 }
 
 // extractDonePRURLs parses PR URLs from a [DONE] message.
@@ -1830,7 +1908,7 @@ func (s *Server) registerDonePRURLs(clawID string, prURLs []string) string {
 
 	// Single URL: reuse the normal path (no multi-row partial-write risk).
 	if len(prs) == 1 {
-		if _, err := s.storePRMention(clawID, prs[0].repo, prs[0].number, prs[0].url, false); err != nil {
+		if _, err := s.storePRMention(clawID, prs[0].repo, prs[0].number, prs[0].url, false, "done"); err != nil {
 			log.Printf("[factory] failed to register PR %s for claw %s: %v", prs[0].url, shortID(clawID), err)
 			return prs[0].url
 		}
@@ -1839,7 +1917,7 @@ func (s *Server) registerDonePRURLs(clawID string, prURLs []string) string {
 
 	var toInsert []prMentionCandidate
 	for _, pr := range prs {
-		already, row, err := s.preparePRMention(clawID, pr.repo, pr.number, pr.url, false)
+		already, row, err := s.preparePRMention(clawID, pr.repo, pr.number, pr.url, false, "done")
 		if err != nil {
 			log.Printf("[factory] failed to prepare PR %s for claw %s: %v", pr.url, shortID(clawID), err)
 			return pr.url
@@ -1849,7 +1927,7 @@ func (s *Server) registerDonePRURLs(clawID string, prURLs []string) string {
 		}
 		toInsert = append(toInsert, row)
 	}
-	if failURL := s.insertClawPRsAtomic(clawID, toInsert, false); failURL != "" {
+	if failURL := s.insertClawPRsAtomic(clawID, toInsert, false, "done"); failURL != "" {
 		log.Printf("[factory] failed to register PR set for claw %s (first failure %s)", shortID(clawID), failURL)
 		return failURL
 	}

@@ -15,23 +15,19 @@ import (
 	"nhooyr.io/websocket/wsjson"
 )
 
+// watchdogClaw is connectTestClaw on a server of its own, for a claw that must
+// not be woken by the registration.
 func watchdogClaw(t *testing.T, s *Server, clawID string) *websocket.Conn {
 	t.Helper()
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	t.Cleanup(cancel)
-	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(ts.URL, "http")+"/claw/ws", nil)
-	if err != nil {
-		t.Fatalf("dial claw websocket: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "done") })
 	// Registration with gateway_ready triggers an async post-registration
 	// sendWakeMessage/sendInitialPlanInstruction turn reservation (real hub
 	// behavior, unrelated to most watchdog tests). It only fires when the
 	// claw has no messages yet (clawHasMessages), so seed an already-delivered
-	// row BEFORE registering — inserting after the ack races the async check
-	// and lets the wake reserve the turn and write a stray message frame.
+	// row BEFORE registering — the workflow start is only kicked off by the
+	// time the registration settles, so a row inserted afterwards races its
+	// check and lets the wake reserve the turn and write a stray message frame.
 	// messages.claw_id has a foreign key on claws(id), so the claws row must
 	// exist first; registration upserts it, so pre-creating is safe.
 	// delivered_at is set so the seed can never be drained as a pending
@@ -48,29 +44,14 @@ func watchdogClaw(t *testing.T, s *Server, clawID string) *websocket.Conn {
 	); err != nil {
 		t.Fatalf("seed wake-suppression message: %v", err)
 	}
-	ready := true
-	if err := wsjson.Write(ctx, conn, types.WSMessage{Type: "register", Payload: types.RegisterPayload{
-		ClawID: clawID, Name: "watchdog claw", Template: "elasticclaw", Token: "claw-token", GatewayReady: &ready,
-	}}); err != nil {
-		t.Fatalf("register claw: %v", err)
-	}
-	var ack types.WSMessage
-	if err := wsjson.Read(ctx, conn, &ack); err != nil || ack.Type != "registered" {
-		t.Fatalf("read registration ack: type=%q err=%v", ack.Type, err)
-	}
+	conn := connectTestClaw(t, s, ts, clawID)
+	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "done") })
 	return conn
 }
 
 func eventuallyWatchdog(t *testing.T, check func() bool, description string) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if check() {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", description)
+	eventually(t, description, check)
 }
 
 func watchdogClawConn(t *testing.T, s *Server, clawID string) *clawConn {
@@ -1151,5 +1132,33 @@ func TestLongTurnInterleavedSegmentsNagsExactlyOnce(t *testing.T) {
 	cc.mu.RUnlock()
 	if !timeoutSent {
 		t.Fatal("streamingTimeoutSent was re-armed by an interleaved segment; it must stay true for the whole turn")
+	}
+}
+
+// Workflow v2 tasks forward their activity for display only; it must reach
+// the UI without opening a legacy chat turn that the busy-turn watchdog would
+// later force-finish.
+func TestWorkflowV2ActivityIsStoredWithoutOpeningTurn(t *testing.T) {
+	s, db := NewTestServerWithConfig(t, &types.HubConfig{ClawToken: "claw-token"}, "", "", "")
+	const clawID = "watchdog-v2-activity"
+	conn := watchdogClaw(t, s, clawID)
+	cc := watchdogClawConn(t, s, clawID)
+	cc.mu.Lock()
+	cc.workflowV2Controlled = true
+	cc.mu.Unlock()
+	if err := wsjson.Write(context.Background(), conn, types.WSMessage{Type: "agent_activity",
+		Payload: map[string]any{"kind": "tool", "phase": "started", "tool": "exec", "command": "go test ./..."}}); err != nil {
+		t.Fatal(err)
+	}
+	eventuallyWatchdog(t, func() bool {
+		var n int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM messages WHERE claw_id=? AND role='activity'`, clawID).Scan(&n)
+		return n == 1
+	}, "stored activity")
+	cc.mu.RLock()
+	started := cc.streamingStartedAt
+	cc.mu.RUnlock()
+	if !started.IsZero() {
+		t.Fatalf("streamingStartedAt = %v, want zero for a workflow v2 claw", started)
 	}
 }

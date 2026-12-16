@@ -525,12 +525,13 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.RLock()
-	var fireworksAPIKey string
+	// First API key per provider, used to list that provider's models.
+	providerAPIKeys := map[string]string{}
 	// LLM keys — mask actual key values
 	view.LLMKeys = []LLMKeyView{}
 	for _, k := range s.hubCfg.LLMKeys {
-		if k.Provider == "fireworks" && k.APIKey != "" && fireworksAPIKey == "" {
-			fireworksAPIKey = k.APIKey
+		if k.APIKey != "" && providerAPIKeys[k.Provider] == "" {
+			providerAPIKeys[k.Provider] = k.APIKey
 		}
 		view.LLMKeys = append(view.LLMKeys, LLMKeyView{
 			Name:         k.Name,
@@ -692,9 +693,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 
 	view.Auth = authView
-	view.ModelOptions = map[string][]LLMModelOption{
-		"fireworks": s.fireworksModelOptions(r.Context(), fireworksAPIKey),
-	}
+	view.ModelOptions = s.modelOptionsByProvider(r.Context(), providerAPIKeys)
 
 	// Read SSH public keys outside the lock (file I/O)
 	for name, pv := range view.Providers {
@@ -1947,7 +1946,7 @@ func (s *Server) patchSettings(w http.ResponseWriter, r *http.Request) {
 	// If the concurrency limit was raised or removed, try to promote pending claws.
 	// This must run AFTER s.hubCfg is updated so promotePendingClaws reads the new limit.
 	if patch.MaxConcurrentClaws != nil {
-		go s.promotePendingClaws()
+		s.goBG("promotePendingClaws", func() { s.promotePendingClaws() })
 	}
 
 	jsonOK(w, map[string]bool{"ok": true})

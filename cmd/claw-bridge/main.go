@@ -165,8 +165,9 @@ type queuedMsg struct {
 }
 
 type msgQueue struct {
-	mu   sync.Mutex
-	msgs []queuedMsg
+	activeTurns atomic.Int64 // accepted inputs, including queued and replayed turns
+	mu          sync.Mutex
+	msgs        []queuedMsg
 
 	// dropped tracks inputs discarded (TTL or overflow) while the hub was
 	// unreachable, so drain() can tell the hub instead of losing them silently.
@@ -217,6 +218,7 @@ func (q *msgQueue) enqueueLocked(m queuedMsg) {
 		for i, existing := range q.msgs {
 			if existing.kind == queuedInput {
 				q.recordDropLocked(existing.content)
+				q.activeTurns.Add(-1)
 				q.msgs = append(q.msgs[:i], q.msgs[i+1:]...)
 				break
 			}
@@ -229,6 +231,7 @@ func (q *msgQueue) enqueueLocked(m queuedMsg) {
 func (q *msgQueue) pushInput(messageID, content string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.activeTurns.Add(1)
 	q.enqueueLocked(queuedMsg{kind: queuedInput, messageID: messageID, content: content, queuedAt: time.Now()})
 }
 
@@ -267,6 +270,7 @@ func (q *msgQueue) drain() []queuedMsg {
 		if m.kind == queuedInput && time.Since(m.queuedAt) >= msgQueueTTL {
 			log.Printf("[bridge] dropped queued input (TTL exceeded): %q", m.content[:min(len(m.content), 60)])
 			q.recordDropLocked(m.content)
+			q.activeTurns.Add(-1)
 			continue
 		}
 		out = append(out, m)
@@ -304,6 +308,7 @@ func replayQueued(queue *msgQueue, deliver func(role, content string) error, del
 			}
 		default: // queuedInput
 			runTurn(m.messageID, m.content)
+			queue.activeTurns.Add(-1)
 		}
 	}
 }
@@ -684,6 +689,42 @@ func (gc *gatewayClient) connectToGateway(ctx context.Context) (*websocket.Conn,
 type agentResult struct {
 	text string
 	err  error
+	// undeliverable is set when OpenClaw ended the turn without a deliverable
+	// answer; see undeliverableTurnReason.
+	undeliverable string
+}
+
+// undeliverableTurnReason reports why a lifecycle end closed a turn without a
+// deliverable answer. OpenClaw 2026.9.4 keeps its terminalError
+// (non_deliverable_terminal_turn) in the trajectory file only; on the gateway
+// wire the run's lifecycle end carries livenessState, which its own terminal
+// classification (resolveAgentRunTerminalFacts) treats as a failure when
+// "abandoned" (incomplete turn, e.g. reasoning-only retries exhausted) or
+// "blocked". Aborts keep their existing handling.
+func undeliverableTurnReason(livenessState, stopReason string, aborted bool) string {
+	state := strings.ToLower(strings.TrimSpace(livenessState))
+	if aborted || (state != "abandoned" && state != "blocked") {
+		return ""
+	}
+	reason := "agent turn ended without a deliverable answer: livenessState=" + state
+	if stopReason = strings.TrimSpace(stopReason); stopReason != "" {
+		reason += " stopReason=" + stopReason
+	}
+	return reason
+}
+
+type deliverableTurnKey struct{}
+
+// requireDeliverableTurn makes SendMessage fail a turn OpenClaw ended without
+// a deliverable answer instead of returning it as a completed reply. Workflow
+// v2 agent tasks opt in so the hub applies their failure transitions.
+func requireDeliverableTurn(ctx context.Context) context.Context {
+	return context.WithValue(ctx, deliverableTurnKey{}, true)
+}
+
+func deliverableTurnRequired(ctx context.Context) bool {
+	required, _ := ctx.Value(deliverableTurnKey{}).(bool)
+	return required
 }
 
 type agentActivity struct {
@@ -718,6 +759,9 @@ type inFlightToolCall struct {
 
 // inFlightState tracks a single in-progress agent turn.
 type inFlightState struct {
+	// conn is the gateway connection the turn's sessions.send goes out on. A
+	// disconnect only fails the turn when it happened on this connection.
+	conn                *websocket.Conn
 	onChunk             func(string)
 	onActivity          func(agentActivity)
 	slashCommand        bool
@@ -1227,7 +1271,8 @@ func redactActivityPrefix(value, prefix, replacement string) string {
 // gatewaySession is a long-lived connection to the OpenClaw gateway that
 // maintains a single persistent agent session across all messages.
 type gatewaySession struct {
-	client *gatewayClient
+	branches *branchReporter
+	client   *gatewayClient
 
 	sessionMu              sync.RWMutex
 	sessionKey             string
@@ -1266,6 +1311,10 @@ type gatewaySession struct {
 	ctxMu        sync.RWMutex
 	contextUsage int
 	usage        gatewayUsage
+	// cacheUsagePolledAt throttles the sessions.usage transcript scan.
+	cacheUsagePolledAt time.Time
+	// cacheUsagePollFailed lifts the throttle until a poll succeeds again.
+	cacheUsagePollFailed bool
 
 	// ready is true once the gateway session is established and ready for messages
 	readyMu sync.RWMutex
@@ -1278,6 +1327,9 @@ type gatewayUsage struct {
 	estimatedCostUSD                       *float64
 	model                                  string
 	modelProvider                          string
+	// Session-cumulative cache tokens, only polled when the gateway cannot
+	// price the model; see sessionCacheTokens.
+	cacheReadTokens, cacheWriteTokens *int
 }
 
 // newGatewaySession creates a gatewaySession, establishes the gateway
@@ -1404,6 +1456,12 @@ func (gs *gatewaySession) isCurrentConn(conn *websocket.Conn) bool {
 
 // sendReq sends a gateway request and waits for the corresponding response.
 func (gs *gatewaySession) sendReq(ctx context.Context, method string, params interface{}) (gwFrame, error) {
+	return gs.sendReqVia(ctx, nil, method, params)
+}
+
+// sendReqVia is sendReq pinned to conn; a nil conn means the current one,
+// resolved after the request is registered as pending.
+func (gs *gatewaySession) sendReqVia(ctx context.Context, conn *websocket.Conn, method string, params interface{}) (gwFrame, error) {
 	paramsJSON, _ := json.Marshal(params)
 	reqID := randomID()
 	ch := make(chan gwFrame, 1)
@@ -1412,9 +1470,9 @@ func (gs *gatewaySession) sendReq(ctx context.Context, method string, params int
 	gs.pending[reqID] = ch
 	gs.pendMu.Unlock()
 
-	gs.connMu.Lock()
-	conn := gs.conn
-	gs.connMu.Unlock()
+	if conn == nil {
+		conn = gs.currentConn()
+	}
 
 	if err := wsjson.Write(ctx, conn, gwFrame{
 		Type:   "req",
@@ -1758,7 +1816,10 @@ func (gs *gatewaySession) readLoop(ctx context.Context) {
 			inf := gs.inFlight
 			gs.infMu.RUnlock()
 			gs.failPendingRequests(fmt.Errorf("gateway disconnected"))
-			if inf != nil {
+			// Only a turn bound to the failed connection was interrupted. One
+			// registered before a reconnect but sent after it goes out on its
+			// own (now closed) connection and is retried by SendMessage.
+			if inf != nil && inf.conn == conn {
 				// A lifecycle error that already arrived owns the turn's result
 				// (NEXT-1294): its transcript lookup fails fast on this
 				// disconnect and delivers the original error, so a needs-human
@@ -1945,9 +2006,17 @@ func (gs *gatewaySession) readLoop(ctx context.Context) {
 			if agentPayload.Stream == "lifecycle" {
 				switch agentPayload.Data.Phase {
 				case "end":
-					log.Printf("[gateway] agent turn complete")
+					livenessState, _ := rawAgentPayload.Data["livenessState"].(string)
+					stopReason, _ := rawAgentPayload.Data["stopReason"].(string)
+					aborted, _ := rawAgentPayload.Data["aborted"].(bool)
+					undeliverable := undeliverableTurnReason(livenessState, stopReason, aborted)
+					if undeliverable != "" {
+						log.Printf("[gateway] %s", undeliverable)
+					} else {
+						log.Printf("[gateway] agent turn complete")
+					}
 					inf.transcriptOnce.Do(func() { gs.transcript.noteAssistant(inf.assistantText()) })
-					deliverInFlight(inf, agentResult{text: strings.TrimSpace(inf.assistantText())})
+					deliverInFlight(inf, agentResult{text: strings.TrimSpace(inf.assistantText()), undeliverable: undeliverable})
 				case "error":
 					msg := agentPayload.Data.Error
 					if msg == "" {
@@ -2341,8 +2410,21 @@ func (gs *gatewaySession) refreshContextUsage(ctx context.Context) {
 		log.Printf("[session] unmarshal sessions.describe response: %v", err)
 		return
 	}
+	usage := gatewayUsage{sessionKey: sessionKey, inputTokens: payload.Session.InputTokens, outputTokens: payload.Session.OutputTokens, totalTokens: payload.Session.TotalTokens, estimatedCostUSD: payload.Session.EstimatedCostUSD, model: payload.Session.Model, modelProvider: payload.Session.ModelProvider}
 	gs.ctxMu.Lock()
-	gs.usage = gatewayUsage{sessionKey: sessionKey, inputTokens: payload.Session.InputTokens, outputTokens: payload.Session.OutputTokens, totalTokens: payload.Session.TotalTokens, estimatedCostUSD: payload.Session.EstimatedCostUSD, model: payload.Session.Model, modelProvider: payload.Session.ModelProvider}
+	prev := gs.usage
+	gs.ctxMu.Unlock()
+	if usage.needsCacheTokens(prev) {
+		usage.cacheReadTokens, usage.cacheWriteTokens = gs.sessionCacheTokens(ctx, sessionKey, usage.newTurnSince(prev))
+	}
+	gs.ctxMu.Lock()
+	if gs.usage.sessionKey == usage.sessionKey {
+		// Concurrent refreshes can finish out of order; cache counters are
+		// cumulative, so never publish a lower value for the same session.
+		usage.cacheReadTokens = maxIntPtr(gs.usage.cacheReadTokens, usage.cacheReadTokens)
+		usage.cacheWriteTokens = maxIntPtr(gs.usage.cacheWriteTokens, usage.cacheWriteTokens)
+	}
+	gs.usage = usage
 	if payload.Session.ContextTokens > 0 && payload.Session.TotalTokens != nil {
 		usage := *payload.Session.TotalTokens * 100 / payload.Session.ContextTokens
 		if usage > 100 {
@@ -2351,6 +2433,113 @@ func (gs *gatewaySession) refreshContextUsage(ctx context.Context) {
 		gs.contextUsage = usage
 	}
 	gs.ctxMu.Unlock()
+}
+
+// needsCacheTokens reports whether to poll sessions.usage. Polling continues
+// once a session has counters: a gateway-priced turn still advances the
+// cumulative cache, and the hub must baseline it instead of charging it later.
+func (u gatewayUsage) needsCacheTokens(prev gatewayUsage) bool {
+	hasCounters := prev.sessionKey == u.sessionKey && (prev.cacheReadTokens != nil || prev.cacheWriteTokens != nil)
+	return u.gatewayCostUnknown() || hasCounters
+}
+
+// newTurnSince reports a completed reply: OpenClaw overwrites the session's
+// input/output totals with each run's own.
+func (u gatewayUsage) newTurnSince(prev gatewayUsage) bool {
+	return prev.sessionKey != u.sessionKey || !equalIntPtr(prev.inputTokens, u.inputTokens) || !equalIntPtr(prev.outputTokens, u.outputTokens)
+}
+
+func equalIntPtr(a, b *int) bool {
+	return a == b || (a != nil && b != nil && *a == *b)
+}
+
+// gatewayCostUnknown reports a session that used tokens but has no gateway
+// cost: OpenClaw reports $0 (or nothing) for models outside its price catalog.
+func (u gatewayUsage) gatewayCostUnknown() bool {
+	used := (u.inputTokens != nil && *u.inputTokens > 0) || (u.outputTokens != nil && *u.outputTokens > 0)
+	return used && (u.estimatedCostUSD == nil || *u.estimatedCostUSD == 0)
+}
+
+const sessionCacheUsagePollInterval = time.Minute
+
+// sessionCacheTokens returns the session's cumulative cache read/write tokens
+// from sessions.usage, which sessions.describe omits. The hub needs them to
+// price models the gateway cannot. sessions.usage scans transcripts, so it is
+// polled at most once per sessionCacheUsagePollInterval; between polls, and
+// when a poll fails, the last values for the same session are reused.
+func (gs *gatewaySession) sessionCacheTokens(ctx context.Context, sessionKey string, newTurn bool) (read, write *int) {
+	gs.ctxMu.Lock()
+	last := gs.usage
+	sameSession := last.sessionKey == sessionKey
+	if !sameSession {
+		last = gatewayUsage{}
+	}
+	// A new turn always polls: its counters must land with the turn that spent
+	// them, or the next differently-priced turn would absorb them.
+	if sameSession && !newTurn && !gs.cacheUsagePollFailed && time.Since(gs.cacheUsagePolledAt) < sessionCacheUsagePollInterval {
+		gs.ctxMu.Unlock()
+		return last.cacheReadTokens, last.cacheWriteTokens
+	}
+	gs.ctxMu.Unlock()
+
+	// A failed poll is retried on the next refresh, even inside the window of
+	// an earlier success, while the turn that spent the cache is current.
+	pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	resp, err := gs.sendReq(pollCtx, "sessions.usage", map[string]any{"key": sessionKey, "range": "all", "groupBy": "family", "limit": 1})
+	if err == nil {
+		read, write, err = parseSessionCacheTokens(resp.Payload)
+	}
+	gs.ctxMu.Lock()
+	gs.cacheUsagePollFailed = err != nil
+	if err == nil {
+		gs.cacheUsagePolledAt = time.Now()
+	}
+	gs.ctxMu.Unlock()
+	if err != nil {
+		log.Printf("[session] sessions.usage for cache tokens: %v", err)
+		return last.cacheReadTokens, last.cacheWriteTokens
+	}
+	return read, write
+}
+
+// maxIntPtr returns the larger of two optional counters, or whichever is set.
+func maxIntPtr(a, b *int) *int {
+	if a == nil {
+		return b
+	}
+	if b == nil || *a > *b {
+		return a
+	}
+	return b
+}
+
+// parseSessionCacheTokens extracts cacheRead/cacheWrite from the single
+// session in a sessions.usage response.
+func parseSessionCacheTokens(payload []byte) (read, write *int, err error) {
+	var parsed struct {
+		Sessions []struct {
+			Usage *struct {
+				CacheRead  *float64 `json:"cacheRead"`
+				CacheWrite *float64 `json:"cacheWrite"`
+			} `json:"usage"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal(payload, &parsed); err != nil {
+		return nil, nil, err
+	}
+	if len(parsed.Sessions) == 0 || parsed.Sessions[0].Usage == nil {
+		return nil, nil, fmt.Errorf("no usage for session")
+	}
+	toInt := func(v *float64) *int {
+		if v == nil {
+			return nil
+		}
+		n := int(*v)
+		return &n
+	}
+	u := parsed.Sessions[0].Usage
+	return toInt(u.CacheRead), toInt(u.CacheWrite), nil
 }
 
 // countActiveSubagents extracts, from a sessions.list response, how many
@@ -2662,6 +2851,14 @@ func (gs *gatewaySession) probeSession(ctx context.Context, key string) error {
 // depends on this upstream compatibility string, so keep the coupling explicit.
 const providerRequestFormatErrorFragment = "provider rejected the request schema or tool payload"
 
+// providerRefusalErrorFragment is OpenClaw's user-facing text for an Anthropic
+// safety refusal of this category: "The provider refused this request
+// (category: reasoning_extraction). Revise the request and try again." The
+// refusal is deterministic for the session's transcript: every later turn in
+// that session is refused too, including a human "try again". In production
+// (Faster, Nov 2026) only a fresh session (/new plus a re-brief) recovered.
+const providerRefusalErrorFragment = "provider refused this request (category: reasoning_extraction)"
+
 const (
 	sessionRotatedErrorSuffix   = "OpenClaw session reset so the next message can continue"
 	sessionPreservedErrorSuffix = "OpenClaw session preserved; the turn was aborted but its history is intact"
@@ -2714,20 +2911,52 @@ func isProviderRequestFormatError(err error) bool {
 	return strings.Contains(msg, providerRequestFormatErrorFragment)
 }
 
+func isProviderRefusalError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), providerRefusalErrorFragment)
+}
+
 // isRecoverableSessionLifecycleError identifies failures that can leave an
 // accepted OpenClaw turn stuck in the persistent session. Unlike a rejected
 // sessions.send request, these turns must not be replayed because they may
 // already have performed tool side effects. Timeouts and lock conflicts probe
-// and re-attach intact history; provider-rejected transcripts must be replaced.
+// and re-attach intact history; provider-rejected or provider-refused
+// transcripts must be replaced. A refusal is recovered the same way even when
+// sessions.send itself reports it: the poisoned transcript refuses every
+// retry, and rotating through the session_rotated edge re-briefs the fresh
+// session with task context instead of replaying a bare message into it.
 func isRecoverableSessionLifecycleError(err error) bool {
 	if err == nil {
 		return false
+	}
+	if isProviderRefusalError(err) {
+		return true
 	}
 	var sendErr *sessionSendRequestError
 	if errors.As(err, &sendErr) {
 		return false
 	}
 	return errors.Is(err, context.DeadlineExceeded) || isProviderRequestFormatError(err) || isSessionFileLockConflictError(err)
+}
+
+// sessionRotationReason names why a recoverable lifecycle error replaced the
+// session. A refusal wins over every other cause: only the provider_refusal
+// re-brief omits the earlier agent output that would poison the new session.
+func sessionRotationReason(err error) string {
+	switch {
+	case isProviderRefusalError(err):
+		return types.SessionLossReasonProviderRefusal
+	case isSessionFileLockConflictError(err):
+		return types.SessionLossReasonLockConflict
+	case errors.Is(err, context.DeadlineExceeded):
+		return types.SessionLossReasonTurnTimeout
+	case isProviderRequestFormatError(err):
+		return types.SessionLossReasonProviderError
+	default:
+		return types.SessionLossReasonUnknown
+	}
 }
 
 // isSessionFileLockConflictError detects OpenClaw 2026.7.x's "session file
@@ -2804,6 +3033,11 @@ var sessionLockConflictRetryDelays = []time.Duration{500 * time.Millisecond, tim
 // recovery path. Tests can override it to land a concurrent rotation exactly
 // inside that otherwise-unhittable-by-timing window. A no-op in production.
 var sessionMismatchCheckHook = func() {}
+
+// beforeSessionSendHook is a test seam invoked after sendMessageOnce registers
+// the in-flight turn and before it writes sessions.send, so tests can land a
+// gateway reconnect inside that window. A no-op in production.
+var beforeSessionSendHook = func() {}
 
 // isSessionRotatedError reports whether SendMessage recovered from a session
 // lock conflict by rotating to a fresh session. In that case the original turn
@@ -2948,6 +3182,7 @@ func (gs *gatewaySession) SendMessage(ctx context.Context, message, messageID st
 	// Serialise: only one message in flight at a time
 	gs.sendMu.Lock()
 	defer gs.sendMu.Unlock()
+	defer gs.branches.trigger()
 	gs.infMu.Lock()
 	gs.turnMessageID = messageID
 	gs.infMu.Unlock()
@@ -3038,7 +3273,9 @@ func (gs *gatewaySession) SendMessage(ctx context.Context, message, messageID st
 			if abortErr != nil {
 				log.Printf("[session] failed to abort poisoned session before recovery: %v", abortErr)
 			}
-			if isSessionFileLockConflictError(err) || (errors.Is(err, context.DeadlineExceeded) && abortErr == nil) {
+			// A refused transcript is never worth preserving, even when the
+			// error also carries a deadline or lock conflict.
+			if !isProviderRefusalError(err) && (isSessionFileLockConflictError(err) || (errors.Is(err, context.DeadlineExceeded) && abortErr == nil)) {
 				origKey := turnKey
 				reason := types.SessionLossReasonLockConflict
 				if errors.Is(err, context.DeadlineExceeded) {
@@ -3082,15 +3319,7 @@ func (gs *gatewaySession) SendMessage(ctx context.Context, message, messageID st
 			if resetErr != nil {
 				return reply, fmt.Errorf("%w; session recovery failed: %v", err, resetErr)
 			}
-			reason := types.SessionLossReasonUnknown
-			if isSessionFileLockConflictError(err) {
-				reason = types.SessionLossReasonLockConflict
-			} else if errors.Is(err, context.DeadlineExceeded) {
-				reason = types.SessionLossReasonTurnTimeout
-			} else if isProviderRequestFormatError(err) {
-				reason = types.SessionLossReasonProviderError
-			}
-			return reply, &sessionRotatedError{err: err, reason: reason, previousKey: turnKey}
+			return reply, &sessionRotatedError{err: err, reason: sessionRotationReason(err), previousKey: turnKey}
 		}
 		// Same-session retries exhausted: rotate as a last resort and surface
 		// the reset error instead of silently replaying, so the hub injects a
@@ -3130,7 +3359,11 @@ func (gs *gatewaySession) SendMessage(ctx context.Context, message, messageID st
 }
 
 func (gs *gatewaySession) sendMessageOnce(ctx context.Context, turnKey, message string, onChunk func(string), onActivity func(agentActivity)) (string, error) {
+	// Bind the turn to one connection: a disconnect of an older connection
+	// must not fail a turn that a newer one went on to accept.
+	conn := gs.currentConn()
 	inf := &inFlightState{
+		conn:         conn,
 		onChunk:      onChunk,
 		onActivity:   onActivity,
 		slashCommand: strings.HasPrefix(strings.TrimSpace(message), "/"),
@@ -3145,8 +3378,10 @@ func (gs *gatewaySession) sendMessageOnce(ctx context.Context, turnKey, message 
 		gs.infMu.Unlock()
 	}()
 
+	beforeSessionSendHook()
+
 	// Send the message
-	_, err := gs.sendReq(ctx, "sessions.send", map[string]string{
+	_, err := gs.sendReqVia(ctx, conn, "sessions.send", map[string]string{
 		"key":     turnKey,
 		"message": message,
 	})
@@ -3168,6 +3403,9 @@ func (gs *gatewaySession) sendMessageOnce(ctx context.Context, turnKey, message 
 		case result := <-inf.done:
 			if result.err != nil {
 				return "", result.err
+			}
+			if result.undeliverable != "" && deliverableTurnRequired(ctx) {
+				return "", errors.New(result.undeliverable)
 			}
 			// Refresh context usage after each turn (best-effort)
 			go gs.refreshContextUsage(context.Background())
@@ -3292,9 +3530,7 @@ NIX_INIT_MODE="none"
 if command -v systemctl &>/dev/null && systemctl is-system-running --quiet 2>/dev/null; then
   NIX_INIT_MODE="systemd"
 fi
-curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix | \
-  sh -s -- install linux --no-confirm --init "$NIX_INIT_MODE" >> /tmp/nix-install.log 2>&1
-`
+` + cliversion.NixInstallerScript
 		err := runShell(script)
 		if err != nil {
 			log.Printf("[bootstrap] Nix install failed: %v", err)
@@ -3336,7 +3572,7 @@ fi
 sudo apt-get update -qq
 sudo apt-get install -y --fix-broken ca-certificates curl gnupg
 sudo install -m 0755 -d /etc/apt/keyrings
-curl -fsSL "$DOCKER_GPG" | sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/docker.gpg
+` + cliversion.VerifiedAPTKeyScript("$DOCKER_GPG", "/etc/apt/keyrings/docker.gpg", cliversion.DockerKeyFingerprint, "sudo ") + `
 sudo chmod a+r /etc/apt/keyrings/docker.gpg
 # Add the repository to Apt sources
 echo "$DOCKER_REPO" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
@@ -3429,7 +3665,11 @@ func setupFlakeEnvironmentSync(nixDone <-chan error) error {
 	hasFlakeLock := false
 	if _, err := os.Stat(flakeLockPath); err == nil {
 		hasFlakeLock = true
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("failed to stat flake.lock: %w", err)
 	}
+
+	flakeFlags := workspaceFlakeFlags(hasFlakeLock)
 
 	// Create a dedicated flake directory
 	flakeDir := filepath.Join(home, ".elasticclaw", "flake")
@@ -3448,11 +3688,14 @@ func setupFlakeEnvironmentSync(nixDone <-chan error) error {
 
 	if hasFlakeLock {
 		flakeLockData, err := os.ReadFile(flakeLockPath)
-		if err == nil {
-			if err := os.WriteFile(filepath.Join(flakeDir, "flake.lock"), flakeLockData, 0644); err != nil {
-				return fmt.Errorf("failed to write flake.lock: %w", err)
-			}
+		if err != nil {
+			return fmt.Errorf("failed to read flake.lock: %w", err)
 		}
+		if err := os.WriteFile(filepath.Join(flakeDir, "flake.lock"), flakeLockData, 0644); err != nil {
+			return fmt.Errorf("failed to write flake.lock: %w", err)
+		}
+	} else if err := os.Remove(filepath.Join(flakeDir, "flake.lock")); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to remove stale flake.lock: %w", err)
 	}
 
 	// Create the provider-neutral flake-run wrapper that enters devShells.default.
@@ -3467,8 +3710,8 @@ set -euo pipefail
 export PATH="/nix/var/nix/profiles/default/bin:$PATH"
 . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true
 cd %q
-exec nix develop --accept-flake-config -c bash -c 'export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"; exec "$@"' bash "$@"
-`, flakeDir)
+exec nix develop %s -c bash -c 'export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin"; exec "$@"' bash "$@"
+`, flakeDir, flakeFlags)
 	wrapperPath := filepath.Join(home, ".elasticclaw", "flake-run")
 	if err := os.WriteFile(wrapperPath, []byte(wrapperScript), 0755); err != nil {
 		return fmt.Errorf("failed to write flake wrapper: %w", err)
@@ -3478,11 +3721,22 @@ exec nix develop --accept-flake-config -c bash -c 'export PATH="$PATH:/usr/local
 	// environment from the pinned flake.lock and fails fast on bad flakes.
 	log.Printf("[bootstrap] pre-evaluating workspace devShell via flake-run...")
 	if err := runShell(`~/.elasticclaw/flake-run true`); err != nil {
-		return fmt.Errorf("workspace flake devShell evaluation failed (try 'nix develop --accept-flake-config' locally to debug): %w", err)
+		return fmt.Errorf("workspace flake devShell evaluation failed (try 'nix develop' locally to debug): %w", err)
 	}
 
 	log.Printf("[bootstrap] flake environment ready at %s (devShell pre-evaluated)", flakeDir)
 	return nil
+}
+
+// workspaceFlakeFlags keeps locked inputs as recorded without rewriting
+// flake.lock. A lock that is stale against flake.nix still evaluates (Nix
+// resolves the missing inputs in memory and warns) instead of failing bootstrap.
+func workspaceFlakeFlags(hasLock bool) string {
+	if hasLock {
+		return "--no-write-lock-file"
+	}
+	log.Printf("[supply-chain] WARNING workspace flake.lock is missing; flake inputs are unpinned")
+	return ""
 }
 
 // startGatewayWithFlake starts the gateway, optionally inside the flake environment.
@@ -3533,22 +3787,21 @@ func startGatewayWithFlake(useFlake bool) (*exec.Cmd, error) {
 	return cmd, nil
 }
 
-// nodeCompatibleExpr mirrors OpenClaw 2026.9.x's engines clause
-// ">=24.16.0 <25 || >=26.1.0" — Node 24 from 24.16, anything 26.1 or newer
-// (the clause is unbounded above 26.1, so Node 27+ is supported), and never
-// 25.x or early 24.x. One expression shared by the bootstrap script and its
-// test so the two cannot drift.
-const nodeCompatibleExpr = "(major === 24 && minor >= 16) || major > 26 || (major === 26 && minor >= 1)"
-
 // installNodeGit installs Node.js 24 and git via apt.
 func installNodeGit() error {
 	log.Printf("[bootstrap] installing Node.js 24 + git...")
-	// The OpenClaw npm preinstall aborts the install on anything else.
-	script := fmt.Sprintf(`
+	return runShell(nodeGitInstallScript)
+}
+
+// nodeGitInstallScript fails unless the node left on PATH satisfies
+// cliversion.NodeCompatibleRange: OpenClaw's npm preinstall aborts outside its
+// engines range, and older patches carry CVE-2026-111497. apt can succeed
+// without upgrading, and another node can shadow the apt one, so the result is
+// checked again after the install.
+var nodeGitInstallScript = fmt.Sprintf(`
 set -euo pipefail
 node_compatible() {
-  command -v node >/dev/null 2>&1 &&
-    node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit(%s ? 0 : 1)'
+  command -v node >/dev/null 2>&1 && %s
 }
 if command -v git >/dev/null 2>&1 && command -v npm >/dev/null 2>&1 && node_compatible; then
   echo "Node: $(node --version)"
@@ -3562,19 +3815,20 @@ sudo apt-get install -y --fix-broken curl ca-certificates git gnupg
 if ! command -v npm >/dev/null 2>&1 || ! node_compatible; then
   if [ ! -f /etc/apt/sources.list.d/nodesource.sources ] && [ ! -f /etc/apt/sources.list.d/nodesource.list ]; then
     sudo mkdir -p /etc/apt/keyrings
-    curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | \
-      sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/nodesource.gpg
+    %s
     echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" | \
       sudo tee /etc/apt/sources.list.d/nodesource.list > /dev/null
   fi
   sudo apt-get update -qq
   sudo apt-get install -y --fix-broken nodejs
 fi
+if ! node_compatible; then
+  echo "Node $(node --version 2>/dev/null || echo 'not found') does not satisfy %s (CVE-2026-111497)" >&2
+  exit 1
+fi
 echo "Node: $(node --version)"
 echo "Git: $(git --version)"
-`, nodeCompatibleExpr)
-	return runShell(script)
-}
+`, cliversion.NodeCompatibleCheck, cliversion.VerifiedAPTKeyScript("https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key", "/etc/apt/keyrings/nodesource.gpg", cliversion.NodeSourceKeyFingerprint, "sudo "), cliversion.NodeCompatibleRange)
 
 const openClawVersion = cliversion.OpenClawVersion
 const codexPluginVersion = cliversion.CodexPluginVersion
@@ -3596,10 +3850,8 @@ func ensureUserNPMBinOnPath() (string, error) {
 	prefix := filepath.Join(home, ".local")
 	binDir := filepath.Join(prefix, "bin")
 	pathEntries := filepath.SplitList(os.Getenv("PATH"))
-	for _, entry := range pathEntries {
-		if entry == binDir {
-			return prefix, nil
-		}
+	if len(pathEntries) > 0 && pathEntries[0] == binDir {
+		return prefix, nil
 	}
 	pathEntries = append([]string{binDir}, pathEntries...)
 	if err := os.Setenv("PATH", strings.Join(pathEntries, string(os.PathListSeparator))); err != nil {
@@ -3613,12 +3865,6 @@ func installUserNPMPackage(spec string, opts ...string) error {
 	if err != nil {
 		return err
 	}
-	// Base flags. OpenClaw installs must NOT pass --ignore-scripts: since
-	// 2026.9.x the package ships a lifecycle-pending marker that its pre/post
-	// install scripts clear, and the launcher refuses to run ("package
-	// lifecycle is incomplete") when it cannot write the lifecycle lock inside
-	// the install dir — which is exactly what happens for an unprivileged
-	// runtime user after a scripts-disabled install.
 	flags := ""
 	if len(opts) > 0 {
 		flags = " " + strings.Join(opts, " ")
@@ -3631,29 +3877,111 @@ func installUserNPMPackage(spec string, opts ...string) error {
 	))
 }
 
-// installOpenClaw installs the pinned OpenClaw CLI via npm.
+// installedOpenClawVersion reads the package behind the executable on PATH.
+func installedOpenClawVersion() (string, error) {
+	_, version, err := installedOpenClawPackage()
+	return version, err
+}
+
+// installedOpenClawPackage returns the package directory and version behind
+// the openclaw executable on PATH.
+func installedOpenClawPackage() (string, string, error) {
+	binary, err := exec.LookPath("openclaw")
+	if err != nil {
+		return "", "", err
+	}
+	binary, err = filepath.EvalSymlinks(binary)
+	if err != nil {
+		return "", "", err
+	}
+	for dir := filepath.Dir(binary); ; dir = filepath.Dir(dir) {
+		data, err := os.ReadFile(filepath.Join(dir, "package.json"))
+		if err == nil {
+			var pkg struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			}
+			if err := json.Unmarshal(data, &pkg); err != nil {
+				return "", "", err
+			}
+			if pkg.Name == "openclaw" {
+				return dir, pkg.Version, nil
+			}
+		}
+		if filepath.Dir(dir) == dir {
+			return "", "", fmt.Errorf("openclaw package.json not found")
+		}
+	}
+}
+
+// openClawInstalledFromLock reports whether the runtime holding pkgDir
+// (<runtime>/node_modules/openclaw) finished `npm ci` from the embedded lock.
+func openClawInstalledFromLock(pkgDir string) bool {
+	runtimeDir := filepath.Dir(filepath.Dir(pkgDir))
+	marker, err := os.ReadFile(filepath.Join(runtimeDir, cliversion.OpenClawInstallMarker))
+	if err != nil || strings.TrimSpace(string(marker)) != cliversion.OpenClawLockSHA256() {
+		return false
+	}
+	lock, err := os.ReadFile(filepath.Join(runtimeDir, "package-lock.json"))
+	return err == nil && bytes.Equal(lock, cliversion.OpenClawPackageLock)
+}
+
+// installOpenClaw installs the pinned OpenClaw CLI from the embedded lockfile.
 func installOpenClaw() error {
-	if _, err := ensureUserNPMBinOnPath(); err != nil {
+	prefix, err := ensureUserNPMBinOnPath()
+	if err != nil {
 		return err
 	}
-	if out, err := exec.Command("openclaw", "--version").CombinedOutput(); err == nil {
-		version := strings.TrimSpace(string(out))
-		if strings.Contains(version, openClawVersion) {
+	if pkgDir, version, err := installedOpenClawPackage(); err == nil {
+		if version == openClawVersion && openClawInstalledFromLock(pkgDir) {
 			log.Printf("[bootstrap] OpenClaw already installed: %s", version)
 			return nil
 		}
-		log.Printf("[bootstrap] OpenClaw version %s found, installing pinned %s", version, openClawVersion)
+		log.Printf("[bootstrap] OpenClaw %s at %s is not a complete locked install, installing pinned %s", version, pkgDir, openClawVersion)
 	}
 	log.Printf("[bootstrap] installing openclaw@%s...", openClawVersion)
-	if err := installUserNPMPackage("openclaw@" + openClawVersion); err != nil {
-		return fmt.Errorf("npm install openclaw: %w", err)
+	runtimeDir := filepath.Join(prefix, "lib", "openclaw-runtime")
+	if err := os.MkdirAll(runtimeDir, 0755); err != nil {
+		return fmt.Errorf("prepare openclaw runtime: %w", err)
 	}
-	out, err := exec.Command("openclaw", "--version").CombinedOutput()
+	markerPath := filepath.Join(runtimeDir, cliversion.OpenClawInstallMarker)
+	if err := os.Remove(markerPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove openclaw install marker: %w", err)
+	}
+	for name, data := range map[string][]byte{
+		"package.json":      cliversion.OpenClawPackageJSON,
+		"package-lock.json": cliversion.OpenClawPackageLock,
+	} {
+		if err := os.WriteFile(filepath.Join(runtimeDir, name), data, 0644); err != nil {
+			return fmt.Errorf("write openclaw %s: %w", name, err)
+		}
+	}
+	// No --ignore-scripts: npm 11 runs the lifecycle scripts, while npm 12
+	// blocks them unless allowScripts covers them. The install works either
+	// way: the scripts only prune stale dist files on upgrades and build native
+	// addons that already ship prebuilds.
+	if err := runShell("cd " + shellQuote(runtimeDir) + " && npm ci --no-audit --no-fund"); err != nil {
+		return fmt.Errorf("npm ci openclaw: %w", err)
+	}
+	if err := os.WriteFile(markerPath, []byte(cliversion.OpenClawLockSHA256()+"\n"), 0644); err != nil {
+		return fmt.Errorf("write openclaw install marker: %w", err)
+	}
+	binDir := filepath.Join(prefix, "bin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		return fmt.Errorf("prepare openclaw bin: %w", err)
+	}
+	binPath := filepath.Join(binDir, "openclaw")
+	if err := os.Remove(binPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove old openclaw bin: %w", err)
+	}
+	if err := os.Symlink(filepath.Join(runtimeDir, "node_modules", ".bin", "openclaw"), binPath); err != nil {
+		return fmt.Errorf("link openclaw bin: %w", err)
+	}
+	version, err := installedOpenClawVersion()
 	if err != nil {
-		return fmt.Errorf("verify openclaw install: %w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("verify openclaw install: %w", err)
 	}
-	version := strings.TrimSpace(string(out))
-	if !strings.Contains(version, openClawVersion) {
+	if version != openClawVersion {
 		return fmt.Errorf("verify openclaw install: got %q, want version %s", version, openClawVersion)
 	}
 	log.Printf("[bootstrap] OpenClaw: %s", version)
@@ -3831,34 +4159,139 @@ func installSelectedCodingModelCLI() error {
 	model := envOr("OPENCLAW_DEFAULT_MODEL", "")
 	switch cliCodingProviderForModel(model) {
 	case "codex":
-		return installNPMCLI("@openai/codex", cliversion.FromEnv("ELASTICCLAW_CODEX_CLI_VERSION", codexCLIVersion), "codex")
+		return installNPMCLI("@openai/codex", codexCLIVersion, "codex")
 	case "grok":
-		return installNPMCLI("@xai-official/grok", cliversion.FromEnv("ELASTICCLAW_GROK_CLI_VERSION", grokCLIVersion), "grok")
+		return installNPMCLI("@xai-official/grok", grokCLIVersion, "grok")
 	default:
 		return nil
 	}
+}
+
+// codexPluginInfo is what OpenClaw reports for the installed codex plugin.
+// Only origin "global" (a registry install) may register the Codex agent
+// harness and the reserved /codex command.
+type codexPluginInfo struct {
+	Version string `json:"version"`
+	Origin  string `json:"origin"`
+	RootDir string `json:"rootDir"`
+}
+
+func installedCodexPlugin() (codexPluginInfo, error) {
+	out, err := exec.Command("openclaw", "plugins", "info", "codex", "--json").Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return codexPluginInfo{}, fmt.Errorf("openclaw plugins info codex: %w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return codexPluginInfo{}, fmt.Errorf("openclaw plugins info codex: %w", err)
+	}
+	var info struct {
+		codexPluginInfo
+		Plugin codexPluginInfo `json:"plugin"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil {
+		return codexPluginInfo{}, err
+	}
+	// Current OpenClaw nests the record under "plugin"; older output is flat.
+	if info.Plugin.Version != "" {
+		return info.Plugin, nil
+	}
+	return info.codexPluginInfo, nil
+}
+
+// verifyCodexPluginDeps checks the managed npm root OpenClaw installed the
+// plugin into against the embedded lock: every locked package must be in the
+// root's package-lock.json with the same version and integrity, and installed
+// at that version. Optional packages for other platforms may be absent.
+func verifyCodexPluginDeps(pluginRootDir string) error {
+	const pluginSuffix = "/node_modules/@openclaw/codex"
+	rootDir := filepath.ToSlash(filepath.Clean(pluginRootDir))
+	if !strings.HasSuffix(rootDir, pluginSuffix) {
+		return fmt.Errorf("Codex plugin root %q is not inside an npm root", pluginRootDir)
+	}
+	root := filepath.FromSlash(strings.TrimSuffix(rootDir, pluginSuffix))
+	type lockEntry struct {
+		Version   string `json:"version"`
+		Integrity string `json:"integrity"`
+		Optional  bool   `json:"optional"`
+	}
+	type lockFile struct {
+		Packages map[string]lockEntry `json:"packages"`
+	}
+	var want, got lockFile
+	if err := json.Unmarshal(cliversion.CodexPluginPackageLock, &want); err != nil {
+		return fmt.Errorf("parse embedded Codex plugin lock: %w", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "package-lock.json"))
+	if err != nil {
+		return fmt.Errorf("read Codex plugin lock: %w", err)
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		return fmt.Errorf("parse Codex plugin lock %s: %w", filepath.Join(root, "package-lock.json"), err)
+	}
+	names := make([]string, 0, len(want.Packages))
+	for name := range want.Packages {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		w := want.Packages[name]
+		g, ok := got.Packages[name]
+		if !ok {
+			return fmt.Errorf("Codex plugin dependency %s missing from %s", name, root)
+		}
+		if g.Version != w.Version || g.Integrity != w.Integrity {
+			return fmt.Errorf("Codex plugin dependency %s locked as %s (%s), want %s (%s)", name, g.Version, g.Integrity, w.Version, w.Integrity)
+		}
+		manifest, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(name), "package.json"))
+		if os.IsNotExist(err) && w.Optional {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("Codex plugin dependency %s not installed: %w", name, err)
+		}
+		var installed struct {
+			Version string `json:"version"`
+		}
+		if err := json.Unmarshal(manifest, &installed); err != nil || installed.Version != w.Version {
+			return fmt.Errorf("Codex plugin dependency %s installed as %q, want %s", name, installed.Version, w.Version)
+		}
+	}
+	return nil
 }
 
 func installSelectedModelPlugin() error {
 	if strings.TrimSpace(os.Getenv("ELASTICCLAW_LLM_PROVIDER")) != "codex" {
 		return nil
 	}
-	if err := exec.Command("openclaw", "plugins", "info", "codex", "--json").Run(); err == nil {
-		log.Printf("[bootstrap] Codex plugin already installed")
-		return nil
-	}
-	version := cliversion.FromEnv("ELASTICCLAW_CODEX_PLUGIN_VERSION", codexPluginVersion)
+	version := codexPluginVersion
 	if strings.TrimSpace(version) == "" {
 		return fmt.Errorf("empty version for @openclaw/codex")
 	}
+	if info, err := installedCodexPlugin(); err == nil && info.Version == version && info.Origin == "global" {
+		if err := verifyCodexPluginDeps(info.RootDir); err != nil {
+			return fmt.Errorf("verify installed Codex plugin: %w", err)
+		}
+		log.Printf("[bootstrap] Codex plugin already installed: %s", version)
+		return nil
+	}
 	spec := "npm:@openclaw/codex@" + version
 	log.Printf("[bootstrap] installing %s...", spec)
-	out, err := exec.Command("openclaw", "plugins", "install", spec).CombinedOutput()
-	if err != nil {
+	// --force replaces an installed plugin of another version.
+	if out, err := exec.Command("openclaw", "plugins", "install", spec, "--pin", "--force").CombinedOutput(); err != nil {
 		return fmt.Errorf("install %s: %w: %s", spec, err, strings.TrimSpace(string(out)))
 	}
-	if out, err := exec.Command("openclaw", "plugins", "info", "codex", "--json").CombinedOutput(); err != nil {
-		return fmt.Errorf("verify Codex plugin install: %w: %s", err, strings.TrimSpace(string(out)))
+	info, err := installedCodexPlugin()
+	if err != nil {
+		return fmt.Errorf("verify Codex plugin install: %w", err)
+	}
+	if info.Version != version || info.Origin != "global" {
+		return fmt.Errorf("verify Codex plugin install: got version %q origin %q, want %s from the registry (origin global)", info.Version, info.Origin, version)
+	}
+	if err := verifyCodexPluginDeps(info.RootDir); err != nil {
+		return fmt.Errorf("verify Codex plugin install: %w", err)
 	}
 	log.Printf("[bootstrap] Codex plugin: %s", version)
 	return nil
@@ -4801,6 +5234,9 @@ func runBootstrap() error {
 	if err := cloneConfiguredGitHubRepos(); err != nil {
 		return fmt.Errorf("cloneConfiguredGitHubRepos: %w", err)
 	}
+	if err := restoreStagedCheckpoint(); err != nil {
+		return fmt.Errorf("restoreStagedCheckpoint: %w", err)
+	}
 
 	if err := syncOpenClawAPIKeyAuth(); err != nil {
 		return err
@@ -4870,7 +5306,7 @@ func runBootstrap() error {
 // ─── Local HTTP proxy ───────────────────────────────────────────────────────
 // The bridge listens on 127.0.0.1:18790 and forwards requests to the hub
 // via the existing WS connection. This allows tools inside the sandbox
-// (e.g. git credential helper) to reach hub APIs without a public hub URL.
+// to reach explicitly allowed hub APIs without a public hub URL.
 
 type httpProxyReq struct {
 	ReqID  string            `json:"req_id"`
@@ -4902,7 +5338,7 @@ func newHTTPProxy(send func(hubMsg) error) *httpProxy {
 }
 
 func (p *httpProxy) deliver(res httpProxyRes) {
-	log.Printf("[bridge-proxy] deliver req_id=%s status=%d body_len=%d", res.ReqID, res.Status, len(res.Body))
+	log.Printf("[bridge-proxy] deliver status=%d", res.Status)
 	p.mu.Lock()
 	ch, ok := p.pending[res.ReqID]
 	if ok {
@@ -4912,7 +5348,7 @@ func (p *httpProxy) deliver(res httpProxyRes) {
 	if ok {
 		ch <- res
 	} else {
-		log.Printf("[bridge-proxy] deliver dropped req_id=%s (no pending waiter)", res.ReqID)
+		log.Printf("[bridge-proxy] deliver dropped status=%d (no pending waiter)", res.Status)
 	}
 }
 
@@ -4923,7 +5359,7 @@ func (p *httpProxy) ready() bool {
 }
 
 func (p *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	log.Printf("[bridge-proxy] incoming %s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery)
+	log.Printf("[bridge-proxy] incoming method=%q path=%q", r.Method, r.URL.Path)
 	// Wait up to 30s for the bridge to connect to the hub
 	for i := 0; i < 30; i++ {
 		if p.ready() {
@@ -4932,7 +5368,7 @@ func (p *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(1 * time.Second)
 	}
 	if !p.ready() {
-		log.Printf("[bridge-proxy] not ready for %s %s", r.Method, r.URL.Path)
+		log.Printf("[bridge-proxy] not ready method=%q path=%q status=%d", r.Method, r.URL.Path, http.StatusServiceUnavailable)
 		http.Error(w, "bridge not connected to hub", http.StatusServiceUnavailable)
 		return
 	}
@@ -4965,13 +5401,13 @@ func (p *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sendFn := p.send
 	p.mu.Unlock()
 	if sendFn == nil {
-		log.Printf("[bridge-proxy] sendFn nil req_id=%s", reqID)
+		log.Printf("[bridge-proxy] sendFn nil method=%q path=%q status=%d", req.Method, req.Path, http.StatusServiceUnavailable)
 		http.Error(w, "bridge not connected", http.StatusServiceUnavailable)
 		return
 	}
-	log.Printf("[bridge-proxy] forwarding req_id=%s method=%s path=%s query=%s headers=%v body_len=%d", reqID, req.Method, req.Path, req.Query, req.Header, len(req.Body))
+	log.Printf("[bridge-proxy] forwarding method=%q path=%q", req.Method, req.Path)
 	if err := sendFn(hubMsg{Type: "http_proxy_req", Payload: mustJSON(req)}); err != nil {
-		log.Printf("[bridge-proxy] send error req_id=%s err=%v", reqID, err)
+		log.Printf("[bridge-proxy] send error method=%q path=%q status=%d", req.Method, req.Path, http.StatusBadGateway)
 		p.mu.Lock()
 		delete(p.pending, reqID)
 		p.mu.Unlock()
@@ -4981,11 +5417,11 @@ func (p *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	select {
 	case res := <-ch:
-		log.Printf("[bridge-proxy] response req_id=%s status=%d body_len=%d", reqID, res.Status, len(res.Body))
+		log.Printf("[bridge-proxy] response method=%q path=%q status=%d", req.Method, req.Path, res.Status)
 		w.WriteHeader(res.Status)
 		_, _ = w.Write([]byte(res.Body))
 	case <-time.After(10 * time.Second):
-		log.Printf("[bridge-proxy] timeout req_id=%s path=%s", reqID, req.Path)
+		log.Printf("[bridge-proxy] timeout method=%q path=%q status=%d", req.Method, req.Path, http.StatusGatewayTimeout)
 		p.mu.Lock()
 		delete(p.pending, reqID)
 		p.mu.Unlock()
@@ -4997,36 +5433,39 @@ func printVersion() {
 	fmt.Printf("claw-bridge %s (commit: %s, built: %s)\n", Version, Commit, BuildDate)
 }
 
+// daemonLockPath is a fixed literal: TMPDIR and HOME vary across exec shells
+// in a sandbox, and a derived path would let a second daemon start.
+const daemonLockPath = "/tmp/elasticclaw-claw-bridge.lock"
+
 func main() {
-	// Retain restart history when an external supervisor relaunches this bridge.
-	gatewayRestartBase = gatewayRestartBaseFromEnv()
-
-	// Handle version requests very early, before any env var requirements.
-	// Supports: claw-bridge version, claw-bridge --version, claw-bridge -v
-	if len(os.Args) > 1 {
-		arg := os.Args[1]
-		if arg == "version" || arg == "--version" || arg == "-v" {
-			printVersion()
-			os.Exit(0)
-		}
-	}
-
-	// Subcommand dispatch: linear CLI embedded in the bridge binary.
-	if len(os.Args) > 1 && os.Args[1] == "linear" {
+	command, bootstrapFlag := classifyBridgeArgs(os.Args[1:])
+	switch command {
+	case "help":
+		printBridgeUsage(os.Stdout)
+		return
+	case "invalid":
+		printBridgeUsage(os.Stderr)
+		os.Exit(2)
+	case "version":
+		printVersion()
+		return
+	case "linear":
 		os.Exit(runLinearCLI(os.Args[2:]))
-	}
-	if len(os.Args) > 1 && os.Args[1] == "control" {
+	case "control":
 		os.Exit(runControlCLI(os.Args[2:]))
 	}
 
-	// Bootstrap mode: run all VM setup steps before entering the bridge loop.
-	// Activated by --bootstrap flag or ELASTICCLAW_BOOTSTRAP=1 env var.
-	bootstrapMode := os.Getenv("ELASTICCLAW_BOOTSTRAP") == "1"
-	for _, arg := range os.Args[1:] {
-		if arg == "--bootstrap" {
-			bootstrapMode = true
-		}
+	lock, err := acquireDaemonLock(daemonLockPath)
+	if err != nil {
+		log.Fatal(err)
 	}
+	if lock != nil {
+		defer lock.Close()
+	}
+
+	// Retain restart history when an external supervisor relaunches this bridge.
+	gatewayRestartBase = gatewayRestartBaseFromEnv()
+	bootstrapMode := bootstrapFlag || os.Getenv("ELASTICCLAW_BOOTSTRAP") == "1"
 	if bootstrapMode {
 		if err := runBootstrap(); err != nil {
 			log.Fatalf("[bootstrap] fatal: %v", err)
@@ -5087,6 +5526,12 @@ func main() {
 	} else {
 		defer controlStore.close()
 		control = newControlSupervisor(ctx, controlWSURL, clawID, token, bridgeRegistration(true), controlStore)
+		// Deferred after the store's close so tasks stop writing to it first.
+		defer func() {
+			if !control.close(controlShutdownGrace) {
+				log.Printf("[control-v2] tasks still running after %s; closing store anyway", controlShutdownGrace)
+			}
+		}()
 		controlHandler = control
 	}
 	protocolRegistration := bridgeRegistration(control != nil)
@@ -5129,6 +5574,7 @@ func main() {
 		break
 	}
 	log.Printf("[bridge] gateway session ready: %s", gwSession.getSessionKey())
+	gwSession.branches = newBranchReporter(ctx, hubURL, clawID, token)
 	setActiveGatewaySession(gwSession)
 	if control != nil {
 		control.setGatewaySession(gwSession)
@@ -5369,6 +5815,12 @@ func runHubLoop(ctx context.Context, wsURL, clawID, clawName, templateName, toke
 			lastPayload = payload
 		}
 	}()
+	if control != nil {
+		control.setActivitySink(writeActivity)
+		// Reconnects run sequentially, so clearing on exit never drops the
+		// next connection's sink; task activity is skipped while disconnected.
+		defer control.setActivitySink(nil)
+	}
 
 	// Replay any queued entries that accumulated while we were disconnected.
 	// Completed replies/notices are delivered directly; only unprocessed inputs
@@ -5380,7 +5832,9 @@ func runHubLoop(ctx context.Context, wsURL, clawID, clawName, templateName, toke
 		})
 	}
 	runTurn := func(messageID, content string) {
+		queue.activeTurns.Add(1)
 		go func(c string) {
+			defer queue.activeTurns.Add(-1)
 			agentCtx, agentCancel := context.WithTimeout(context.Background(), agentTurnTimeout)
 			defer agentCancel()
 			reply, agentErr := gwSession.SendMessage(agentCtx, c, messageID, func(chunk string) {
@@ -5467,6 +5921,7 @@ func runHubLoop(ctx context.Context, wsURL, clawID, clawName, templateName, toke
 		}, &subagentPollFailLogged)
 		log.Printf("[heartbeat] sending: gateway_healthy=%v gateway_ready=%v context_usage=%d%% restart_count=%d%s", health, gwSession.IsReady(), cu, restarts, subagentLog)
 		heartbeatPayload := map[string]interface{}{"gateway_healthy": health, "gateway_ready": gwSession.IsReady(), "context_usage": cu, "restart_count": restarts}
+		queue.addTurnHeartbeat(heartbeatPayload)
 		for k, v := range subagentFields {
 			heartbeatPayload[k] = v
 		}
@@ -5489,6 +5944,12 @@ func runHubLoop(ctx context.Context, wsURL, clawID, clawName, templateName, toke
 		if usage.modelProvider != "" {
 			heartbeatPayload["model_provider"] = usage.modelProvider
 		}
+		if usage.cacheReadTokens != nil {
+			heartbeatPayload["cache_read_tokens"] = usage.cacheReadTokens
+		}
+		if usage.cacheWriteTokens != nil {
+			heartbeatPayload["cache_write_tokens"] = usage.cacheWriteTokens
+		}
 		_ = writeHub(hubMsg{Type: "heartbeat", Payload: mustJSON(heartbeatPayload)})
 	})
 
@@ -5502,24 +5963,26 @@ func runHubLoop(ctx context.Context, wsURL, clawID, clawName, templateName, toke
 		log.Printf("recv type=%s", msg.Type)
 		switch msg.Type {
 		case "message":
-			go func(payload json.RawMessage) {
-				var m map[string]interface{}
-				if err := json.Unmarshal(payload, &m); err != nil {
-					log.Printf("payload unmarshal error: %v", err)
-					return
-				}
-				content, _ := m["content"].(string)
-				if content == "" {
-					return
-				}
-				id, _ := m["id"].(string)
-				if id == "" {
-					log.Printf("[bridge] warning: message without id, dedup disabled for it")
-				}
-				if deduper.seen(id) {
-					log.Printf("[bridge] skipping duplicate message id=%s", id)
-					return
-				}
+			var m map[string]interface{}
+			if err := json.Unmarshal(msg.Payload, &m); err != nil {
+				log.Printf("payload unmarshal error: %v", err)
+				continue
+			}
+			content, _ := m["content"].(string)
+			if content == "" {
+				continue
+			}
+			id, _ := m["id"].(string)
+			if id == "" {
+				log.Printf("[bridge] warning: message without id, dedup disabled for it")
+			}
+			if deduper.seen(id) {
+				log.Printf("[bridge] skipping duplicate message id=%s", id)
+				continue
+			}
+			queue.activeTurns.Add(1)
+			go func() {
+				defer queue.activeTurns.Add(-1)
 				if !gwSession.IsReady() {
 					log.Printf("[bridge] gateway not ready, queuing message for later")
 					queue.pushInput(id, content)
@@ -5557,7 +6020,7 @@ func runHubLoop(ctx context.Context, wsURL, clawID, clawName, templateName, toke
 					log.Printf("[bridge] hub write failed, queuing completed reply for redelivery: %v", writeErr)
 					queue.pushReply(reply)
 				}
-			}(msg.Payload)
+			}()
 
 		case "model_auth_credential":
 			var credential managedModelAuthCredential

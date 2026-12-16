@@ -228,6 +228,8 @@ func runGitHubIssuesWorkflowE2E(t *testing.T, sandboxProvider string) {
 		}
 		_ = hub.deleteWorkspace(cleanupCtx, workspaceName)
 	})
+	// Registered last so it runs first, while the sandbox still exists.
+	t.Cleanup(func() { collectDaytonaDiagnosticsOnFailure(t, env, hub, agentID) })
 
 	gh.cleanupGitHubE2EResources(ctx, t, workspaceName, env.RunID, labelName)
 	runCLI(ctx, t, root, env, "workspace", "push", workspaceName)
@@ -269,15 +271,13 @@ type e2eEnv struct {
 	GitHubAppURL        string
 	GitHubInstallation  string
 	GitHubAppPrivateKey string
-	LinearAPIKey        string
-	LinearTeamKey       string
-	LinearTriggerState  string
-	LinearInitialState  string
+	LinearAPIURL        string
 	JiraBaseURL         string
 	JiraUsername        string
 	JiraToken           string
 	JiraProjectKey      string
 	DaytonaAPIKey       string
+	DaytonaSnapshot     string
 	ReplicatedToken     string
 	ReplicatedAPIURL    string
 	ReplicatedType      string
@@ -315,10 +315,6 @@ func newE2EEnv(t *testing.T, runID, sandboxProvider string) e2eEnv {
 		GitHubAppURL:        os.Getenv("ELASTICCLAW_E2E_GITHUB_APP_URL"),
 		GitHubInstallation:  os.Getenv("ELASTICCLAW_E2E_GITHUB_APP_INSTALLATION"),
 		GitHubAppPrivateKey: os.Getenv("ELASTICCLAW_E2E_GITHUB_APP_PRIVATE_KEY"),
-		LinearAPIKey:        os.Getenv("ELASTICCLAW_E2E_LINEAR_API_KEY"),
-		LinearTeamKey:       os.Getenv("ELASTICCLAW_E2E_LINEAR_TEAM_KEY"),
-		LinearTriggerState:  envOrDefault("ELASTICCLAW_E2E_LINEAR_TRIGGER_STATE", "Todo"),
-		LinearInitialState:  os.Getenv("ELASTICCLAW_E2E_LINEAR_INITIAL_STATE"),
 		JiraBaseURL:         strings.TrimRight(os.Getenv("ELASTICCLAW_E2E_JIRA_BASE_URL"), "/"),
 		JiraUsername:        os.Getenv("ELASTICCLAW_E2E_JIRA_USERNAME"),
 		JiraToken:           os.Getenv("ELASTICCLAW_E2E_JIRA_TOKEN"),
@@ -338,6 +334,7 @@ func newE2EEnv(t *testing.T, runID, sandboxProvider string) e2eEnv {
 	switch sandboxProvider {
 	case "daytona":
 		env.DaytonaAPIKey = requiredEnv(t, "DAYTONA_API_KEY")
+		env.DaytonaSnapshot = os.Getenv("ELASTICCLAW_E2E_DAYTONA_SNAPSHOT")
 		env.ProviderPrefix = e2eProviderPrefix(daytonaPrefix, runID)
 	case "replicated":
 		env.ReplicatedToken = requiredEnv(t, "REPLICATED_API_TOKEN")
@@ -453,6 +450,9 @@ func startHub(ctx context.Context, t *testing.T, env e2eEnv) *hubProcess {
     type: daytona
     api_key: %q
 `, env.DaytonaAPIKey)
+		if env.DaytonaSnapshot != "" {
+			providerConfig += fmt.Sprintf("    default_snapshot: %q\n", env.DaytonaSnapshot)
+		}
 	case "replicated":
 		providerConfig = fmt.Sprintf(`  replicated:
     type: replicated
@@ -512,6 +512,7 @@ llm_keys:
 		"ELASTICCLAW_E2E_BRIDGE_BINARY="+env.BridgeBinary,
 		"ELASTICCLAW_E2E_BRIDGE_TOKEN="+env.BridgeToken,
 		"ELASTICCLAW_PROVIDER_NAME_PREFIX="+env.ProviderPrefix,
+		"ELASTICCLAW_E2E_LINEAR_API_URL="+env.LinearAPIURL,
 		"HOME="+dir,
 	)
 	cmd.Stdout = logFile

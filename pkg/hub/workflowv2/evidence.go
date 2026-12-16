@@ -52,6 +52,33 @@ type DeliveryPolicyResult struct {
 	ReviewStatus     string `json:"review_status"`
 	AllMerged        bool   `json:"all_merged"`
 	Satisfied        bool   `json:"satisfied"`
+	// PullRequests is the per-PR view behind the aggregates, in policy
+	// subject order. It is not part of the policy revision.
+	PullRequests []DeliveryPolicyPullRequest `json:"pull_requests,omitempty"`
+}
+
+// DeliveryPolicyPullRequest is one delivery subject's policy view. CIStatus
+// is empty when the workflow has no delivery CI policy.
+type DeliveryPolicyPullRequest struct {
+	ID         string `json:"id"`
+	Repository string `json:"repository"`
+	Number     int    `json:"number"`
+	URL        string `json:"url"`
+	State      string `json:"state"`
+	Draft      bool   `json:"draft"`
+	HeadSHA    string `json:"head_sha"`
+	CIStatus   string `json:"ci_status"`
+}
+
+// DeliveryPolicyObserver is told about every delivery policy evaluation the
+// store publishes, after the evaluation and whatever its publication did. It
+// must not fail the caller, so it has no error to return.
+type DeliveryPolicyObserver func(ctx context.Context, runID string, result DeliveryPolicyResult)
+
+// SetDeliveryPolicyObserver installs the observer evaluateAndPublishDeliveryPolicy
+// calls; nil removes it.
+func (s *Store) SetDeliveryPolicyObserver(observer DeliveryPolicyObserver) {
+	s.policyObserver = observer
 }
 
 // RecordEvidence accepts only adapter-owned evidence for the current verified
@@ -207,7 +234,7 @@ func (s *Store) recordEvidenceSet(ctx context.Context, scopes []EvidenceScope, i
 	var headGeneration int
 	if err := tx.QueryRowContext(ctx, `SELECT p.current_head_sha,COALESCE(MAX(h.generation),0)
 		FROM workflow_v2_delivery_prs p LEFT JOIN workflow_v2_delivery_heads h ON h.pr_id=p.id
-		WHERE p.id=? AND p.run_id=? AND p.active=1 GROUP BY p.id`, prID, runID).Scan(
+		WHERE p.id=? AND p.run_id=? AND p.active=1 AND p.registered_only=0 GROUP BY p.id`, prID, runID).Scan(
 		&currentHead, &headGeneration); err != nil {
 		return DeliveryPolicyResult{}, fmt.Errorf("load active delivery: %w", err)
 	}
@@ -266,10 +293,16 @@ func (s *Store) evaluateAndPublishDeliveryPolicy(ctx context.Context, runID, att
 		if err != nil {
 			return DeliveryPolicyResult{}, err
 		}
-		if err := s.publishEvidencePolicyEvents(ctx, runID, attemptID, domain, result, observed); err != nil {
-			if errors.Is(err, errDeliveryPolicyChanged) {
-				continue
-			}
+		err = s.publishEvidencePolicyEvents(ctx, runID, attemptID, domain, result, observed)
+		if errors.Is(err, errDeliveryPolicyChanged) {
+			continue
+		}
+		// The evaluation describes committed evidence, so the observer hears
+		// about it even when publishing the policy events failed.
+		if s.policyObserver != nil {
+			s.policyObserver(ctx, runID, result)
+		}
+		if err != nil {
 			return DeliveryPolicyResult{}, err
 		}
 		return result, nil
@@ -304,11 +337,14 @@ func (s *Store) publishEvidencePolicyEvents(ctx context.Context, runID, attemptI
 					Facts: map[string]interface{}{
 						"ci.policy": requirements.CIPolicy, "ci.status": status, "ci.policy_revision": result.Revision,
 					},
-					Provenance: typesv2.EvidenceProvenance{Producer: string(ProducerCI), ObservedAt: observed},
+					Provenance:  typesv2.EvidenceProvenance{Producer: string(ProducerCI), ObservedAt: observed},
+					observation: true,
 				})
 				if err != nil {
 					return err
 				}
+				// A deferred event is accepted too: fall through so delivery
+				// facts stay consistent with the CI facts while suspended.
 				if event.Disposition != typesv2.DispositionAccepted {
 					return fmt.Errorf("CI policy event was %s: %s", event.Disposition, event.Reason)
 				}
@@ -330,7 +366,8 @@ func (s *Store) publishEvidencePolicyEvents(ctx context.Context, runID, attemptI
 						"review.policy": requirements.ReviewPolicy, "review.status": status,
 						"review.policy_revision": result.Revision,
 					},
-					Provenance: typesv2.EvidenceProvenance{Producer: string(ProducerReview), ObservedAt: observed},
+					Provenance:  typesv2.EvidenceProvenance{Producer: string(ProducerReview), ObservedAt: observed},
+					observation: true,
 				})
 				if err != nil {
 					return err
@@ -356,12 +393,13 @@ func (s *Store) publishEvidencePolicyEvents(ctx context.Context, runID, attemptI
 			"delivery.review_satisfied": result.ReviewSatisfied, "delivery.all_merged": result.AllMerged,
 			"delivery.satisfied": result.Satisfied, "delivery.policy_revision": result.Revision,
 		},
-		Provenance: typesv2.EvidenceProvenance{Producer: string(ProducerEngine), ObservedAt: observed},
+		Provenance:  typesv2.EvidenceProvenance{Producer: string(ProducerEngine), ObservedAt: observed},
+		observation: true,
 	})
 	if err != nil {
 		return err
 	}
-	if deliveryEvent.Disposition != typesv2.DispositionAccepted {
+	if deliveryEvent.Disposition != typesv2.DispositionAccepted && !deliveryEvent.Deferred {
 		return fmt.Errorf("delivery policy event was %s: %s", deliveryEvent.Disposition, deliveryEvent.Reason)
 	}
 	return nil
@@ -461,6 +499,10 @@ type deliveryPolicySubject struct {
 	HeadSHA    string           `json:"head_sha"`
 	Generation int              `json:"generation"`
 	Evidence   []storedEvidence `json:"evidence"`
+	// URL and Draft are reported per PR but stay out of the policy revision,
+	// which only changes with what the policies evaluate.
+	URL   string `json:"-"`
+	Draft bool   `json:"-"`
 }
 
 func evaluateDeliveryPolicy(ctx context.Context, queryer policyQueryer, runID string) (DeliveryPolicyResult, error) {
@@ -490,6 +532,11 @@ func evaluateDeliveryPolicy(ctx context.Context, queryer policyQueryer, runID st
 	result := DeliveryPolicyResult{Revision: "sha256:" + hex.EncodeToString(revisionHash[:]), PullRequestCount: len(subjects),
 		CISatisfied: true, CIStatus: policySatisfied, ReviewSatisfied: true, ReviewStatus: policySatisfied,
 		AllMerged: len(subjects) == merged}
+	for _, subject := range subjects {
+		result.PullRequests = append(result.PullRequests, DeliveryPolicyPullRequest{ID: subject.ID,
+			Repository: subject.Repository, Number: subject.Number, URL: subject.URL, State: subject.State,
+			Draft: subject.Draft, HeadSHA: subject.HeadSHA})
+	}
 	policy := workflow.Workflow.Delivery
 	if policy == nil || policy.PullRequests == nil {
 		result.MinimumMet = true
@@ -498,13 +545,14 @@ func evaluateDeliveryPolicy(ctx context.Context, queryer policyQueryer, runID st
 	}
 	requirements := policy.PullRequests
 	result.MinimumMet = len(subjects) >= requirements.Minimum && (!requirements.Required || len(subjects) > 0)
-	for _, subject := range subjects {
+	for i, subject := range subjects {
 		if requirements.CIPolicy != "" {
 			definition := workflow.Workflow.CI.Policies[requirements.CIPolicy]
 			status, err := evaluateEvidencePolicyStatus(definition, "ci", subject.Evidence)
 			if err != nil {
 				return DeliveryPolicyResult{}, fmt.Errorf("evaluate CI policy %s: %w", requirements.CIPolicy, err)
 			}
+			result.PullRequests[i].CIStatus = status
 			result.CIStatus = combineAllPolicyStatus(result.CIStatus, status)
 		}
 		if requirements.ReviewPolicy != "" {
@@ -527,18 +575,18 @@ func evaluateDeliveryPolicy(ctx context.Context, queryer policyQueryer, runID st
 }
 
 func loadDeliveryPolicySubjects(ctx context.Context, queryer policyQueryer, runID string) ([]deliveryPolicySubject, error) {
-	rows, err := queryer.QueryContext(ctx, `SELECT p.id,p.repository,p.pr_number,p.state,p.current_head_sha,
+	rows, err := queryer.QueryContext(ctx, `SELECT p.id,p.repository,p.pr_number,p.url,p.state,p.draft,p.current_head_sha,
 		COALESCE(MAX(h.generation),0) FROM workflow_v2_delivery_prs p
 		LEFT JOIN workflow_v2_delivery_heads h ON h.pr_id=p.id
-		WHERE p.run_id=? AND p.active=1 GROUP BY p.id ORDER BY p.repository,p.pr_number`, runID)
+		WHERE p.run_id=? AND p.active=1 AND p.registered_only=0 GROUP BY p.id ORDER BY p.repository,p.pr_number`, runID)
 	if err != nil {
 		return nil, err
 	}
 	var subjects []deliveryPolicySubject
 	for rows.Next() {
 		var subject deliveryPolicySubject
-		if err := rows.Scan(&subject.ID, &subject.Repository, &subject.Number, &subject.State, &subject.HeadSHA,
-			&subject.Generation); err != nil {
+		if err := rows.Scan(&subject.ID, &subject.Repository, &subject.Number, &subject.URL, &subject.State,
+			&subject.Draft, &subject.HeadSHA, &subject.Generation); err != nil {
 			return nil, err
 		}
 		if subject.Generation < 1 {

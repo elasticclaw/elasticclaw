@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/elasticclaw/elasticclaw/pkg/cliversion"
 	"github.com/elasticclaw/elasticclaw/pkg/types"
 
 	"nhooyr.io/websocket"
@@ -1214,116 +1215,340 @@ func TestInstallOpenClawWithoutSudoInstallsAndRunsPinnedVersion(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fake npm executable uses POSIX shell")
 	}
-
-	home := t.TempDir()
-	fakeBin := t.TempDir()
-	npmLog := filepath.Join(t.TempDir(), "npm-args")
-	t.Setenv("HOME", home)
-	t.Setenv("FAKE_NPM_LOG", npmLog)
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	writeExecutable := func(path, content string) {
-		t.Helper()
-		if err := os.WriteFile(path, []byte(content), 0755); err != nil {
-			t.Fatalf("write executable %s: %v", path, err)
-		}
-	}
-	writeExecutable(filepath.Join(fakeBin, "openclaw"), "#!/bin/sh\necho 'OpenClaw 0.0.0'\n")
-	writeExecutable(filepath.Join(fakeBin, "npm"), fmt.Sprintf(`#!/bin/sh
+	for _, tc := range []struct {
+		version string
+		locked  bool
+	}{{"", false}, {openClawVersion, true}, {openClawVersion, false}, {"2026.9.40", true}, {"0.0.0", false}} {
+		version := tc.version
+		t.Run(fmt.Sprintf("installed-%s-locked=%v", version, tc.locked), func(t *testing.T) {
+			home := t.TempDir()
+			fakeBin := t.TempDir()
+			npmLog := filepath.Join(t.TempDir(), "npm-args")
+			t.Setenv("HOME", home)
+			t.Setenv("FAKE_NPM_LOG", npmLog)
+			runtimeDir := filepath.Join(home, ".local", "lib", "openclaw-runtime")
+			pkgDir := filepath.Join(runtimeDir, "node_modules", "openclaw")
+			binDir := filepath.Join(home, ".local", "bin")
+			// The user binary must take precedence even if its directory is already on PATH.
+			t.Setenv("PATH", strings.Join([]string{fakeBin, os.Getenv("PATH"), binDir}, string(os.PathListSeparator)))
+			for _, dir := range []string{pkgDir, binDir} {
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write := func(path, content string, mode os.FileMode) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(content), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(filepath.Join(fakeBin, "openclaw"), "#!/bin/sh\nexit 1\n", 0755)
+			if version != "" {
+				write(filepath.Join(pkgDir, "package.json"), fmt.Sprintf(`{"name":"openclaw","version":%q}`, version), 0644)
+				// CLI output deliberately claims the pinned version even when the package differs.
+				write(filepath.Join(pkgDir, "openclaw.mjs"), "#!/bin/sh\necho 'OpenClaw "+openClawVersion+"'\n", 0755)
+				if err := os.Symlink(filepath.Join(pkgDir, "openclaw.mjs"), filepath.Join(binDir, "openclaw")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.locked {
+				// A Docker image or earlier bootstrap that completed npm ci from the embedded lock.
+				write(filepath.Join(runtimeDir, "package-lock.json"), string(cliversion.OpenClawPackageLock), 0644)
+				write(filepath.Join(runtimeDir, cliversion.OpenClawInstallMarker), cliversion.OpenClawLockSHA256()+"\n", 0644)
+			}
+			write(filepath.Join(fakeBin, "npm"), fmt.Sprintf(`#!/bin/sh
 set -eu
-printf '%%s\n' "$*" > "$FAKE_NPM_LOG"
-mkdir -p "$HOME/.local/bin"
-cat > "$HOME/.local/bin/openclaw" <<'EOF'
+printf '%%s\n' "$*" "$PWD" > "$FAKE_NPM_LOG"
+mkdir -p node_modules/openclaw node_modules/.bin
+printf '{"name":"openclaw","version":"%s"}' > node_modules/openclaw/package.json
+cat > node_modules/openclaw/openclaw.mjs <<'EOF'
 #!/bin/sh
 echo 'OpenClaw %s'
 EOF
-chmod +x "$HOME/.local/bin/openclaw"
-`, openClawVersion))
+chmod +x node_modules/openclaw/openclaw.mjs
+ln -sf ../openclaw/openclaw.mjs node_modules/.bin/openclaw
+`, openClawVersion, openClawVersion), 0755)
+			if err := installOpenClaw(); err != nil {
+				t.Fatal(err)
+			}
+			args, err := os.ReadFile(npmLog)
+			if version == openClawVersion && tc.locked {
+				if !os.IsNotExist(err) {
+					t.Fatalf("exact locked version must skip npm: %s, %v", args, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := string(args), "ci --no-audit --no-fund\n"+runtimeDir+"\n"; got != want {
+				t.Fatalf("npm invocation = %q, want %q", got, want)
+			}
+			for name, want := range map[string][]byte{"package.json": cliversion.OpenClawPackageJSON, "package-lock.json": cliversion.OpenClawPackageLock} {
+				got, err := os.ReadFile(filepath.Join(runtimeDir, name))
+				if err != nil || string(got) != string(want) {
+					t.Fatalf("%s differs from embedded file: %v", name, err)
+				}
+			}
+			if got, err := installedOpenClawVersion(); err != nil || got != openClawVersion {
+				t.Fatalf("installed version = %q: %v", got, err)
+			}
+			if !openClawInstalledFromLock(pkgDir) {
+				t.Fatal("install marker missing after npm ci")
+			}
+			out, err := exec.Command("openclaw", "--version").CombinedOutput()
+			if err != nil || strings.TrimSpace(string(out)) != "OpenClaw "+openClawVersion {
+				t.Fatalf("run installed openclaw: %v: %s", err, out)
+			}
+		})
+	}
+}
 
-	if err := installOpenClaw(); err != nil {
-		t.Fatalf("installOpenClaw(): %v", err)
+// writeFakeCodexPluginOpenClaw installs a fake openclaw whose codex plugin
+// state ("<version> <origin>") lives in $CODEX_PLUGIN_STATE. A plugins install
+// logs its args to $OPENCLAW_INVOCATIONS, then exits $FAKE_INSTALL_EXIT or
+// records $FAKE_INSTALL_STATE.
+func writeFakeCodexPluginOpenClaw(t *testing.T) (state, invocations string) {
+	t.Helper()
+	fakeBin := t.TempDir()
+	dir := t.TempDir()
+	state = filepath.Join(dir, "state")
+	invocations = filepath.Join(dir, "args")
+	script := `#!/bin/sh
+set -eu
+if [ "$*" = "plugins info codex --json" ]; then
+  if [ "${FAKE_INFO_EXIT:-0}" != 0 ] || [ ! -f "$CODEX_PLUGIN_STATE" ]; then
+    echo 'Plugin not found: codex' >&2
+    exit 1
+  fi
+  read -r version origin < "$CODEX_PLUGIN_STATE"
+  printf '{"plugin":{"id":"codex","version":"%s","origin":"%s","rootDir":"%s/node_modules/@openclaw/codex"}}\n' "$version" "$origin" "$CODEX_MANAGED_ROOT"
+  exit 0
+fi
+printf '%s\n' "$*" >> "$OPENCLAW_INVOCATIONS"
+[ "${FAKE_INSTALL_EXIT:-0}" = 0 ] || { echo 'registry unreachable'; exit 1; }
+printf '%s\n' "$FAKE_INSTALL_STATE" > "$CODEX_PLUGIN_STATE"
+`
+	if err := os.WriteFile(filepath.Join(fakeBin, "openclaw"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
 	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("ELASTICCLAW_LLM_PROVIDER", "codex")
+	t.Setenv("CODEX_PLUGIN_STATE", state)
+	t.Setenv("OPENCLAW_INVOCATIONS", invocations)
+	t.Setenv("FAKE_INSTALL_STATE", codexPluginVersion+" global")
+	t.Setenv("CODEX_MANAGED_ROOT", writeCodexManagedRoot(t))
+	return state, invocations
+}
 
-	args, err := os.ReadFile(npmLog)
-	if err != nil {
-		t.Fatalf("read npm arguments: %v", err)
+// writeCodexManagedRoot lays out an npm root matching the embedded Codex
+// plugin lock: its package-lock.json plus a package.json per non-optional
+// package, as npm leaves it on a platform without the optional binaries.
+func writeCodexManagedRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "package-lock.json"), cliversion.CodexPluginPackageLock, 0644); err != nil {
+		t.Fatal(err)
 	}
-	gotArgs := strings.TrimSpace(string(args))
-	if strings.Contains(gotArgs, "sudo") {
-		t.Fatalf("npm install unexpectedly requires sudo: %s", gotArgs)
+	var lock struct {
+		Packages map[string]struct {
+			Version  string `json:"version"`
+			Optional bool   `json:"optional"`
+		} `json:"packages"`
 	}
-	if !strings.Contains(gotArgs, "--prefix "+filepath.Join(home, ".local")) {
-		t.Fatalf("npm install does not use the user prefix: %s", gotArgs)
+	if err := json.Unmarshal(cliversion.CodexPluginPackageLock, &lock); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(gotArgs, "openclaw@"+openClawVersion) {
-		t.Fatalf("npm install does not pin OpenClaw: %s", gotArgs)
+	for name, entry := range lock.Packages {
+		if name == "" || entry.Optional {
+			continue
+		}
+		dir := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"version":"`+entry.Version+`"}`), 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
+	return root
+}
 
-	path, err := exec.LookPath("openclaw")
+// editJSONFile rewrites a JSON file through edit.
+func editJSONFile(t *testing.T, path string, edit func(map[string]any)) {
+	t.Helper()
+	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("find installed openclaw: %v", err)
+		t.Fatal(err)
 	}
-	wantPath := filepath.Join(home, ".local", "bin", "openclaw")
-	if path != wantPath {
-		t.Fatalf("openclaw path = %q, want %q", path, wantPath)
+	var doc map[string]any
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
 	}
-	out, err := exec.Command("openclaw", "--version").CombinedOutput()
-	if err != nil {
-		t.Fatalf("run installed openclaw: %v: %s", err, out)
+	edit(doc)
+	if data, err = json.Marshal(doc); err != nil {
+		t.Fatal(err)
 	}
-	if got, want := strings.TrimSpace(string(out)), "OpenClaw "+openClawVersion; got != want {
-		t.Fatalf("openclaw --version = %q, want %q", got, want)
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVerifyCodexPluginDeps(t *testing.T) {
+	lockPackages := func(doc map[string]any) map[string]any { return doc["packages"].(map[string]any) }
+	for _, tc := range []struct {
+		name      string
+		tamper    func(t *testing.T, root string)
+		wantError string
+	}{
+		{name: "matching lock"},
+		{name: "tampered integrity", wantError: "node_modules/semver locked as", tamper: func(t *testing.T, root string) {
+			editJSONFile(t, filepath.Join(root, "package-lock.json"), func(doc map[string]any) {
+				lockPackages(doc)["node_modules/semver"].(map[string]any)["integrity"] = "sha512-tampered"
+			})
+		}},
+		{name: "wrong locked version", wantError: "node_modules/zod locked as 4.0.0", tamper: func(t *testing.T, root string) {
+			editJSONFile(t, filepath.Join(root, "package-lock.json"), func(doc map[string]any) {
+				lockPackages(doc)["node_modules/zod"].(map[string]any)["version"] = "4.0.0"
+			})
+		}},
+		{name: "package missing from lock", wantError: "node_modules/ws missing from", tamper: func(t *testing.T, root string) {
+			editJSONFile(t, filepath.Join(root, "package-lock.json"), func(doc map[string]any) {
+				delete(lockPackages(doc), "node_modules/ws")
+			})
+		}},
+		{name: "wrong installed version", wantError: `node_modules/typebox installed as "0.0.1"`, tamper: func(t *testing.T, root string) {
+			editJSONFile(t, filepath.Join(root, "node_modules", "typebox", "package.json"), func(doc map[string]any) {
+				doc["version"] = "0.0.1"
+			})
+		}},
+		{name: "required package not installed", wantError: "node_modules/smol-toml not installed", tamper: func(t *testing.T, root string) {
+			if err := os.RemoveAll(filepath.Join(root, "node_modules", "smol-toml")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "extra unrelated package", tamper: func(t *testing.T, root string) {
+			editJSONFile(t, filepath.Join(root, "package-lock.json"), func(doc map[string]any) {
+				lockPackages(doc)["node_modules/unrelated"] = map[string]any{"version": "1.0.0"}
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := writeCodexManagedRoot(t)
+			if tc.tamper != nil {
+				tc.tamper(t, root)
+			}
+			err := verifyCodexPluginDeps(filepath.Join(root, "node_modules", "@openclaw", "codex"))
+			if tc.wantError == "" {
+				if err != nil {
+					t.Fatalf("verifyCodexPluginDeps: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("verifyCodexPluginDeps error = %v, want %s", err, tc.wantError)
+			}
+		})
+	}
+	if err := verifyCodexPluginDeps(t.TempDir()); err == nil || !strings.Contains(err.Error(), "not inside an npm root") {
+		t.Fatalf("plugin outside an npm root: %v", err)
+	}
+}
+
+func TestInstallSelectedModelPluginVerifiesReusedInstall(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake executables use POSIX shell")
+	}
+	state, invocations := writeFakeCodexPluginOpenClaw(t)
+	if err := os.WriteFile(state, []byte(codexPluginVersion+" global\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	editJSONFile(t, filepath.Join(os.Getenv("CODEX_MANAGED_ROOT"), "package-lock.json"), func(doc map[string]any) {
+		doc["packages"].(map[string]any)["node_modules/semver"].(map[string]any)["integrity"] = "sha512-tampered"
+	})
+	err := installSelectedModelPlugin()
+	if err == nil || !strings.Contains(err.Error(), "verify installed Codex plugin") || !strings.Contains(err.Error(), "node_modules/semver") {
+		t.Fatalf("installSelectedModelPlugin error = %v, want reused install rejected", err)
+	}
+	if _, err := os.Stat(invocations); !os.IsNotExist(err) {
+		t.Fatalf("tampered reused install must not be reinstalled silently: %v", err)
 	}
 }
 
 func TestInstallSelectedModelPluginInstallsPinnedCodexPluginOnce(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("fake openclaw executable uses POSIX shell")
+		t.Skip("fake executables use POSIX shell")
 	}
+	for _, tc := range []struct {
+		name, initial string
+		wantInstalls  int
+	}{
+		{name: "missing", wantInstalls: 1},
+		{name: "outdated", initial: "2026.1.0 global", wantInstalls: 1},
+		{name: "linked", initial: codexPluginVersion + " config", wantInstalls: 1},
+		{name: "installed", initial: codexPluginVersion + " global", wantInstalls: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, invocations := writeFakeCodexPluginOpenClaw(t)
+			t.Setenv("ELASTICCLAW_CODEX_PLUGIN_VERSION", "untrusted-version")
+			if tc.initial != "" {
+				if err := os.WriteFile(state, []byte(tc.initial+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := 0; i < 2; i++ {
+				if err := installSelectedModelPlugin(); err != nil {
+					t.Fatalf("installSelectedModelPlugin(): %v", err)
+				}
+			}
+			logData, err := os.ReadFile(invocations)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			logText := string(logData)
+			install := "plugins install npm:@openclaw/codex@" + codexPluginVersion + " --pin --force\n"
+			if got := strings.Count(logText, install); got != tc.wantInstalls || len(logText) != tc.wantInstalls*len(install) {
+				t.Fatalf("install commands = %q, want %d x %q", logText, tc.wantInstalls, install)
+			}
+		})
+	}
+}
 
-	home := t.TempDir()
-	fakeBin := t.TempDir()
-	invocations := filepath.Join(t.TempDir(), "openclaw-args")
-	installedMarker := filepath.Join(t.TempDir(), "codex-installed")
-	t.Setenv("HOME", home)
-	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("ELASTICCLAW_LLM_PROVIDER", "codex")
-	t.Setenv("OPENCLAW_INVOCATIONS", invocations)
-	t.Setenv("CODEX_INSTALLED_MARKER", installedMarker)
-
-	fakeOpenClaw := `#!/bin/sh
-set -eu
-printf '%s\n' "$*" >> "$OPENCLAW_INVOCATIONS"
-if [ "$*" = "plugins info codex --json" ]; then
-  test -f "$CODEX_INSTALLED_MARKER"
-  exit $?
-fi
-case "$*" in
-  "plugins install "*) touch "$CODEX_INSTALLED_MARKER" ;;
-esac
-`
-	if err := os.WriteFile(filepath.Join(fakeBin, "openclaw"), []byte(fakeOpenClaw), 0755); err != nil {
-		t.Fatalf("write fake openclaw: %v", err)
+func TestInstallSelectedModelPluginFailsClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake executables use POSIX shell")
 	}
-
-	if err := installSelectedModelPlugin(); err != nil {
-		t.Fatalf("installSelectedModelPlugin(): %v", err)
-	}
-	if err := installSelectedModelPlugin(); err != nil {
-		t.Fatalf("second installSelectedModelPlugin(): %v", err)
-	}
-
-	logData, err := os.ReadFile(invocations)
-	if err != nil {
-		t.Fatalf("read OpenClaw invocations: %v", err)
-	}
-	logText := string(logData)
-	wantInstall := "plugins install npm:@openclaw/codex@" + codexPluginVersion
-	if strings.Count(logText, wantInstall) != 1 {
-		t.Fatalf("Codex plugin install count = %d, want 1\n%s", strings.Count(logText, wantInstall), logText)
-	}
-	if strings.Count(logText, "plugins info codex --json") != 3 {
-		t.Fatalf("Codex plugin verification count = %d, want 3\n%s", strings.Count(logText, "plugins info codex --json"), logText)
+	for _, tc := range []struct {
+		name, installExit, installState, infoExit, wantError string
+		tamperLock                                           bool
+	}{
+		{name: "install failure", installExit: "1", wantError: "registry unreachable"},
+		{name: "linked origin after install", installState: codexPluginVersion + " config", wantError: `origin "config"`},
+		{name: "wrong version after install", installState: "2026.1.0 global", wantError: `version "2026.1.0"`},
+		{name: "info failure after install", infoExit: "1", wantError: "Plugin not found: codex"},
+		{name: "lock mismatch after install", tamperLock: true, wantError: "node_modules/ws locked as"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeFakeCodexPluginOpenClaw(t)
+			if tc.tamperLock {
+				editJSONFile(t, filepath.Join(os.Getenv("CODEX_MANAGED_ROOT"), "package-lock.json"), func(doc map[string]any) {
+					doc["packages"].(map[string]any)["node_modules/ws"].(map[string]any)["integrity"] = "sha512-tampered"
+				})
+			}
+			if tc.installExit != "" {
+				t.Setenv("FAKE_INSTALL_EXIT", tc.installExit)
+			}
+			if tc.installState != "" {
+				t.Setenv("FAKE_INSTALL_STATE", tc.installState)
+			}
+			if tc.infoExit != "" {
+				t.Setenv("FAKE_INFO_EXIT", tc.infoExit)
+			}
+			if err := installSelectedModelPlugin(); err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("install error = %v, want %s", err, tc.wantError)
+			}
+		})
 	}
 }
 
@@ -1615,14 +1840,12 @@ func TestGatewaySessionSurfacesLifecycleRawErrorFromSessionsGet(t *testing.T) {
 			t.Errorf("read sessions.send: method=%q err=%v", send.Method, err)
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: send.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: send.ID, OK: true}) {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{
 			"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": generic},
-		})}); err != nil {
-			t.Error(err)
+		})}) {
 			return
 		}
 
@@ -1661,6 +1884,86 @@ func TestGatewaySessionSurfacesLifecycleRawErrorFromSessionsGet(t *testing.T) {
 	}
 }
 
+// startLifecycleEndGateway serves one accepted sessions.send whose turn ends
+// with a lifecycle end carrying data, then keeps the socket open.
+func startLifecycleEndGateway(t *testing.T, data map[string]interface{}) *gatewaySession {
+	t.Helper()
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.CloseNow()
+		var send gwFrame
+		if err := wsjson.Read(r.Context(), conn, &send); err != nil || send.Method != "sessions.send" {
+			t.Errorf("read sessions.send: method=%q err=%v", send.Method, err)
+			return
+		}
+		_ = wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: send.ID, OK: true})
+		_ = wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{
+			"stream": "assistant", "sessionKey": "session-1", "data": map[string]string{"delta": "partial"},
+		})})
+		_ = wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{
+			"stream": "lifecycle", "sessionKey": "session-1", "data": data,
+		})})
+		<-release
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+	gs := &gatewaySession{sessionKey: "session-1", conn: conn, pending: make(map[string]chan gwFrame)}
+	go gs.readLoop(ctx)
+	return gs
+}
+
+// OpenClaw 2026.9.4 ends a turn whose reasoning-only retries are exhausted
+// with lifecycle end livenessState=abandoned (its terminalError
+// non_deliverable_terminal_turn stays in the trajectory file).
+func TestGatewaySessionUndeliverableTurnFailsOnlyWhenRequired(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		data     map[string]interface{}
+		required bool
+		wantErr  string
+	}{
+		{"abandoned required", map[string]interface{}{"phase": "end", "livenessState": "abandoned", "replayInvalid": true},
+			true, "agent turn ended without a deliverable answer: livenessState=abandoned"},
+		{"blocked required", map[string]interface{}{"phase": "end", "livenessState": "blocked", "stopReason": "length"},
+			true, "agent turn ended without a deliverable answer: livenessState=blocked stopReason=length"},
+		{"abandoned not required", map[string]interface{}{"phase": "end", "livenessState": "abandoned"}, false, ""},
+		{"working required", map[string]interface{}{"phase": "end", "livenessState": "working", "stopReason": "stop"}, true, ""},
+		{"aborted required", map[string]interface{}{"phase": "end", "livenessState": "blocked", "aborted": true}, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gs := startLifecycleEndGateway(t, tc.data)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if tc.required {
+				ctx = requireDeliverableTurn(ctx)
+			}
+			reply, err := gs.SendMessage(ctx, "repair", "turn-1", nil, nil)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("SendMessage = %q, %v; want error %q", reply, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || reply != "partial" {
+				t.Fatalf("SendMessage = %q, %v; want completed reply", reply, err)
+			}
+		})
+	}
+}
+
 func TestGatewaySessionLifecycleErrorWinsOverDisconnectDuringCauseLookup(t *testing.T) {
 	const generic = "⚠️ Agent run failed (model: anthropic/claude-sonnet-5)"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1675,14 +1978,12 @@ func TestGatewaySessionLifecycleErrorWinsOverDisconnectDuringCauseLookup(t *test
 			t.Errorf("read sessions.send: method=%q err=%v", send.Method, err)
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: send.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: send.ID, OK: true}) {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{
 			"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": generic},
-		})}); err != nil {
-			t.Error(err)
+		})}) {
 			return
 		}
 		// Drop the socket while the cause lookup is pending.
@@ -1735,8 +2036,7 @@ func TestGatewaySessionCompletesSlashCommandFromFinalChatReply(t *testing.T) {
 			t.Errorf("read sessions.send: method=%q err=%v", send.Method, err)
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: send.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: send.ID, OK: true}) {
 			return
 		}
 		payload := mustJSON(map[string]interface{}{
@@ -1840,7 +2140,7 @@ func TestRunHubLoopDoesNotLeakKeepaliveGoroutinesAcrossReconnects(t *testing.T) 
 			t.Errorf("first frame type = %q, want register", reg.Type)
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, hubMsg{Type: "registered"}); err != nil {
+		if !writeTestFrame(t, conn, hubMsg{Type: "registered"}) {
 			return
 		}
 		// Close immediately to force the bridge onto its reconnect path.
@@ -1922,22 +2222,19 @@ func TestRunHubLoopReportsMidTurnLockConflictRecovery(t *testing.T) {
 				if !ok {
 					return
 				}
-				if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: send.ID, OK: true}); err != nil {
-					t.Errorf("accept sessions.send: %v", err)
+				if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: send.ID, OK: true}) {
 					return
 				}
-				if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{
+				if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{
 					"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": lockConflict},
-				})}); err != nil {
-					t.Errorf("write lifecycle error: %v", err)
+				})}) {
 					return
 				}
 				abort, ok := read("sessions.abort")
 				if !ok {
 					return
 				}
-				if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: abort.ID, OK: true}); err != nil {
-					t.Errorf("accept sessions.abort: %v", err)
+				if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: abort.ID, OK: true}) {
 					return
 				}
 				probe, ok := read("sessions.describe")
@@ -1947,9 +2244,7 @@ func TestRunHubLoopReportsMidTurnLockConflictRecovery(t *testing.T) {
 				if tt.rotateKey {
 					gs.setSessionKey("session-2")
 				}
-				if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: probe.ID, OK: true}); err != nil {
-					t.Errorf("accept sessions.describe: %v", err)
-				}
+				writeTestFrame(t, conn, gwFrame{Type: "res", ID: probe.ID, OK: true})
 			}))
 			defer gateway.Close()
 
@@ -1966,12 +2261,10 @@ func TestRunHubLoopReportsMidTurnLockConflictRecovery(t *testing.T) {
 					t.Errorf("read registration: %v", err)
 					return
 				}
-				if err := wsjson.Write(r.Context(), conn, hubMsg{Type: "registered"}); err != nil {
-					t.Errorf("write registration acknowledgement: %v", err)
+				if !writeTestFrame(t, conn, hubMsg{Type: "registered"}) {
 					return
 				}
-				if err := wsjson.Write(r.Context(), conn, hubMsg{Type: "message", Payload: mustJSON(map[string]interface{}{"id": "turn-1", "content": "continue the task"})}); err != nil {
-					t.Errorf("write hub turn: %v", err)
+				if !writeTestFrame(t, conn, hubMsg{Type: "message", Payload: mustJSON(map[string]interface{}{"id": "turn-1", "content": "continue the task"})}) {
 					return
 				}
 				var messages []hubMsg
@@ -2073,6 +2366,9 @@ func TestIsRecoverableSessionLifecycleError(t *testing.T) {
 	}{
 		{name: "nil", err: nil, want: false},
 		{name: "provider format rejection", err: errString("LLM request failed: " + providerRequestFormatErrorFragment + "."), want: true},
+		{name: "provider reasoning_extraction refusal", err: errString(productionRefusalError), want: true},
+		{name: "send request provider refusal", err: &sessionSendRequestError{err: errString(productionRefusalError)}, want: true},
+		{name: "other refusal category", err: errString("The provider refused this request (category: cyber). Revise the request and try again."), want: false},
 		{name: "accepted turn deadline", err: context.DeadlineExceeded, want: true},
 		{name: "send request deadline", err: &sessionSendRequestError{err: context.DeadlineExceeded}, want: false},
 		{name: "caller cancellation", err: context.Canceled, want: false},
@@ -2251,10 +2547,55 @@ func TestReplayQueuedDeliversRecoveryEdgeBeforeEmptyReply(t *testing.T) {
 	}
 }
 
+func TestSessionRotationReasonPrefersProviderRefusal(t *testing.T) {
+	refusal := errString(productionRefusalError)
+	lockConflict := errString("error: session file changed while embedded prompt lock was released")
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "refusal", err: refusal, want: types.SessionLossReasonProviderRefusal},
+		{name: "refusal joined with deadline", err: errors.Join(context.DeadlineExceeded, refusal), want: types.SessionLossReasonProviderRefusal},
+		{name: "refusal wrapping deadline", err: fmt.Errorf("%s: %w", productionRefusalError, context.DeadlineExceeded), want: types.SessionLossReasonProviderRefusal},
+		{name: "refusal joined with lock conflict", err: errors.Join(lockConflict, refusal), want: types.SessionLossReasonProviderRefusal},
+		{name: "deadline", err: context.DeadlineExceeded, want: types.SessionLossReasonTurnTimeout},
+		{name: "lock conflict", err: lockConflict, want: types.SessionLossReasonLockConflict},
+		{name: "provider format", err: errString("LLM request failed: " + providerRequestFormatErrorFragment + "."), want: types.SessionLossReasonProviderError},
+		{name: "other", err: errString("boom"), want: types.SessionLossReasonUnknown},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sessionRotationReason(tt.err); got != tt.want {
+				t.Fatalf("sessionRotationReason(%v) = %q, want %q", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+// productionRefusalError is the lifecycle error text claw-bridge logged on
+// Faster claws in Nov 2026 ("[gateway] agent turn error: ...").
+const productionRefusalError = "The provider refused this request (category: reasoning_extraction). Revise the request and try again."
+
 func TestGatewaySessionResetsAfterProviderFormatLifecycleError(t *testing.T) {
+	testGatewaySessionResetsAfterLifecycleError(t, "LLM request failed: "+providerRequestFormatErrorFragment+".", types.SessionLossReasonProviderError, false)
+}
+
+func TestGatewaySessionResetsAfterProviderRefusalLifecycleError(t *testing.T) {
+	testGatewaySessionResetsAfterLifecycleError(t, productionRefusalError, types.SessionLossReasonProviderRefusal, false)
+}
+
+// A refusal reported by sessions.send itself still rotates through the
+// session_rotated edge instead of replaying the bare message into a fresh
+// session; the fake gateway fails the test on any second sessions.send.
+func TestGatewaySessionResetsAfterProviderRefusalSendError(t *testing.T) {
+	testGatewaySessionResetsAfterLifecycleError(t, productionRefusalError, types.SessionLossReasonProviderRefusal, true)
+}
+
+func testGatewaySessionResetsAfterLifecycleError(t *testing.T, providerErr, wantReason string, rejectSend bool) {
+	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 
-	const providerErr = "LLM request failed: " + providerRequestFormatErrorFragment + "."
 	testDone := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -2281,24 +2622,28 @@ func TestGatewaySessionResetsAfterProviderFormatLifecycleError(t *testing.T) {
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: sendReq.ID, OK: true}); err != nil {
-			t.Errorf("accept sessions.send: %v", err)
-			return
-		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{
-			Type:  "event",
-			Event: "agent",
-			Payload: mustJSON(map[string]interface{}{
-				"stream":     "lifecycle",
-				"sessionKey": "session-1",
-				"data": map[string]string{
-					"phase": "error",
-					"error": providerErr,
-				},
-			}),
-		}); err != nil {
-			t.Errorf("write lifecycle error: %v", err)
-			return
+		if rejectSend {
+			if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: sendReq.ID, OK: false, Error: &gwError{Code: "provider_error", Message: providerErr}}) {
+				return
+			}
+		} else {
+			if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: sendReq.ID, OK: true}) {
+				return
+			}
+			if !writeTestFrame(t, conn, gwFrame{
+				Type:  "event",
+				Event: "agent",
+				Payload: mustJSON(map[string]interface{}{
+					"stream":     "lifecycle",
+					"sessionKey": "session-1",
+					"data": map[string]string{
+						"phase": "error",
+						"error": providerErr,
+					},
+				}),
+			}) {
+				return
+			}
 		}
 
 		abortReq, ok := readRequest("sessions.abort")
@@ -2314,8 +2659,7 @@ func TestGatewaySessionResetsAfterProviderFormatLifecycleError(t *testing.T) {
 			t.Errorf("sessions.abort key = %q, want session-1", abortParams["key"])
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: abortReq.ID, OK: true}); err != nil {
-			t.Errorf("abort poisoned session: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: abortReq.ID, OK: true}) {
 			return
 		}
 
@@ -2323,13 +2667,12 @@ func TestGatewaySessionResetsAfterProviderFormatLifecycleError(t *testing.T) {
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{
+		if !writeTestFrame(t, conn, gwFrame{
 			Type:    "res",
 			ID:      createReq.ID,
 			OK:      true,
 			Payload: mustJSON(map[string]string{"key": "session-2"}),
-		}); err != nil {
-			t.Errorf("create replacement session: %v", err)
+		}) {
 			return
 		}
 
@@ -2337,8 +2680,7 @@ func TestGatewaySessionResetsAfterProviderFormatLifecycleError(t *testing.T) {
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: subscribeReq.ID, OK: true}); err != nil {
-			t.Errorf("subscribe replacement session: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: subscribeReq.ID, OK: true}) {
 			return
 		}
 
@@ -2376,6 +2718,9 @@ func TestGatewaySessionResetsAfterProviderFormatLifecycleError(t *testing.T) {
 	if got := loadBridgeSession(); got != "session-2" {
 		t.Fatalf("persisted session key = %q, want session-2", got)
 	}
+	if got := sessionLossReason(err); got != wantReason {
+		t.Fatalf("session loss reason = %q, want %q", got, wantReason)
+	}
 }
 
 func TestGatewaySessionResetsAfterSessionFileLockConflict(t *testing.T) {
@@ -2411,11 +2756,10 @@ func TestGatewaySessionResetsAfterSessionFileLockConflict(t *testing.T) {
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: sendReq.ID, OK: true}); err != nil {
-			t.Errorf("accept sessions.send: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: sendReq.ID, OK: true}) {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{
+		if !writeTestFrame(t, conn, gwFrame{
 			Type:  "event",
 			Event: "agent",
 			Payload: mustJSON(map[string]interface{}{
@@ -2426,8 +2770,7 @@ func TestGatewaySessionResetsAfterSessionFileLockConflict(t *testing.T) {
 					"error": sessionErr,
 				},
 			}),
-		}); err != nil {
-			t.Errorf("write lifecycle error: %v", err)
+		}) {
 			return
 		}
 
@@ -2444,8 +2787,7 @@ func TestGatewaySessionResetsAfterSessionFileLockConflict(t *testing.T) {
 			t.Errorf("sessions.abort key = %q, want session-1", abortParams["key"])
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: abortReq.ID, OK: true}); err != nil {
-			t.Errorf("abort poisoned session: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: abortReq.ID, OK: true}) {
 			return
 		}
 
@@ -2456,11 +2798,10 @@ func TestGatewaySessionResetsAfterSessionFileLockConflict(t *testing.T) {
 			if !ok {
 				return
 			}
-			if err := wsjson.Write(r.Context(), conn, gwFrame{
+			if !writeTestFrame(t, conn, gwFrame{
 				Type: "res", ID: probeReq.ID, OK: false,
 				Error: &gwError{Code: "unavailable", Message: "session unavailable"},
-			}); err != nil {
-				t.Errorf("reject session probe: %v", err)
+			}) {
 				return
 			}
 		}
@@ -2469,13 +2810,12 @@ func TestGatewaySessionResetsAfterSessionFileLockConflict(t *testing.T) {
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{
+		if !writeTestFrame(t, conn, gwFrame{
 			Type:    "res",
 			ID:      createReq.ID,
 			OK:      true,
 			Payload: mustJSON(map[string]string{"key": "session-2"}),
-		}); err != nil {
-			t.Errorf("create replacement session: %v", err)
+		}) {
 			return
 		}
 
@@ -2483,8 +2823,7 @@ func TestGatewaySessionResetsAfterSessionFileLockConflict(t *testing.T) {
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: subscribeReq.ID, OK: true}); err != nil {
-			t.Errorf("subscribe replacement session: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: subscribeReq.ID, OK: true}) {
 			return
 		}
 
@@ -2555,30 +2894,26 @@ func TestGatewaySessionPreservesSessionAfterMidTurnLockConflictProbe(t *testing.
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: sendReq.ID, OK: true}); err != nil {
-			t.Errorf("accept sessions.send: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: sendReq.ID, OK: true}) {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{
 			"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": sessionErr},
-		})}); err != nil {
-			t.Errorf("write lifecycle error: %v", err)
+		})}) {
 			return
 		}
 		abortReq, ok := readRequest("sessions.abort")
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: abortReq.ID, OK: true}); err != nil {
-			t.Errorf("abort session: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: abortReq.ID, OK: true}) {
 			return
 		}
 		probeReq, ok := readRequest("sessions.describe")
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: probeReq.ID, OK: true}); err != nil {
-			t.Errorf("accept session probe: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: probeReq.ID, OK: true}) {
 			return
 		}
 		// A successful probe must end the recovery: nothing else may reach the
@@ -2652,20 +2987,17 @@ func TestGatewaySessionProbeRechecksConcurrentRotationAfterSuccess(t *testing.T)
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: send.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: send.ID, OK: true}) {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": sessionErr}})}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": sessionErr}})}) {
 			return
 		}
 		abort, ok := read("sessions.abort")
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: abort.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: abort.ID, OK: true}) {
 			return
 		}
 		probe, ok := read("sessions.describe")
@@ -2675,9 +3007,7 @@ func TestGatewaySessionProbeRechecksConcurrentRotationAfterSuccess(t *testing.T)
 		// Rotate after the read-only probe succeeds to exercise the defensive
 		// re-check immediately before reporting the session as preserved.
 		gs.setSessionKey("session-2")
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: probe.ID, OK: true}); err != nil {
-			t.Error(err)
-		}
+		writeTestFrame(t, conn, gwFrame{Type: "res", ID: probe.ID, OK: true})
 	}))
 	defer srv.Close()
 
@@ -2726,12 +3056,10 @@ func TestGatewaySessionProbeDetectsConcurrentRotation(t *testing.T) {
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: send.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: send.ID, OK: true}) {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": sessionErr}})}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": sessionErr}})}) {
 			return
 		}
 		abort, ok := read("sessions.abort")
@@ -2750,8 +3078,7 @@ func TestGatewaySessionProbeDetectsConcurrentRotation(t *testing.T) {
 			t.Errorf("sessions.abort key = %q, want turn session-1", abortParams["key"])
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: abort.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: abort.ID, OK: true}) {
 			return
 		}
 		idleCtx, cancel := context.WithTimeout(r.Context(), 100*time.Millisecond)
@@ -2806,14 +3133,12 @@ func TestGatewaySessionLockConflictAlreadyRotatedSkipsAbortAndProbe(t *testing.T
 			t.Fatalf("read sessions.send: method=%q err=%v", send.Method, err)
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: send.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: send.ID, OK: true}) {
 			return
 		}
 		// Tag the event with the still-current key so readLoop's foreign-session
 		// filter dispatches it to the in-flight turn instead of dropping it.
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": sessionErr}})}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": sessionErr}})}) {
 			return
 		}
 		idleCtx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
@@ -2871,20 +3196,17 @@ func TestGatewaySessionProbesAfterTurnContextExpires(t *testing.T) {
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: send.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: send.ID, OK: true}) {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": sessionErr}})}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": sessionErr}})}) {
 			return
 		}
 		abort, ok := read("sessions.abort")
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: abort.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: abort.ID, OK: true}) {
 			return
 		}
 		// The accepted turn's context has expired, but recovery must use its
@@ -2895,9 +3217,7 @@ func TestGatewaySessionProbesAfterTurnContextExpires(t *testing.T) {
 			return
 		}
 		close(probed)
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: probe.ID, OK: true}); err != nil {
-			t.Error(err)
-		}
+		writeTestFrame(t, conn, gwFrame{Type: "res", ID: probe.ID, OK: true})
 	}))
 	defer srv.Close()
 	connCtx, connCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2955,7 +3275,7 @@ func TestGatewaySessionRetriesSameSessionAfterLockConflictSendError(t *testing.T
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{
+		if !writeTestFrame(t, conn, gwFrame{
 			Type: "res",
 			ID:   sendReq.ID,
 			OK:   false,
@@ -2963,8 +3283,7 @@ func TestGatewaySessionRetriesSameSessionAfterLockConflictSendError(t *testing.T
 				Code:    "session_file_lock_conflict",
 				Message: sessionErr,
 			},
-		}); err != nil {
-			t.Errorf("reject first sessions.send: %v", err)
+		}) {
 			return
 		}
 
@@ -2982,11 +3301,10 @@ func TestGatewaySessionRetriesSameSessionAfterLockConflictSendError(t *testing.T
 			t.Errorf("retry sessions.send key = %q, want same session session-1", retrySendParams["key"])
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: retrySendReq.ID, OK: true}); err != nil {
-			t.Errorf("accept retry sessions.send: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: retrySendReq.ID, OK: true}) {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{
+		if !writeTestFrame(t, conn, gwFrame{
 			Type:  "event",
 			Event: "agent",
 			Payload: mustJSON(map[string]interface{}{
@@ -2994,11 +3312,10 @@ func TestGatewaySessionRetriesSameSessionAfterLockConflictSendError(t *testing.T
 				"sessionKey": "session-1",
 				"data":       map[string]string{"delta": "hello"},
 			}),
-		}); err != nil {
-			t.Errorf("write assistant event: %v", err)
+		}) {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{
+		if !writeTestFrame(t, conn, gwFrame{
 			Type:  "event",
 			Event: "agent",
 			Payload: mustJSON(map[string]interface{}{
@@ -3006,8 +3323,7 @@ func TestGatewaySessionRetriesSameSessionAfterLockConflictSendError(t *testing.T
 				"sessionKey": "session-1",
 				"data":       map[string]string{"phase": "end"},
 			}),
-		}); err != nil {
-			t.Errorf("write lifecycle end: %v", err)
+		}) {
 			return
 		}
 
@@ -3092,7 +3408,7 @@ func TestGatewaySessionRotatesAfterLockConflictRetriesExhausted(t *testing.T) {
 				t.Errorf("sessions.send attempt %d key = %q, want session-1", i+1, sendParams["key"])
 				return
 			}
-			if err := wsjson.Write(r.Context(), conn, gwFrame{
+			if !writeTestFrame(t, conn, gwFrame{
 				Type: "res",
 				ID:   sendReq.ID,
 				OK:   false,
@@ -3100,8 +3416,7 @@ func TestGatewaySessionRotatesAfterLockConflictRetriesExhausted(t *testing.T) {
 					Code:    "session_file_lock_conflict",
 					Message: sessionErr,
 				},
-			}); err != nil {
-				t.Errorf("reject sessions.send attempt %d: %v", i+1, err)
+			}) {
 				return
 			}
 		}
@@ -3111,8 +3426,7 @@ func TestGatewaySessionRotatesAfterLockConflictRetriesExhausted(t *testing.T) {
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: abortReq.ID, OK: true}); err != nil {
-			t.Errorf("abort session before rotation: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: abortReq.ID, OK: true}) {
 			return
 		}
 
@@ -3120,13 +3434,12 @@ func TestGatewaySessionRotatesAfterLockConflictRetriesExhausted(t *testing.T) {
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{
+		if !writeTestFrame(t, conn, gwFrame{
 			Type:    "res",
 			ID:      createReq.ID,
 			OK:      true,
 			Payload: mustJSON(map[string]string{"key": "session-2"}),
-		}); err != nil {
-			t.Errorf("create replacement session: %v", err)
+		}) {
 			return
 		}
 
@@ -3134,8 +3447,7 @@ func TestGatewaySessionRotatesAfterLockConflictRetriesExhausted(t *testing.T) {
 		if !ok {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: subscribeReq.ID, OK: true}); err != nil {
-			t.Errorf("subscribe replacement session: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: subscribeReq.ID, OK: true}) {
 			return
 		}
 
@@ -3222,17 +3534,14 @@ func testGatewaySessionAcceptedTurnDeadline(t *testing.T, recovery string) {
 			return req
 		}
 		respond := func(req gwFrame, ok bool, payload json.RawMessage) {
-			if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: req.ID, OK: ok, Payload: payload}); err != nil {
-				t.Error(err)
-			}
+			writeTestFrame(t, conn, gwFrame{Type: "res", ID: req.ID, OK: ok, Payload: payload})
 		}
 		respond(read("sessions.send"), true, nil)
 		for _, event := range []map[string]interface{}{
 			{"stream": "assistant", "sessionKey": "session-1", "data": map[string]string{"delta": "Investigated the failing test"}},
 			{"stream": "tool", "sessionKey": "session-1", "data": map[string]string{"phase": "start", "name": "exec", "command": "git status", "toolCallId": "call-1"}},
 		} {
-			if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(event)}); err != nil {
-				t.Error(err)
+			if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(event)}) {
 				return
 			}
 		}
@@ -3491,8 +3800,7 @@ func TestReconnectGatewayReportsReplacementWhenSessionMissing(t *testing.T) {
 		ctx := r.Context()
 
 		challengePayload, _ := json.Marshal(map[string]string{"nonce": "nonce"})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "event", Event: "connect.challenge", Payload: challengePayload}); err != nil {
-			t.Errorf("write challenge: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "connect.challenge", Payload: challengePayload}) {
 			return
 		}
 		var connectReq gwFrame
@@ -3500,8 +3808,7 @@ func TestReconnectGatewayReportsReplacementWhenSessionMissing(t *testing.T) {
 			t.Errorf("read connect request: %v", err)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: connectReq.ID, OK: true}); err != nil {
-			t.Errorf("write connect response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: connectReq.ID, OK: true}) {
 			return
 		}
 
@@ -3514,8 +3821,7 @@ func TestReconnectGatewayReportsReplacementWhenSessionMissing(t *testing.T) {
 			t.Errorf("request method = %q, want sessions.subscribe", subReq.Method)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: subReq.ID, OK: false, Error: &gwError{Code: "not_found", Message: "session not found"}}); err != nil {
-			t.Errorf("write subscribe error: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: subReq.ID, OK: false, Error: &gwError{Code: "not_found", Message: "session not found"}}) {
 			return
 		}
 
@@ -3529,8 +3835,7 @@ func TestReconnectGatewayReportsReplacementWhenSessionMissing(t *testing.T) {
 			return
 		}
 		createPayload, _ := json.Marshal(map[string]string{"key": "session-2"})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: createReq.ID, OK: true, Payload: createPayload}); err != nil {
-			t.Errorf("write create response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: createReq.ID, OK: true, Payload: createPayload}) {
 			return
 		}
 
@@ -3543,8 +3848,7 @@ func TestReconnectGatewayReportsReplacementWhenSessionMissing(t *testing.T) {
 			t.Errorf("request method = %q, want sessions.subscribe", resubReq.Method)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: resubReq.ID, OK: true}); err != nil {
-			t.Errorf("write resubscribe response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: resubReq.ID, OK: true}) {
 			return
 		}
 		<-ctx.Done()
@@ -3606,8 +3910,7 @@ func TestReadLoopAnnouncesSessionReplacementOnBackgroundReconnect(t *testing.T) 
 
 		connID := connections.Add(1)
 		challengePayload, _ := json.Marshal(map[string]string{"nonce": "nonce"})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "event", Event: "connect.challenge", Payload: challengePayload}); err != nil {
-			t.Errorf("write challenge: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "connect.challenge", Payload: challengePayload}) {
 			return
 		}
 		var connectReq gwFrame
@@ -3615,8 +3918,7 @@ func TestReadLoopAnnouncesSessionReplacementOnBackgroundReconnect(t *testing.T) 
 			t.Errorf("read connect request: %v", err)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: connectReq.ID, OK: true}); err != nil {
-			t.Errorf("write connect response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: connectReq.ID, OK: true}) {
 			return
 		}
 
@@ -3637,8 +3939,7 @@ func TestReadLoopAnnouncesSessionReplacementOnBackgroundReconnect(t *testing.T) 
 			t.Errorf("request method = %q, want sessions.subscribe", subReq.Method)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: subReq.ID, OK: false, Error: &gwError{Code: "not_found", Message: "session not found"}}); err != nil {
-			t.Errorf("write subscribe error: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: subReq.ID, OK: false, Error: &gwError{Code: "not_found", Message: "session not found"}}) {
 			return
 		}
 
@@ -3652,8 +3953,7 @@ func TestReadLoopAnnouncesSessionReplacementOnBackgroundReconnect(t *testing.T) 
 			return
 		}
 		createPayload, _ := json.Marshal(map[string]string{"key": "session-2"})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: createReq.ID, OK: true, Payload: createPayload}); err != nil {
-			t.Errorf("write create response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: createReq.ID, OK: true, Payload: createPayload}) {
 			return
 		}
 
@@ -3666,8 +3966,7 @@ func TestReadLoopAnnouncesSessionReplacementOnBackgroundReconnect(t *testing.T) 
 			t.Errorf("request method = %q, want sessions.subscribe", resubReq.Method)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: resubReq.ID, OK: true}); err != nil {
-			t.Errorf("write resubscribe response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: resubReq.ID, OK: true}) {
 			return
 		}
 		<-ctx.Done()
@@ -3784,8 +4083,7 @@ func TestNewGatewaySessionReadLoopOutlivesAttemptTimeout(t *testing.T) {
 		ctx := r.Context()
 
 		challengePayload, _ := json.Marshal(map[string]string{"nonce": "nonce"})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "event", Event: "connect.challenge", Payload: challengePayload}); err != nil {
-			t.Errorf("write challenge: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "connect.challenge", Payload: challengePayload}) {
 			return
 		}
 		for {
@@ -3795,8 +4093,7 @@ func TestNewGatewaySessionReadLoopOutlivesAttemptTimeout(t *testing.T) {
 			}
 			switch req.Method {
 			case "connect", "sessions.subscribe", "sessions.get":
-				if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: req.ID, OK: true}); err != nil {
-					t.Errorf("write %s response: %v", req.Method, err)
+				if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: req.ID, OK: true}) {
 					return
 				}
 				if req.Method == "sessions.get" {
@@ -3804,15 +4101,13 @@ func TestNewGatewaySessionReadLoopOutlivesAttemptTimeout(t *testing.T) {
 				}
 			case "sessions.create":
 				payload, _ := json.Marshal(map[string]string{"key": "session-1"})
-				if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: req.ID, OK: true, Payload: payload}); err != nil {
-					t.Errorf("write sessions.create response: %v", err)
+				if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: req.ID, OK: true, Payload: payload}) {
 					return
 				}
 			case "sessions.describe":
 				// setReady() kicks off an async context-usage poll; answer it so
 				// it doesn't trip the "unexpected request method" default below.
-				if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: req.ID, OK: true}); err != nil {
-					t.Errorf("write sessions.describe response: %v", err)
+				if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: req.ID, OK: true}) {
 					return
 				}
 			default:
@@ -3870,8 +4165,7 @@ func TestGatewaySessionRetriesSendAfterClosedGatewayWrite(t *testing.T) {
 		connID := connections.Add(1)
 		ctx := r.Context()
 		challengePayload, _ := json.Marshal(map[string]string{"nonce": "nonce"})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "event", Event: "connect.challenge", Payload: challengePayload}); err != nil {
-			t.Errorf("write challenge: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "connect.challenge", Payload: challengePayload}) {
 			return
 		}
 		var connectReq gwFrame
@@ -3883,8 +4177,7 @@ func TestGatewaySessionRetriesSendAfterClosedGatewayWrite(t *testing.T) {
 			t.Errorf("first request method = %q, want connect", connectReq.Method)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: connectReq.ID, OK: true}); err != nil {
-			t.Errorf("write connect response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: connectReq.ID, OK: true}) {
 			return
 		}
 
@@ -3904,8 +4197,7 @@ func TestGatewaySessionRetriesSendAfterClosedGatewayWrite(t *testing.T) {
 			t.Errorf("reconnect request method = %q, want sessions.subscribe", subReq.Method)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: subReq.ID, OK: true}); err != nil {
-			t.Errorf("write subscribe response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: subReq.ID, OK: true}) {
 			return
 		}
 
@@ -3919,8 +4211,7 @@ func TestGatewaySessionRetriesSendAfterClosedGatewayWrite(t *testing.T) {
 			return
 		}
 		acceptedSends.Add(1)
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: sendReq.ID, OK: true}); err != nil {
-			t.Errorf("write sessions.send response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: sendReq.ID, OK: true}) {
 			return
 		}
 
@@ -3929,8 +4220,7 @@ func TestGatewaySessionRetriesSendAfterClosedGatewayWrite(t *testing.T) {
 			"sessionKey": "session-1",
 			"data":       map[string]string{"delta": "hello"},
 		})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "event", Event: "agent", Payload: assistantPayload}); err != nil {
-			t.Errorf("write assistant event: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: assistantPayload}) {
 			return
 		}
 		endPayload, _ := json.Marshal(map[string]interface{}{
@@ -3938,8 +4228,7 @@ func TestGatewaySessionRetriesSendAfterClosedGatewayWrite(t *testing.T) {
 			"sessionKey": "session-1",
 			"data":       map[string]string{"phase": "end"},
 		})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "event", Event: "agent", Payload: endPayload}); err != nil {
-			t.Errorf("write lifecycle event: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: endPayload}) {
 			return
 		}
 		<-testDone
@@ -4017,6 +4306,133 @@ func TestGatewaySessionRetriesSendAfterClosedGatewayWrite(t *testing.T) {
 	}
 }
 
+// A turn registered in flight before a gateway reconnect, but whose
+// sessions.send is only written after it, must not inherit the old
+// connection's disconnect: the new connection accepts the turn exactly once
+// and its reply is the result.
+func TestGatewaySessionSendStalledAcrossReconnectIsNotFailedByOldDisconnect(t *testing.T) {
+	var connections atomic.Int32
+	var acceptedSends atomic.Int32
+	dropFirst := make(chan struct{})
+	testDone := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Errorf("accept websocket: %v", err)
+			return
+		}
+		defer conn.CloseNow()
+
+		connID := connections.Add(1)
+		write := func(frame gwFrame) bool { return writeTestFrame(t, conn, frame) }
+		read := func(method string) (gwFrame, bool) {
+			var req gwFrame
+			if err := wsjson.Read(r.Context(), conn, &req); err != nil || req.Method != method {
+				t.Errorf("gateway %d read %s: method=%q err=%v", connID, method, req.Method, err)
+				return req, false
+			}
+			return req, true
+		}
+
+		if !write(gwFrame{Type: "event", Event: "connect.challenge", Payload: mustJSON(map[string]string{"nonce": "nonce"})}) {
+			return
+		}
+		connectReq, ok := read("connect")
+		if !ok || !write(gwFrame{Type: "res", ID: connectReq.ID, OK: true}) {
+			return
+		}
+		if connID == 1 {
+			<-dropFirst
+			return
+		}
+
+		subReq, ok := read("sessions.subscribe")
+		if !ok || !write(gwFrame{Type: "res", ID: subReq.ID, OK: true}) {
+			return
+		}
+		sendReq, ok := read("sessions.send")
+		if !ok {
+			return
+		}
+		acceptedSends.Add(1)
+		if !write(gwFrame{Type: "res", ID: sendReq.ID, OK: true}) {
+			return
+		}
+		if !write(gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]any{
+			"stream": "assistant", "sessionKey": "session-1", "data": map[string]string{"delta": "hello"},
+		})}) {
+			return
+		}
+		if !write(gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]any{
+			"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "end"},
+		})}) {
+			return
+		}
+		<-testDone
+	}))
+	defer srv.Close()
+	defer close(testDone)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	client := &gatewayClient{
+		addr:  strings.TrimPrefix(srv.URL, "http://"),
+		token: "token",
+		device: &deviceIdentity{
+			DeviceID:      "device-1",
+			PublicKeyPem:  testPEM("PUBLIC KEY"),
+			PrivateKeyPem: testPEM("PRIVATE KEY"),
+		},
+		home: t.TempDir(),
+	}
+	firstConn, err := client.connectToGateway(ctx)
+	if err != nil {
+		t.Fatalf("connect to gateway: %v", err)
+	}
+	gs := &gatewaySession{
+		client:     client,
+		sessionKey: "session-1",
+		conn:       firstConn,
+		pending:    make(map[string]chan gwFrame),
+	}
+	go gs.readLoop(ctx)
+
+	// Stall the first send, with its turn already in flight, until readLoop has
+	// seen the first gateway drop and installed the second connection.
+	var stalled atomic.Bool
+	oldHook := beforeSessionSendHook
+	t.Cleanup(func() { beforeSessionSendHook = oldHook })
+	beforeSessionSendHook = func() {
+		if !stalled.CompareAndSwap(false, true) {
+			return
+		}
+		close(dropFirst)
+		for gs.isCurrentConn(firstConn) {
+			if ctx.Err() != nil {
+				t.Error("readLoop did not reconnect after the first gateway dropped")
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	reply, err := gs.SendMessage(ctx, "hi", "", nil, nil)
+	if err != nil {
+		t.Fatalf("SendMessage returned error for a turn the gateway accepted: %v", err)
+	}
+	if reply != "hello" {
+		t.Fatalf("reply = %q, want hello", reply)
+	}
+	if got := acceptedSends.Load(); got != 1 {
+		t.Fatalf("accepted sends = %d, want 1", got)
+	}
+	if got := connections.Load(); got != 2 {
+		t.Fatalf("connections = %d, want 2", got)
+	}
+}
+
 // TestSendMessageAnnouncesSessionReplacementOnReconnect covers the
 // SendMessage call site specifically: a retryable send-write failure forces
 // a reconnect, and when that reconnect finds the session gone it must still
@@ -4037,8 +4453,7 @@ func TestSendMessageAnnouncesSessionReplacementOnReconnect(t *testing.T) {
 
 		connID := connections.Add(1)
 		challengePayload, _ := json.Marshal(map[string]string{"nonce": "nonce"})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "event", Event: "connect.challenge", Payload: challengePayload}); err != nil {
-			t.Errorf("write challenge: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "connect.challenge", Payload: challengePayload}) {
 			return
 		}
 		var connectReq gwFrame
@@ -4046,8 +4461,7 @@ func TestSendMessageAnnouncesSessionReplacementOnReconnect(t *testing.T) {
 			t.Errorf("read connect request: %v", err)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: connectReq.ID, OK: true}); err != nil {
-			t.Errorf("write connect response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: connectReq.ID, OK: true}) {
 			return
 		}
 
@@ -4068,8 +4482,7 @@ func TestSendMessageAnnouncesSessionReplacementOnReconnect(t *testing.T) {
 			t.Errorf("request method = %q, want sessions.subscribe", subReq.Method)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: subReq.ID, OK: false, Error: &gwError{Code: "not_found", Message: "session not found"}}); err != nil {
-			t.Errorf("write subscribe error: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: subReq.ID, OK: false, Error: &gwError{Code: "not_found", Message: "session not found"}}) {
 			return
 		}
 
@@ -4083,8 +4496,7 @@ func TestSendMessageAnnouncesSessionReplacementOnReconnect(t *testing.T) {
 			return
 		}
 		createPayload, _ := json.Marshal(map[string]string{"key": "session-2"})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: createReq.ID, OK: true, Payload: createPayload}); err != nil {
-			t.Errorf("write create response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: createReq.ID, OK: true, Payload: createPayload}) {
 			return
 		}
 
@@ -4097,8 +4509,7 @@ func TestSendMessageAnnouncesSessionReplacementOnReconnect(t *testing.T) {
 			t.Errorf("request method = %q, want sessions.subscribe", resubReq.Method)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: resubReq.ID, OK: true}); err != nil {
-			t.Errorf("write resubscribe response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: resubReq.ID, OK: true}) {
 			return
 		}
 		close(resubscribeDone)
@@ -4116,8 +4527,7 @@ func TestSendMessageAnnouncesSessionReplacementOnReconnect(t *testing.T) {
 			}
 			if req.Method == "sessions.describe" {
 				describePayload, _ := json.Marshal(map[string]interface{}{"session": map[string]interface{}{}})
-				if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: req.ID, OK: true, Payload: describePayload}); err != nil {
-					t.Errorf("write sessions.describe response: %v", err)
+				if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: req.ID, OK: true, Payload: describePayload}) {
 					return
 				}
 				continue
@@ -4129,8 +4539,7 @@ func TestSendMessageAnnouncesSessionReplacementOnReconnect(t *testing.T) {
 			t.Errorf("retry request method = %q, want sessions.send", sendReq.Method)
 			return
 		}
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "res", ID: sendReq.ID, OK: true}); err != nil {
-			t.Errorf("write sessions.send response: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: sendReq.ID, OK: true}) {
 			return
 		}
 		assistantPayload, _ := json.Marshal(map[string]interface{}{
@@ -4138,8 +4547,7 @@ func TestSendMessageAnnouncesSessionReplacementOnReconnect(t *testing.T) {
 			"sessionKey": "session-2",
 			"data":       map[string]string{"delta": "hello"},
 		})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "event", Event: "agent", Payload: assistantPayload}); err != nil {
-			t.Errorf("write assistant event: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: assistantPayload}) {
 			return
 		}
 		endPayload, _ := json.Marshal(map[string]interface{}{
@@ -4147,8 +4555,7 @@ func TestSendMessageAnnouncesSessionReplacementOnReconnect(t *testing.T) {
 			"sessionKey": "session-2",
 			"data":       map[string]string{"phase": "end"},
 		})
-		if err := wsjson.Write(ctx, conn, gwFrame{Type: "event", Event: "agent", Payload: endPayload}); err != nil {
-			t.Errorf("write lifecycle event: %v", err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: endPayload}) {
 			return
 		}
 		// Drain and answer any further requests (e.g. a still-pending
@@ -4583,12 +4990,10 @@ func TestGatewaySessionAbortsTurnKeyAfterConcurrentRotation(t *testing.T) {
 			t.Errorf("read sessions.send: method=%q err=%v", send.Method, err)
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: send.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: send.ID, OK: true}) {
 			return
 		}
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": lifecycleErr}})}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "event", Event: "agent", Payload: mustJSON(map[string]interface{}{"stream": "lifecycle", "sessionKey": "session-1", "data": map[string]string{"phase": "error", "error": lifecycleErr}})}) {
 			return
 		}
 		var abort gwFrame
@@ -4601,8 +5006,7 @@ func TestGatewaySessionAbortsTurnKeyAfterConcurrentRotation(t *testing.T) {
 		}
 		_ = json.Unmarshal(abort.Params, &params)
 		abortKey <- params.Key
-		if err := wsjson.Write(r.Context(), conn, gwFrame{Type: "res", ID: abort.ID, OK: true}); err != nil {
-			t.Error(err)
+		if !writeTestFrame(t, conn, gwFrame{Type: "res", ID: abort.ID, OK: true}) {
 			return
 		}
 		// Answer the rotation's sessions.create so SendMessage can finish.
@@ -4630,5 +5034,116 @@ func TestGatewaySessionAbortsTurnKeyAfterConcurrentRotation(t *testing.T) {
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("no sessions.abort observed")
+	}
+}
+
+func TestParseSessionCacheTokens(t *testing.T) {
+	read, write, err := parseSessionCacheTokens([]byte(`{"sessions":[{"key":"k","usage":{"input":10,"output":5,"cacheRead":1200,"cacheWrite":300,"totalCost":0}}]}`))
+	if err != nil || read == nil || write == nil || *read != 1200 || *write != 300 {
+		t.Fatalf("got %v %v %v, want 1200 300", read, write, err)
+	}
+	if _, _, err := parseSessionCacheTokens([]byte(`{"sessions":[{"key":"k","usage":null}]}`)); err == nil {
+		t.Fatal("missing usage must be an error, not zero cache tokens")
+	}
+}
+
+func TestGatewayCostUnknown(t *testing.T) {
+	n, zero, cost := 10, 0.0, 0.5
+	for _, tc := range []struct {
+		usage gatewayUsage
+		want  bool
+	}{
+		{gatewayUsage{inputTokens: &n, estimatedCostUSD: &zero}, true},
+		{gatewayUsage{outputTokens: &n}, true},
+		{gatewayUsage{inputTokens: &n, estimatedCostUSD: &cost}, false},
+		{gatewayUsage{estimatedCostUSD: &zero}, false},
+	} {
+		if got := tc.usage.gatewayCostUnknown(); got != tc.want {
+			t.Errorf("%+v: got %v, want %v", tc.usage, got, tc.want)
+		}
+	}
+}
+
+func TestNeedsCacheTokensAfterGatewayPricing(t *testing.T) {
+	n, cost, read := 10, 0.5, 100
+	priced := gatewayUsage{sessionKey: "a", inputTokens: &n, estimatedCostUSD: &cost}
+	if priced.needsCacheTokens(gatewayUsage{sessionKey: "a"}) {
+		t.Fatal("gateway-priced session without counters must not poll")
+	}
+	if !priced.needsCacheTokens(gatewayUsage{sessionKey: "a", cacheReadTokens: &read}) {
+		t.Fatal("gateway-priced turn after counters must keep the cache baseline current")
+	}
+	if priced.needsCacheTokens(gatewayUsage{sessionKey: "b", cacheReadTokens: &read}) {
+		t.Fatal("another session's counters must not trigger polling")
+	}
+}
+
+func TestNewTurnSince(t *testing.T) {
+	a, b := 10, 20
+	prev := gatewayUsage{sessionKey: "s", inputTokens: &a, outputTokens: &a}
+	if (gatewayUsage{sessionKey: "s", inputTokens: &a, outputTokens: &a}).newTurnSince(prev) {
+		t.Fatal("same totals are the same turn")
+	}
+	if !(gatewayUsage{sessionKey: "s", inputTokens: &b, outputTokens: &a}).newTurnSince(prev) {
+		t.Fatal("changed input totals are a new turn")
+	}
+	if !(gatewayUsage{sessionKey: "s", inputTokens: &a}).newTurnSince(prev) {
+		t.Fatal("a dropped output total is a new turn")
+	}
+}
+
+func TestMaxIntPtr(t *testing.T) {
+	one, two := 1, 2
+	if got := maxIntPtr(&two, &one); *got != 2 {
+		t.Fatalf("max(2,1) = %d", *got)
+	}
+	if got := maxIntPtr(nil, &one); *got != 1 {
+		t.Fatalf("max(nil,1) = %d", *got)
+	}
+	if got := maxIntPtr(&one, nil); *got != 1 {
+		t.Fatalf("max(1,nil) = %d", *got)
+	}
+	if maxIntPtr(nil, nil) != nil {
+		t.Fatal("max(nil,nil) must stay nil")
+	}
+}
+
+func TestInstalledCodexPluginIncludesStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake")
+	}
+	fakeBin := t.TempDir()
+	script := "#!/bin/sh\necho 'plugin codex not found' >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(fakeBin, "openclaw"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	_, err := installedCodexPlugin()
+	if err == nil || !strings.Contains(err.Error(), "plugin codex not found") {
+		t.Fatalf("installedCodexPlugin error = %v, want stderr included", err)
+	}
+}
+
+func TestInstalledCodexPluginReadsNestedAndFlatOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake")
+	}
+	for name, output := range map[string]string{
+		"nested":                 `{"plugin":{"id":"codex","version":"1.2.3","origin":"global","rootDir":"/r"}}`,
+		"flat":                   `{"id":"codex","version":"1.2.3","origin":"global","rootDir":"/r"}`,
+		"nested without version": `{"plugin":{"id":"codex","origin":"config"},"version":"1.2.3","origin":"global","rootDir":"/r"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			fakeBin := t.TempDir()
+			script := "#!/bin/sh\nprintf '%s\\n' '" + output + "'\n"
+			if err := os.WriteFile(filepath.Join(fakeBin, "openclaw"), []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			info, err := installedCodexPlugin()
+			if err != nil || info != (codexPluginInfo{Version: "1.2.3", Origin: "global", RootDir: "/r"}) {
+				t.Fatalf("installedCodexPlugin() = %+v, %v", info, err)
+			}
+		})
 	}
 }
