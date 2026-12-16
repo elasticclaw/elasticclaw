@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -147,14 +148,6 @@ func ValidateWorkflow(wf *Workflow) (*ResolvedWorkflow, error) {
 		}
 		if err := validateNoTranscriptFacts(fmt.Sprintf("states.%s.invariant", name), st.Invariant); err != nil {
 			return nil, fmt.Errorf("workflow %q: %w", wf.Name, err)
-		}
-		if st.Model != nil {
-			if st.Terminal {
-				return nil, fmt.Errorf("workflow %q: states.%s.model %q: model is not allowed on terminal stages", wf.Name, name, *st.Model)
-			}
-			if _, err := types.ParseStageModel(*st.Model); err != nil {
-				return nil, fmt.Errorf("workflow %q: states.%s.model %q: %w", wf.Name, name, *st.Model, err)
-			}
 		}
 	}
 
@@ -626,6 +619,37 @@ func ValidateWorkflowAgainstWorkspace(wf *Workflow, rws *ResolvedWorkspace) (*Re
 	return resolved, nil
 }
 
+// ValidateStateModels applies the state `model` rules: a present model must be
+// a valid `provider/model` (ParseStageModel) and is not allowed on terminal
+// states. Only save paths call it. ValidateWorkflow, which also runs for the
+// pinned workflow of every live run, does not check models, so an invalid
+// model (a provider later dropped from StageModelProviders, or a file pushed
+// straight to the workspace repo) never blocks a run; the claw's provider set
+// derivation skips it with a log line instead.
+func ValidateStateModels(wf *Workflow) error {
+	if wf == nil {
+		return nil
+	}
+	names := make([]string, 0, len(wf.States))
+	for name := range wf.States {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		st := wf.States[name]
+		if st.Model == nil {
+			continue
+		}
+		if st.Terminal {
+			return fmt.Errorf("workflow %q: states.%s.model %q: model is not allowed on terminal stages", wf.Name, name, *st.Model)
+		}
+		if _, err := types.ParseStageModel(*st.Model); err != nil {
+			return fmt.Errorf("workflow %q: states.%s.model %q: %w", wf.Name, name, *st.Model, err)
+		}
+	}
+	return nil
+}
+
 // ParseAndValidateWorkflow is the shipped entry point for workflow-only validation.
 func ParseAndValidateWorkflow(data []byte) (*ResolvedWorkflow, error) {
 	wf, err := ParseWorkflow(data)
@@ -647,6 +671,32 @@ func ParseAndValidateWorkflowPair(workflowData, workspaceData []byte) (*Resolved
 	}
 	rwf, err := ValidateWorkflowAgainstWorkspace(wf, rws)
 	if err != nil {
+		return nil, rws, err
+	}
+	return rwf, rws, nil
+}
+
+// ParseAndValidateWorkflowForSave is ParseAndValidateWorkflow plus the
+// save-only state `model` rules (ValidateStateModels).
+func ParseAndValidateWorkflowForSave(data []byte) (*ResolvedWorkflow, error) {
+	rwf, err := ParseAndValidateWorkflow(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateStateModels(rwf.Workflow); err != nil {
+		return nil, err
+	}
+	return rwf, nil
+}
+
+// ParseAndValidateWorkflowPairForSave is ParseAndValidateWorkflowPair plus the
+// save-only state `model` rules (ValidateStateModels).
+func ParseAndValidateWorkflowPairForSave(workflowData, workspaceData []byte) (*ResolvedWorkflow, *ResolvedWorkspace, error) {
+	rwf, rws, err := ParseAndValidateWorkflowPair(workflowData, workspaceData)
+	if err != nil {
+		return nil, rws, err
+	}
+	if err := ValidateStateModels(rwf.Workflow); err != nil {
 		return nil, rws, err
 	}
 	return rwf, rws, nil

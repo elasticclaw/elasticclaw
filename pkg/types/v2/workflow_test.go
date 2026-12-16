@@ -1016,24 +1016,28 @@ states:
 			if err != nil {
 				t.Fatalf("ParseWorkflow: %v\n%s", err, doc)
 			}
-			_, err = v2.ValidateWorkflow(wf)
+			// Runtime validation (pinned workflows of live runs) never rejects a model.
+			if _, err := v2.ValidateWorkflow(wf); err != nil {
+				t.Fatalf("ValidateWorkflow error = %v, want nil: models are checked on save only", err)
+			}
+			err = v2.ValidateStateModels(wf)
 			if tc.wantErr == "" {
 				if err != nil {
-					t.Fatalf("ValidateWorkflow error = %v, want nil", err)
+					t.Fatalf("ValidateStateModels error = %v, want nil", err)
 				}
 				return
 			}
 			if err == nil {
-				t.Fatalf("ValidateWorkflow = nil, want error containing %q", tc.wantErr)
+				t.Fatalf("ValidateStateModels = nil, want error containing %q", tc.wantErr)
 			}
 			msg := err.Error()
 			for _, want := range []string{tc.wantErr, `workflow "state-model-wf"`, "states." + stateID + ".model"} {
 				if !strings.Contains(msg, want) {
-					t.Fatalf("ValidateWorkflow error = %q, want it to contain %q", msg, want)
+					t.Fatalf("ValidateStateModels error = %q, want it to contain %q", msg, want)
 				}
 			}
 			if strings.ContainsAny(msg, "\n\r") {
-				t.Fatalf("ValidateWorkflow error contains a raw line break: %q", msg)
+				t.Fatalf("ValidateStateModels error contains a raw line break: %q", msg)
 			}
 		})
 	}
@@ -1048,21 +1052,32 @@ func TestValidateWorkflowAgainstWorkspaceRejectsStateModel(t *testing.T) {
 		return []byte(strings.Replace(validWorkflowYAML, anchor, anchor+"    model: "+model+"\n", 1))
 	}
 
-	if _, _, err := v2.ParseAndValidateWorkflowPair(withModel("openai/gpt-5.5"), []byte(validWorkspaceYAML)); err != nil {
+	if _, _, err := v2.ParseAndValidateWorkflowPairForSave(withModel("openai/gpt-5.5"), []byte(validWorkspaceYAML)); err != nil {
 		t.Fatalf("pair with valid state model: %v", err)
 	}
 
-	ws, err := v2.ParseAndValidateWorkspace([]byte(validWorkspaceYAML))
-	if err != nil {
-		t.Fatalf("workspace: %v", err)
-	}
-	wf, err := v2.ParseWorkflow(withModel("codex/x"))
-	if err != nil {
-		t.Fatalf("ParseWorkflow: %v", err)
-	}
-	_, err = v2.ValidateWorkflowAgainstWorkspace(wf, ws)
+	_, _, err := v2.ParseAndValidateWorkflowPairForSave(withModel("codex/x"), []byte(validWorkspaceYAML))
 	if err == nil || !strings.Contains(err.Error(), "states.implementing.model") || !strings.Contains(err.Error(), "codex/* is a CLI runtime") {
-		t.Fatalf("pair validation error = %v, want codex rejection naming states.implementing.model", err)
+		t.Fatalf("save pair validation error = %v, want codex rejection naming states.implementing.model", err)
+	}
+	// The runtime entry points (run start, pinned workflow load, delivery,
+	// evidence, activation, timeout) accept the same document.
+	if _, _, err := v2.ParseAndValidateWorkflowPair(withModel("codex/x"), []byte(validWorkspaceYAML)); err != nil {
+		t.Fatalf("runtime pair validation rejected a state model: %v", err)
+	}
+}
+
+// A pinned workflow whose model became invalid after the run started (a
+// provider dropped from the allowlist, or a file pushed straight to the
+// workspace repo) must still load for the live run; only saving rejects it.
+func TestPinnedWorkflowWithInvalidStateModelStillLoads(t *testing.T) {
+	const anchor = "    description: Work is in progress.\n"
+	doc := []byte(strings.Replace(validWorkflowYAML, anchor, anchor+"    model: unknown/x\n", 1))
+	if _, err := v2.ParseAndValidateWorkflow(doc); err != nil {
+		t.Fatalf("runtime load rejected a pinned workflow with model unknown/x: %v", err)
+	}
+	if _, err := v2.ParseAndValidateWorkflowForSave(doc); err == nil || !strings.Contains(err.Error(), `unknown provider "unknown"`) {
+		t.Fatalf("save validation = %v, want the unknown provider rejection", err)
 	}
 }
 
@@ -1075,8 +1090,7 @@ func TestParseWorkflowNullStateModelIsRejectedAsEmpty(t *testing.T) {
 	if wf.States["work"].Model == nil || *wf.States["work"].Model != "" {
 		t.Fatalf("null model must be present and empty, got %v", wf.States["work"].Model)
 	}
-	_, err = v2.ValidateWorkflow(wf)
-	if err == nil || !strings.Contains(err.Error(), "model must not be empty") {
-		t.Fatalf("ValidateWorkflow() = %v, want model must not be empty", err)
+	if err := v2.ValidateStateModels(wf); err == nil || !strings.Contains(err.Error(), "model must not be empty") {
+		t.Fatalf("ValidateStateModels() = %v, want model must not be empty", err)
 	}
 }

@@ -189,18 +189,18 @@ func convertWorkflowV1ToV2(data []byte, opts Options) (Result, error) {
 		if len(opts.WorkspaceYAML) > 0 {
 			wsVer, err := DetectVersion(opts.WorkspaceYAML)
 			if err == nil && wsVer == "2" {
-				if _, _, err := v2.ParseAndValidateWorkflowPair(tmp, opts.WorkspaceYAML); err != nil {
+				if _, _, err := v2.ParseAndValidateWorkflowPairForSave(tmp, opts.WorkspaceYAML); err != nil {
 					return Result{}, fmt.Errorf("converted workflow failed v2 pair validation: %w", err)
 				}
 			} else {
-				if _, err := v2.ParseAndValidateWorkflow(tmp); err != nil {
+				if _, err := v2.ParseAndValidateWorkflowForSave(tmp); err != nil {
 					return Result{}, fmt.Errorf("converted workflow failed v2 validation: %w", err)
 				}
 				if wsVer == "v1" {
 					appendWarning(&warnings, "workspace document is still v1; convert the workspace first for pair validation of pipelines/connections")
 				}
 			}
-		} else if _, err := v2.ParseAndValidateWorkflow(tmp); err != nil {
+		} else if _, err := v2.ParseAndValidateWorkflowForSave(tmp); err != nil {
 			return Result{}, fmt.Errorf("converted workflow failed v2 validation: %w", err)
 		}
 	}
