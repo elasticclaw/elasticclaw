@@ -333,6 +333,34 @@ func TestTaskRunUsageCostCorrectionTargetsOriginalModelBucket(t *testing.T) {
 	}
 }
 
+// A model id that sanitizing changes must keep its static price: pricing uses
+// the raw id, and only the stored label is sanitized.
+func TestTaskRunUsageSanitizedModelKeepsHubPricing(t *testing.T) {
+	for _, model := range []string{"claude-sonnet-5-5[1m]", "claude-sonnet-5-5 (beta)", "anthropic/claude-sonnet-5-5" + strings.Repeat("x", 200)} {
+		t.Run(model[:min(len(model), 40)], func(t *testing.T) {
+			s, db, claw := newUsageTestServer(t)
+			defer db.Close()
+			snap := usageSnapshot("a", 1_000_000, 100_000, 1_100_000, model)
+			snap.EstimatedCostUSD = ptr(0.0)
+			if err := s.recordTaskRunUsage(claw, snap); err != nil {
+				t.Fatal(err)
+			}
+			var cost float64
+			var source, stored string
+			if err := db.QueryRow(`SELECT estimated_cost_usd,cost_source,model FROM task_run_usage WHERE session_key='a'`).Scan(&cost, &source, &stored); err != nil {
+				t.Fatal(err)
+			}
+			const want = 19.5 // same as TestTaskRunUsageZeroGatewayCostFallsBackToHubPricing
+			if math.Abs(cost-want) > 1e-9 || source != "hub_pricing" {
+				t.Fatalf("cost=%v source=%q, want %v hub_pricing", cost, source, want)
+			}
+			if stored != normalizeTaskRunUsageModel(model) {
+				t.Fatalf("stored model = %q, want the sanitized %q", stored, normalizeTaskRunUsageModel(model))
+			}
+		})
+	}
+}
+
 func TestTaskRunUsageZeroGatewayCostFallsBackToHubPricing(t *testing.T) {
 	s, db, claw := newUsageTestServer(t)
 	defer db.Close()
@@ -450,14 +478,19 @@ func TestNormalizeTaskRunUsageProviderAndModel(t *testing.T) {
 		{"openai/gpt-5.5", "openai/gpt-5.5"},
 		{"Claude-Opus:latest+v2", "Claude-Opus:latest+v2"},
 		{strings.Repeat("m", 128), strings.Repeat("m", 128)},
-		{strings.Repeat("m", 129), "unknown"},
-		{"gpt 5", "unknown"},
-		{`gpt-"5"`, "unknown"},
-		{"'gpt-5'", "unknown"},
-		{"-gpt-5", "unknown"},
-		{"<script>", "unknown"},
+		{strings.Repeat("m", 129), strings.Repeat("m", 128)},
+		{"claude-opus-4-6[1m]", "claude-opus-4-6[1m]"},
+		{"claude-sonnet-4-5@20250929", "claude-sonnet-4-5@20250929"},
+		{"gpt 5", "gpt5"},
+		{`gpt-"5"`, "gpt-5"},
+		{"'gpt-5'", "gpt-5"},
+		{"-gpt-5", "gpt-5"},
+		{"<script>", "script"},
+		{"\"'<> ", "unknown"},
+		{"[@]-", "unknown"},
 		{"other", "unknown"},
 		{"OTHER", "unknown"},
+		{"o t h e r", "unknown"},
 		{"other-model", "other-model"},
 	} {
 		if got := normalizeTaskRunUsageModel(tc.in); got != tc.want {
@@ -482,9 +515,10 @@ func TestRecordTaskRunUsageNormalizesForgedProviderAndModel(t *testing.T) {
 		{"script", "<script>", "claude-sonnet-4-6", "unknown", "claude-sonnet-4-6"},
 		{"space", "a b", "claude-sonnet-4-6", "unknown", "claude-sonnet-4-6"},
 		{"huge", strings.Repeat("x", 10*1024), "claude-sonnet-4-6", "unknown", "claude-sonnet-4-6"},
-		{"model-space", "anthropic", "claude sonnet", "anthropic", "unknown"},
-		{"model-quote", "anthropic", `claude"sonnet`, "anthropic", "unknown"},
-		{"model-long", "anthropic", strings.Repeat("m", 129), "anthropic", "unknown"},
+		{"model-space", "anthropic", "claude sonnet", "anthropic", "claudesonnet"},
+		{"model-quote", "anthropic", `claude"sonnet`, "anthropic", "claudesonnet"},
+		{"model-long", "anthropic", strings.Repeat("m", 129), "anthropic", strings.Repeat("m", 128)},
+		{"model-nothing-left", "anthropic", `"<>"`, "anthropic", "unknown"},
 		{"forged-other", "OTHER", "Other", "unknown", "unknown"},
 		// Not reported stays empty (contract change A5); the costs API maps it to unknown.
 		{"empty", "", "", "", ""},

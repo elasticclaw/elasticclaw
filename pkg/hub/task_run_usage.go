@@ -12,7 +12,10 @@ import (
 	"github.com/google/uuid"
 )
 
-var unmatchedUsagePriceModels sync.Map
+var (
+	unmatchedUsagePriceModels sync.Map
+	normalizedUsageModels     sync.Map
+)
 
 const (
 	taskRunUsageUnknownLabel      = "unknown"
@@ -22,15 +25,21 @@ const (
 
 var (
 	taskRunUsageProviderPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
-	taskRunUsageModelPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$`)
+	// taskRunUsageModelDisallowed matches what a stored model id may not
+	// contain. Brackets and @ are allowed: real ids use them
+	// (claude-opus-4-6[1m], Vertex claude-x@2025...).
+	taskRunUsageModelDisallowed = regexp.MustCompile(`[^A-Za-z0-9._:/+@\[\]-]`)
 )
 
 // normalizeTaskRunUsageProvider and normalizeTaskRunUsageModel sanitize the
-// VM-reported (untrusted) provider and model before they are stored: values
-// outside the allowed charset or length, and the reserved fold label "other",
-// become "unknown". An empty value means "not reported" and stays empty, so a
-// session keeps its earlier provider and model and the costs API reports a
-// never-reported one as "unknown".
+// VM-reported (untrusted) provider and model before they are stored and shown.
+// A provider outside the allowed charset or length becomes "unknown". A model
+// loses its disallowed characters and leading punctuation and is truncated to
+// taskRunUsageModelMaxLength; it becomes "unknown" only when nothing is left.
+// The reserved fold label "other" becomes "unknown" for both. An empty value
+// means "not reported" and stays empty, so a session keeps its earlier provider
+// and model and the costs API reports a never-reported one as "unknown".
+// Pricing uses the raw model, never the sanitized one.
 func normalizeTaskRunUsageProvider(provider string) string {
 	provider = strings.TrimSpace(provider)
 	if provider == "" {
@@ -50,7 +59,11 @@ func normalizeTaskRunUsageModel(model string) string {
 	if model == "" {
 		return ""
 	}
-	if len(model) > taskRunUsageModelMaxLength || !taskRunUsageModelPattern.MatchString(model) || strings.EqualFold(model, taskRunAnalyticsCostBreakdownOther) {
+	model = strings.TrimLeft(taskRunUsageModelDisallowed.ReplaceAllString(model, ""), "._:/+@[]-")
+	if len(model) > taskRunUsageModelMaxLength {
+		model = model[:taskRunUsageModelMaxLength]
+	}
+	if model == "" || strings.EqualFold(model, taskRunAnalyticsCostBreakdownOther) {
 		return taskRunUsageUnknownLabel
 	}
 	return model
@@ -72,7 +85,13 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 		return nil
 	}
 	snapshot.ModelProvider = normalizeTaskRunUsageProvider(snapshot.ModelProvider)
-	snapshot.Model = normalizeTaskRunUsageModel(snapshot.Model)
+	rawModel := strings.TrimSpace(snapshot.Model)
+	snapshot.Model = normalizeTaskRunUsageModel(rawModel)
+	if snapshot.Model != rawModel {
+		if _, loaded := normalizedUsageModels.LoadOrStore(snapshot.Model, struct{}{}); !loaded {
+			log.Printf("[usage] normalized model id %.128q -> %q", rawModel, snapshot.Model)
+		}
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -122,9 +141,13 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 	// Cost-only corrections belong to the model and day originally charged,
 	// and the bridge omits an unreported model or provider: both keep the
 	// session's earlier value.
+	// priceModel is what modelPrice sees: the raw reported id when this
+	// snapshot's model applies, so sanitizing never drops a static price.
 	effectiveModel, effectiveProvider := snapshot.Model, snapshot.ModelProvider
+	priceModel := rawModel
 	if found && (!newRun || effectiveModel == "") {
 		effectiveModel = oldModel
+		priceModel = oldModel
 	}
 	if found && (!newRun || effectiveProvider == "") {
 		effectiveProvider = oldProvider
@@ -178,7 +201,7 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 		}
 	}
 
-	p, priced := modelPrice(tx, effectiveModel)
+	p, priced := modelPrice(tx, priceModel)
 	var cost sql.NullFloat64
 	source := oldSource
 	gatewayCostUnknown := snapshot.EstimatedCostUSD != nil && *snapshot.EstimatedCostUSD == 0 && in+out > 0
@@ -238,7 +261,7 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 		if cacheKnown && !(baseline && newRun) {
 			cache = usageCostComponents{readTokens: dRead, writeTokens: dWrite, readCost: float64(dRead) * p.cacheRead, writeCost: float64(dWrite) * p.cacheWrite}
 		} else if newRun {
-			ratio, w, err := s.fallbackCacheRatios(tx, effectiveModel, usageNow)
+			ratio, w, err := s.fallbackCacheRatios(tx, priceModel, usageNow)
 			if err != nil {
 				return err
 			}
