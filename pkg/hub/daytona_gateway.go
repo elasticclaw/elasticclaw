@@ -91,7 +91,8 @@ with open(path, 'w') as f: json.dump(cfg, f, indent=2)
 print('gateway config updated')
 PYEOF
 export NVM_DIR="/usr/local/share/nvm"; [ -s "$NVM_DIR/nvm.sh" ] && source "$NVM_DIR/nvm.sh"
-export NVM_DIR=/usr/local/share/nvm; export PATH=$NVM_DIR/current/bin:$PATH
+# OpenClaw is installed from the pinned lock into ~/.local, not the nvm global prefix.
+export NVM_DIR=/usr/local/share/nvm; export PATH=$HOME/.local/bin:$NVM_DIR/current/bin:$PATH
 mkdir -p ~/.openclaw/run
 GATEWAY_PIDFILE="$HOME/.openclaw/run/openclaw-gateway-supervisor.pid"
 if [ -s "$GATEWAY_PIDFILE" ] && kill -0 "$(cat "$GATEWAY_PIDFILE")" 2>/dev/null; then
