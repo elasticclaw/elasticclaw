@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -11,7 +12,62 @@ import (
 	"github.com/google/uuid"
 )
 
-var unmatchedUsagePriceModels sync.Map
+var (
+	unmatchedUsagePriceModels sync.Map
+	normalizedUsageModels     sync.Map
+)
+
+const (
+	taskRunUsageUnknownLabel      = "unknown"
+	taskRunUsageProviderMaxLength = 32
+	taskRunUsageModelMaxLength    = 128
+)
+
+var (
+	taskRunUsageProviderPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	// taskRunUsageModelDisallowed matches what a stored model id may not
+	// contain. Brackets and @ are allowed: real ids use them
+	// (claude-opus-4-6[1m], Vertex claude-x@2025...).
+	taskRunUsageModelDisallowed = regexp.MustCompile(`[^A-Za-z0-9._:/+@\[\]-]`)
+)
+
+// normalizeTaskRunUsageProvider and normalizeTaskRunUsageModel sanitize the
+// VM-reported (untrusted) provider and model before they are stored and shown.
+// A provider outside the allowed charset or length becomes "unknown". A model
+// loses its disallowed characters and leading punctuation and is truncated to
+// taskRunUsageModelMaxLength; it becomes "unknown" only when nothing is left.
+// The reserved fold label "other" becomes "unknown" for both. An empty value
+// means "not reported" and stays empty, so a session keeps its earlier provider
+// and model and the costs API reports a never-reported one as "unknown".
+// Pricing uses the raw model, never the sanitized one.
+func normalizeTaskRunUsageProvider(provider string) string {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		return ""
+	}
+	if len(provider) > taskRunUsageProviderMaxLength {
+		return taskRunUsageUnknownLabel
+	}
+	if provider = strings.ToLower(provider); !taskRunUsageProviderPattern.MatchString(provider) || provider == taskRunAnalyticsCostBreakdownOther {
+		return taskRunUsageUnknownLabel
+	}
+	return provider
+}
+
+func normalizeTaskRunUsageModel(model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return ""
+	}
+	model = strings.TrimLeft(taskRunUsageModelDisallowed.ReplaceAllString(model, ""), "._:/+@[]-")
+	if len(model) > taskRunUsageModelMaxLength {
+		model = model[:taskRunUsageModelMaxLength]
+	}
+	if model == "" || strings.EqualFold(model, taskRunAnalyticsCostBreakdownOther) {
+		return taskRunUsageUnknownLabel
+	}
+	return model
+}
 
 type taskRunUsageSnapshot struct {
 	SessionKey                             string
@@ -28,6 +84,14 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 	if snapshot.SessionKey == "" || (snapshot.InputTokens == nil && snapshot.OutputTokens == nil && snapshot.TotalTokens == nil) {
 		return nil
 	}
+	snapshot.ModelProvider = normalizeTaskRunUsageProvider(snapshot.ModelProvider)
+	rawModel := strings.TrimSpace(snapshot.Model)
+	snapshot.Model = normalizeTaskRunUsageModel(rawModel)
+	if snapshot.Model != rawModel {
+		if _, loaded := normalizedUsageModels.LoadOrStore(snapshot.Model, struct{}{}); !loaded {
+			log.Printf("[usage] normalized model id %.128q -> %q", rawModel, snapshot.Model)
+		}
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -42,18 +106,18 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 	}
 	var oldIn, oldOut, oldTotal, comIn, comOut, comTotal int
 	var oldCacheRead, oldCacheWrite sql.NullInt64
-	var oldModel, oldUsageDay, note string
+	var oldModel, oldProvider, oldUsageDay, note string
 	var oldCost sql.NullFloat64
 	var comCost float64
 	var committed, run, estimated usageCostComponents
 	var runEstimated bool
 	oldSource := "gateway"
-	err = tx.QueryRow(`SELECT model,input_tokens,output_tokens,total_tokens,committed_input_tokens,committed_output_tokens,committed_total_tokens,committed_cost_usd,estimated_cost_usd,cost_source,usage_day,cache_read_tokens,cache_write_tokens,cost_note,
+	err = tx.QueryRow(`SELECT model,model_provider,input_tokens,output_tokens,total_tokens,committed_input_tokens,committed_output_tokens,committed_total_tokens,committed_cost_usd,estimated_cost_usd,cost_source,usage_day,cache_read_tokens,cache_write_tokens,cost_note,
 		committed_input_cost_usd,committed_output_cost_usd,committed_cache_read_tokens,committed_cache_write_tokens,committed_cache_read_cost_usd,committed_cache_write_cost_usd,
 		run_input_cost_usd,run_output_cost_usd,run_cache_read_tokens,run_cache_write_tokens,run_cache_read_cost_usd,run_cache_write_cost_usd,run_cache_estimated,
 		est_cache_read_tokens,est_cache_write_tokens,est_cache_read_cost_usd,est_cache_write_cost_usd
 		FROM task_run_usage WHERE tenant_id=? AND run_id=? AND session_key=?`, tenant, runID, snapshot.SessionKey).Scan(
-		&oldModel, &oldIn, &oldOut, &oldTotal, &comIn, &comOut, &comTotal, &comCost, &oldCost, &oldSource, &oldUsageDay, &oldCacheRead, &oldCacheWrite, &note,
+		&oldModel, &oldProvider, &oldIn, &oldOut, &oldTotal, &comIn, &comOut, &comTotal, &comCost, &oldCost, &oldSource, &oldUsageDay, &oldCacheRead, &oldCacheWrite, &note,
 		&committed.input, &committed.output, &committed.readTokens, &committed.writeTokens, &committed.readCost, &committed.writeCost,
 		&run.input, &run.output, &run.readTokens, &run.writeTokens, &run.readCost, &run.writeCost, &runEstimated,
 		&estimated.readTokens, &estimated.writeTokens, &estimated.readCost, &estimated.writeCost)
@@ -74,10 +138,19 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 	// OpenClaw overwrites a session entry after each reply with that run's
 	// totals. total_tokens is context occupancy, not billed token usage.
 	newRun := !found || in != oldIn || out != oldOut
-	// Cost-only corrections belong to the model and day originally charged.
-	effectiveModel := snapshot.Model
+	// Cost-only corrections belong to the model and day originally charged,
+	// and the bridge omits an unreported model or provider: both keep the
+	// session's earlier value.
+	// priceModel is what modelPrice sees: the raw reported id when this
+	// snapshot's model applies, so sanitizing never drops a static price.
+	effectiveModel, effectiveProvider := snapshot.Model, snapshot.ModelProvider
+	priceModel := rawModel
 	if found && (!newRun || effectiveModel == "") {
 		effectiveModel = oldModel
+		priceModel = oldModel
+	}
+	if found && (!newRun || effectiveProvider == "") {
+		effectiveProvider = oldProvider
 	}
 	usageNow := s.reaperNow()
 	ts := usageNow.UnixMilli()
@@ -128,7 +201,7 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 		}
 	}
 
-	p, priced := modelPrice(tx, effectiveModel)
+	p, priced := modelPrice(tx, priceModel)
 	var cost sql.NullFloat64
 	source := oldSource
 	gatewayCostUnknown := snapshot.EstimatedCostUSD != nil && *snapshot.EstimatedCostUSD == 0 && in+out > 0
@@ -188,7 +261,7 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 		if cacheKnown && !(baseline && newRun) {
 			cache = usageCostComponents{readTokens: dRead, writeTokens: dWrite, readCost: float64(dRead) * p.cacheRead, writeCost: float64(dWrite) * p.cacheWrite}
 		} else if newRun {
-			ratio, w, err := s.fallbackCacheRatios(tx, effectiveModel, usageNow)
+			ratio, w, err := s.fallbackCacheRatios(tx, priceModel, usageNow)
 			if err != nil {
 				return err
 			}
@@ -211,7 +284,7 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 	approximate := estimated.cacheCost() > 0 || note != ""
 	storedRead := sql.NullInt64{Int64: cacheRead, Valid: cacheKnown}
 	storedWrite := sql.NullInt64{Int64: cacheWrite, Valid: cacheKnown}
-	_, err = tx.Exec(`INSERT INTO task_run_usage(id,tenant_id,run_id,session_key,model,model_provider,input_tokens,output_tokens,total_tokens,committed_input_tokens,committed_output_tokens,committed_total_tokens,committed_cost_usd,estimated_cost_usd,cost_source,usage_day,cache_read_tokens,cache_write_tokens,first_seen_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id,run_id,session_key) DO UPDATE SET model=excluded.model,model_provider=excluded.model_provider,input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,total_tokens=excluded.total_tokens,committed_input_tokens=excluded.committed_input_tokens,committed_output_tokens=excluded.committed_output_tokens,committed_total_tokens=excluded.committed_total_tokens,committed_cost_usd=excluded.committed_cost_usd,estimated_cost_usd=excluded.estimated_cost_usd,cost_source=excluded.cost_source,usage_day=excluded.usage_day,cache_read_tokens=excluded.cache_read_tokens,cache_write_tokens=excluded.cache_write_tokens,updated_at=excluded.updated_at`, uuid.NewString(), tenant, runID, snapshot.SessionKey, effectiveModel, snapshot.ModelProvider, in, out, total, comIn, comOut, comTotal, comCost, nullFloat(cost), source, usageDay, storedRead, storedWrite, ts, ts)
+	_, err = tx.Exec(`INSERT INTO task_run_usage(id,tenant_id,run_id,session_key,model,model_provider,input_tokens,output_tokens,total_tokens,committed_input_tokens,committed_output_tokens,committed_total_tokens,committed_cost_usd,estimated_cost_usd,cost_source,usage_day,cache_read_tokens,cache_write_tokens,first_seen_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(tenant_id,run_id,session_key) DO UPDATE SET model=excluded.model,model_provider=excluded.model_provider,input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,total_tokens=excluded.total_tokens,committed_input_tokens=excluded.committed_input_tokens,committed_output_tokens=excluded.committed_output_tokens,committed_total_tokens=excluded.committed_total_tokens,committed_cost_usd=excluded.committed_cost_usd,estimated_cost_usd=excluded.estimated_cost_usd,cost_source=excluded.cost_source,usage_day=excluded.usage_day,cache_read_tokens=excluded.cache_read_tokens,cache_write_tokens=excluded.cache_write_tokens,updated_at=excluded.updated_at`, uuid.NewString(), tenant, runID, snapshot.SessionKey, effectiveModel, effectiveProvider, in, out, total, comIn, comOut, comTotal, comCost, nullFloat(cost), source, usageDay, storedRead, storedWrite, ts, ts)
 	if err != nil {
 		return err
 	}

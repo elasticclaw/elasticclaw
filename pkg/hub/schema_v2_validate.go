@@ -39,7 +39,7 @@ func validateWorkflowDocumentAtStore(workflowData, workspaceYAML []byte) error {
 
 	// Prefer authored workspace YAML when it is v2 for full pair validation.
 	if len(strings.TrimSpace(string(workspaceYAML))) > 0 && workspaceYAMLIsV2(workspaceYAML) {
-		if _, _, err := v2.ParseAndValidateWorkflowPair(workflowData, workspaceYAML); err != nil {
+		if _, _, err := v2.ParseAndValidateWorkflowPairForSave(workflowData, workspaceYAML); err != nil {
 			return fmt.Errorf("invalid workflow v2 pair: %w", err)
 		}
 		return nil
@@ -47,7 +47,7 @@ func validateWorkflowDocumentAtStore(workflowData, workspaceYAML []byte) error {
 
 	// Workflow is v2 but workspace is not v2: require structural workflow validity,
 	// then refuse the incomplete pair (v2 workflow requires v2 workspace).
-	if _, err := v2.ParseAndValidateWorkflow(workflowData); err != nil {
+	if _, err := v2.ParseAndValidateWorkflowForSave(workflowData); err != nil {
 		return fmt.Errorf("invalid workflow v2: %w", err)
 	}
 	return fmt.Errorf("invalid workflow v2 pair: workflow schema v2 requires a workspace schema v2")

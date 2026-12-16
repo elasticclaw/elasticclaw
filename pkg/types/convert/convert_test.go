@@ -381,3 +381,63 @@ stages:
 		})
 	}
 }
+
+func TestConvertWorkflowV1ToV2CarriesStageModel(t *testing.T) {
+	input := []byte(`
+schema_version: v1
+name: stage-models
+stages:
+  - id: plan
+    entry: true
+    model: anthropic/claude-sonnet-4-6
+  - id: implement
+    model: openai/gpt-5.5
+  - id: verify
+  - id: merged
+    terminal: true
+    triggers:
+      - pr_merged: {}
+`)
+	res, err := convert.Convert(convert.KindWorkflow, input, convert.Options{To: "2"})
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	wf, err := v2.ParseWorkflow(res.Output)
+	if err != nil {
+		t.Fatalf("parse converted: %v\n%s", err, res.Output)
+	}
+	for id, want := range map[string]string{
+		"plan":      "anthropic/claude-sonnet-4-6",
+		"implement": "openai/gpt-5.5",
+	} {
+		got := wf.States[id].Model
+		if got == nil || *got != want {
+			t.Fatalf("states.%s.model = %v, want present %q\n%s", id, got, want, res.Output)
+		}
+	}
+	for _, id := range []string{"verify", "merged"} {
+		if got := wf.States[id].Model; got != nil {
+			t.Fatalf("states.%s.model = %q, want absent\n%s", id, *got, res.Output)
+		}
+	}
+	if !wf.States["merged"].Terminal {
+		t.Fatalf("merged must stay terminal\n%s", res.Output)
+	}
+
+	// A present-empty v1 model is copied as present (not dropped to nil), so the
+	// converted draft fails v2 validation instead of silently losing the key.
+	_, err = convert.Convert(convert.KindWorkflow, []byte(`
+schema_version: v1
+name: empty-model
+stages:
+  - id: plan
+    entry: true
+  - id: review
+    model: ""
+  - id: merged
+    terminal: true
+`), convert.Options{To: "2"})
+	if err == nil || !strings.Contains(err.Error(), "states.review.model") || !strings.Contains(err.Error(), "model must not be empty") {
+		t.Fatalf("convert present-empty model error = %v, want states.review.model rejection", err)
+	}
+}

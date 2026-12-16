@@ -39,6 +39,9 @@ type Stage struct {
 	// freeform initial-plan keyword approval for claws on this pipeline so
 	// plan acceptance is deterministic and not double-enforced.
 	PlanGate bool `yaml:"plan_gate,omitempty"`
+	// Model is the optional `provider/model` of this stage. Inert in Stage A
+	// and never validated here, so runtime parsing stays lenient.
+	Model string `yaml:"model,omitempty"`
 }
 
 // StageSkip defines a pre-enter stage skip rule. When the condition evaluates

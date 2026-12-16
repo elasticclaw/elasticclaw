@@ -225,3 +225,27 @@ func TestAnalyticsCostFieldsAreAdminOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskRunAnalyticsCostsBreakdownAdminOnly(t *testing.T) {
+	s, db := NewTestServerWithConfig(t, &types.HubConfig{
+		Token: "test-token",
+		Auth: &types.AuthConfig{
+			SessionSecret: "analytics-auth-test-secret",
+			Access:        &types.AccessConfig{Admins: []string{"alice"}},
+		},
+	}, "", "", "")
+	now := time.Now().UTC()
+	insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", "run-breakdown", "eng", "", now)
+	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "run-breakdown", "s1", "anthropic", "claude-sonnet-4-6", now, 2.5, 25)
+
+	member := requestTaskRunAnalyticsAPI(t, s, http.MethodGet, "/api/analytics/costs?groupBy=model", analyticsAuthTestSession(t, "eve"))
+	if member.Code != http.StatusForbidden || strings.Contains(member.Body.String(), "byProvider") {
+		t.Fatalf("member status = %d body = %s, want 403 without breakdown", member.Code, member.Body.String())
+	}
+	var response taskRunAnalyticsCostsResponse
+	decodeTaskRunAnalyticsAPI(t, requestTaskRunAnalyticsAPI(t, s, http.MethodGet, "/api/analytics/costs?groupBy=model", analyticsAuthTestSession(t, "alice")), &response)
+	want := []taskRunAnalyticsProviderCost{{Provider: "anthropic", CostUsd: 2.5, TotalTokens: 25, RunCount: 1}}
+	if !reflect.DeepEqual(response.ByProvider, want) {
+		t.Fatalf("admin byProvider = %+v, want %+v", response.ByProvider, want)
+	}
+}
