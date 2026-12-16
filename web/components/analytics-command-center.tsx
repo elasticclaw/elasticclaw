@@ -960,7 +960,7 @@ function CostBreakdownTable({ costs }: { costs?: CostOverview }) {
   return (
     <ChartCard
       title="Cost by provider and model"
-      info="Spend per LLM provider, with each provider's models below its subtotal. Only the costliest providers and models are listed; the rest are grouped into the Other rows."
+      info="Spend per LLM provider, with each provider's models below its subtotal. Only the costliest providers and models are listed; the rest are grouped into the Other rows. A run that used several models is counted under each of them, so the run counts can add up to more than the total runs."
       extra={
         <Select value={selected} onValueChange={setProvider}>
           <SelectTrigger size="sm" className="w-44 bg-input/30 text-xs hover:bg-input/50">
