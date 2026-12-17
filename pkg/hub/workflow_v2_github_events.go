@@ -448,7 +448,8 @@ func (s *Server) processWorkflowV2GitHubReviewEvent(payload githubPRReviewPayloa
 
 func (s *Server) processWorkflowV2GitHubReviewCommentEvent(payload githubPRReviewCommentPayload) {
 	if payload.Action != "created" || strings.TrimSpace(payload.Comment.CommitID) == "" ||
-		!s.isHumanGitHubActor(payload.Comment.User.Login, payload.Comment.User.Type) {
+		(!s.isHumanGitHubActor(payload.Comment.User.Login, payload.Comment.User.Type) &&
+			!s.isTrustedReviewBot(payload.Comment.User.Login)) {
 		return
 	}
 	s.processWorkflowV2GitHubFeedbackTargets(payload.Repository.FullName, payload.PullRequest.Number,

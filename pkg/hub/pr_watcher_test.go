@@ -21,6 +21,30 @@ import (
 	"github.com/elasticclaw/elasticclaw/pkg/types"
 )
 
+func TestIsTrustedReviewBot(t *testing.T) {
+	tests := []struct {
+		name  string
+		bots  []string
+		login string
+		apps  []*types.GitHubAppConfig
+		want  bool
+	}{
+		{name: "configured with suffix", bots: []string{"Doomer-AI[bot]"}, login: "doomer-ai", want: true},
+		{name: "configured without suffix", bots: []string{"Doomer-AI"}, login: "DOOMER-AI[bot]", want: true},
+		{name: "empty list", login: "doomer-ai[bot]"},
+		{name: "own app ignored", bots: []string{"factory-app"}, login: "factory-app[bot]",
+			apps: []*types.GitHubAppConfig{{AppID: 42, PrivateKeyPEM: "key", URL: "https://github.com/apps/factory-app"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{hubCfg: &types.HubConfig{TrustedReviewBots: tt.bots, GitHubApps: tt.apps}}
+			if got := s.isTrustedReviewBot(tt.login); got != tt.want {
+				t.Fatalf("isTrustedReviewBot(%q) = %v, want %v", tt.login, got, tt.want)
+			}
+		})
+	}
+}
+
 // githubAppTokenTransport supplies GitHub App installation tokens without
 // reaching api.github.com. It deliberately rejects unscoped token requests so
 // reconciliation tests prove that the repo-scoped lookup is used.

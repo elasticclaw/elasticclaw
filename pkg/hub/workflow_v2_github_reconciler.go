@@ -394,7 +394,8 @@ func (s *Server) reconcileWorkflowV2GitHubComments(ctx context.Context, store *w
 func (s *Server) reconcileWorkflowV2GitHubComment(ctx context.Context, store *workflowv2.Store,
 	target workflowv2.DeliveryTarget, comment workflowV2GitHubComment, kind string) {
 	if strings.TrimSpace(comment.Body) == "" ||
-		!s.isHumanGitHubActor(comment.User.Login, comment.User.Type) {
+		(!s.isHumanGitHubActor(comment.User.Login, comment.User.Type) &&
+			(kind != "inline_comment" || !s.isTrustedReviewBot(comment.User.Login))) {
 		return
 	}
 	observed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(comment.UpdatedAt))
