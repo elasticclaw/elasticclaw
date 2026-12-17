@@ -4748,8 +4748,13 @@ func dockerGitHubCloneScript(workspaceDir string, repos []bootstrapRepoAccess) s
 		dir := repoDirectoryName(repo.Repo)
 		cloneURL := "https://github.com/" + repo.Repo + ".git"
 		fmt.Fprintf(&b, "echo %s\n", shellQuote("[bootstrap] cloning "+repo.Repo+" into "+dir))
-		fmt.Fprintf(&b, "if [ ! -d %s ]; then git clone %s %s; else git -C %s remote set-url origin %s || true; git -C %s fetch origin; branch=\"$(git -C %s symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')\"; if [ -z \"$branch\" ]; then branch=\"$(git -C %s rev-parse --abbrev-ref HEAD)\"; fi; git -C %s reset --hard \"origin/$branch\"; fi\n",
-			shellQuote(dir), shellQuote(cloneURL), shellQuote(dir), shellQuote(dir), shellQuote(cloneURL), shellQuote(dir), shellQuote(dir), shellQuote(dir), shellQuote(dir))
+		// A checkpoint restore recreates the directory without .git; give it a
+		// fresh git dir so git does not resolve to an enclosing repo, and keep
+		// the restored files instead of resetting them to origin.
+		fmt.Fprintf(&b, "if [ ! -d %s ]; then git clone %s %s; elif [ ! -e %s/.git ]; then tmp=\"$(mktemp -d)\"; git clone --no-checkout %s \"$tmp/repo\"; mv \"$tmp/repo/.git\" %s/.git; rm -rf \"$tmp\"; git -C %s reset -q; else git -C %s remote set-url origin %s || true; git -C %s fetch origin; branch=\"$(git -C %s symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')\"; if [ -z \"$branch\" ]; then branch=\"$(git -C %s rev-parse --abbrev-ref HEAD)\"; fi; git -C %s reset --hard \"origin/$branch\"; fi\n",
+			shellQuote(dir), shellQuote(cloneURL), shellQuote(dir),
+			shellQuote(dir), shellQuote(cloneURL), shellQuote(dir), shellQuote(dir),
+			shellQuote(dir), shellQuote(cloneURL), shellQuote(dir), shellQuote(dir), shellQuote(dir), shellQuote(dir))
 		fmt.Fprintf(&b, "test -d %s\n", shellQuote(filepath.Join(dir, ".git")))
 	}
 	return b.String()
