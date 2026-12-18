@@ -767,3 +767,57 @@ func TestWorkflowConfigAcceptsMaintenanceRunKind(t *testing.T) {
 		t.Fatalf("Validate() error = %v", err)
 	}
 }
+
+func TestWorkflowNormalizePreservesStageModel(t *testing.T) {
+	data := []byte(`
+schema_version: v1
+name: stage-models
+stages:
+  - id: plan
+    entry: true
+    model: anthropic/claude-sonnet-4-6
+  - id: implement
+    model: ""
+  - id: review
+    triggers:
+      - message_contains: "[DONE]"
+  - id: done
+    terminal: true
+`)
+	var workflow WorkflowConfig
+	if err := yaml.Unmarshal(data, &workflow); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if err := NormalizeWorkflowConfig(&workflow); err != nil {
+		t.Fatalf("normalize: %v", err)
+	}
+
+	var stagesOnly struct {
+		Stages []WorkflowStage `yaml:"stages"`
+	}
+	if err := yaml.Unmarshal([]byte(workflow.PipelineYAML), &stagesOnly); err != nil {
+		t.Fatalf("unmarshal pipeline yaml: %v", err)
+	}
+	if len(stagesOnly.Stages) != 4 {
+		t.Fatalf("pipeline yaml stages = %+v", stagesOnly.Stages)
+	}
+	if m := stagesOnly.Stages[0].Model; m == nil || *m != "anthropic/claude-sonnet-4-6" {
+		t.Fatalf("plan model after normalize = %v, want anthropic/claude-sonnet-4-6\n%s", m, workflow.PipelineYAML)
+	}
+	if m := stagesOnly.Stages[1].Model; m == nil || *m != "" {
+		t.Fatalf("implement model after normalize = %v, want present-empty\n%s", m, workflow.PipelineYAML)
+	}
+	for _, i := range []int{2, 3} {
+		if m := stagesOnly.Stages[i].Model; m != nil {
+			t.Fatalf("stage %q model after normalize = %q, want absent\n%s", stagesOnly.Stages[i].ID, *m, workflow.PipelineYAML)
+		}
+	}
+
+	// The PipelineYAML-only form (as stored and reloaded) keeps the present-empty
+	// model, so save-time validation still rejects it.
+	reloaded := WorkflowConfig{Name: workflow.Name, PipelineYAML: workflow.PipelineYAML}
+	err := reloaded.Validate()
+	if err == nil || !strings.Contains(err.Error(), `"implement"`) || !strings.Contains(err.Error(), "model must not be empty") {
+		t.Fatalf("Validate on normalized PipelineYAML error = %v, want present-empty rejection naming implement", err)
+	}
+}
