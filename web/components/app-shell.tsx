@@ -1,6 +1,6 @@
 "use client"
 
-import { createContext, useContext, useState } from "react"
+import { createContext, useContext, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { useRouter } from "next/navigation"
 import { LogOut, Menu, Settings } from "lucide-react"
@@ -137,6 +137,11 @@ export function AppShell({
 // A rail tab is 44px tall (h-11) with a 6px gap (gap-1.5).
 const RAIL_TAB_STEP = 50
 
+// Settings is its own page, so entering or leaving it remounts the shell and
+// a CSS transition has nothing to start from. The rail remembers where the
+// active tab last stood and animates from there on mount.
+let lastRailLocation: ShellLocation | null = null
+
 function AppRail({
   location,
   isAdmin,
@@ -148,6 +153,31 @@ function AppRail({
   const [menuOpen, setMenuOpen] = useState(false)
   const accountLit = menuOpen || location === "settings"
   const activeIndex = MODULES.findIndex((module) => module.id === location)
+  const tabRef = useRef<HTMLDivElement>(null)
+  const accountRef = useRef<HTMLButtonElement>(null)
+
+  // Settings lights the account button instead of a module: the tab travels
+  // between the two, fading out as it reaches the button and in as it leaves.
+  useLayoutEffect(() => {
+    const previous = lastRailLocation
+    lastRailLocation = location
+    const tab = tabRef.current
+    const account = accountRef.current
+    if (!tab || !account || previous === null || previous === location) return
+    if (previous !== "settings" && location !== "settings") return
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return
+    const indexOf = (target: ShellLocation) => MODULES.findIndex((module) => module.id === target)
+    const restingTop = tab.getBoundingClientRect().top - Math.max(activeIndex, 0) * RAIL_TAB_STEP
+    const accountY = account.getBoundingClientRect().top - restingTop
+    const frame = (target: ShellLocation) => target === "settings"
+      ? { transform: `translateY(${accountY}px)`, opacity: 0 }
+      : { transform: `translateY(${indexOf(target) * RAIL_TAB_STEP}px)`, opacity: 1 }
+    const from = frame(previous)
+    const to = frame(location)
+    // The fade is kept to the end of the trip nearest the account button.
+    const middle = location === "settings" ? { opacity: 1, offset: 0.55 } : { opacity: 1, offset: 0.45 }
+    tab.animate([from, middle, to], { duration: 320, easing: "cubic-bezier(0.22, 1, 0.36, 1)" })
+  }, [location, activeIndex])
 
   return (
     <nav aria-label="Modules" className="relative z-[2] flex h-screen-safe w-14 shrink-0 flex-col bg-background">
@@ -163,6 +193,7 @@ function AppRail({
             no right border and overlaps the sidebar's left hairline by 1px, so
             the two surfaces merge. Settings lights no module, so it fades out. */}
         <div
+          ref={tabRef}
           aria-hidden
           className={cn(
             "pointer-events-none absolute left-2 -right-px top-2.5 h-11 rounded-l-[10px] border border-r-0 border-border bg-card transition-[transform,opacity] duration-200 ease-out motion-reduce:transition-none",
@@ -194,6 +225,7 @@ function AppRail({
         <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
           <DropdownMenuTrigger asChild>
             <button
+              ref={accountRef}
               type="button"
               title="Account"
               aria-label="Account menu"
