@@ -192,7 +192,7 @@ func (s *Server) createClawFromWorkflowWithOptions(workspace *types.WorkspaceCon
 	s.mu.RLock()
 	defaultModel, llmKey = resolveModelAndLLMKey(s.hubCfg, llmKey, defaultModel)
 	s.mu.RUnlock()
-	llmProvidersJSON, llmProviderWarnings := s.clawLLMProvidersForCreate(defaultModel, llmKey, workflowStageModels(workflow))
+	llmProvidersJSON, stageModelsJSON, llmProviderWarnings := s.clawLLMProvidersForCreate(defaultModel, llmKey, workflowStageModels(workflow))
 
 	tags := mergeTags(workspace.Name, workflow.Tags, nil)
 	tags = append(tags, "workspace:"+workspace.Name, "workflow:"+workflow.Name)
@@ -231,11 +231,11 @@ func (s *Server) createClawFromWorkflowWithOptions(workspace *types.WorkspaceCon
 	filesJSON, _ := json.Marshal(templateFiles)
 	now := time.Now().UTC()
 	_, err = s.db.Exec(`
-		INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at, factory_name, concurrency_group, workflow_volumes, llm_providers)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at, factory_name, concurrency_group, workflow_volumes, llm_providers, stage_models)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		clawID, tenantID, clawName, workspace.Name, provider, defaultModel, string(filesJSON),
 		string(repositoriesJSON), linearWorkspace, nixEnabled, dockerEnabled, string(tagsJSON), workflow.Color, llmKey,
-		initialStatus, now, "", groupName, string(workflowVolumesJSON), llmProvidersArg(llmProvidersJSON),
+		initialStatus, now, "", groupName, string(workflowVolumesJSON), llmProvidersArg(llmProvidersJSON), stageModelsJSON,
 	)
 	s.promoteMu.Unlock()
 	if err != nil {

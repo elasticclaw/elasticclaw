@@ -1969,7 +1969,7 @@ func (s *Server) handleCreateClaw(w http.ResponseWriter, r *http.Request, tenant
 		s.mu.RUnlock()
 	}
 	req.DefaultModel = defaultModel
-	llmProvidersJSON, llmProviderWarnings := s.clawLLMProvidersForCreate(req.DefaultModel, req.LLMKey, nil)
+	llmProvidersJSON, stageModelsJSON, llmProviderWarnings := s.clawLLMProvidersForCreate(req.DefaultModel, req.LLMKey, nil)
 
 	tags := mergeTags(req.TemplateName, req.Tags, nil) // CLI tags already merged client-side
 	tagsJSON, _ := json.Marshal(tags)
@@ -2063,10 +2063,10 @@ func (s *Server) handleCreateClaw(w http.ResponseWriter, r *http.Request, tenant
 	req.MCPs = mcpConfigs
 
 	_, err := s.db.Exec(
-		`INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at, llm_providers) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at, llm_providers, stage_models) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		clawID, tenantID, req.Name, req.TemplateName, req.Provider, req.DefaultModel, string(filesJSON),
 		githubReposJSON, linearWorkspace, nixEnabled, dockerEnabled, string(tagsJSON), color, req.LLMKey, "provisioning", now(),
-		llmProvidersArg(llmProvidersJSON),
+		llmProvidersArg(llmProvidersJSON), stageModelsJSON,
 	)
 	if err != nil {
 		http.Error(w, "db error", http.StatusInternalServerError)
@@ -4677,6 +4677,7 @@ docker --version`); err != nil {
 	var llmKeyNameDaytona string
 	_ = s.db.QueryRow(`SELECT COALESCE(llm_key,'') FROM claws WHERE id=?`, clawID).Scan(&llmKeyNameDaytona)
 	llmProvidersDaytona := loadClawLLMProvidersRaw(s.db, clawID)
+	stageModelsDaytona := loadClawStageModelsRaw(s.db, clawID)
 	activeKeyNameDaytona := ""
 	activeKeyProviderDaytona := ""
 	s.mu.RLock()
@@ -4684,7 +4685,7 @@ docker --version`); err != nil {
 	defaultModelDaytona := resolveDefaultModelForKey(s.hubCfg, activeKeyDaytona)
 	llmKeyEnvDaytona := buildLLMKeyEnv(s.hubCfg.LLMKeys, llmKeyNameDaytona)
 	modelAuthEnvDaytona := buildModelAuthEnv(s.hubCfg, llmKeyNameDaytona)
-	llmBootstrapDaytona := buildOpenClawLLMBootstrap(s.hubCfg.LLMKeys, llmKeyNameDaytona, defaultModelDaytona, llmProvidersDaytona)
+	llmBootstrapDaytona := buildOpenClawLLMBootstrap(s.hubCfg.LLMKeys, llmKeyNameDaytona, defaultModelDaytona, llmProvidersDaytona, stageModelsDaytona)
 	apiKeyAuthSyncDaytona := llmBootstrapDaytona.APIKeyAuthSync
 	oauthAuthSyncDaytona := llmBootstrapDaytona.OAuthAuthSync
 	onboardFlags := llmBootstrapDaytona.OnboardFlags
@@ -6117,7 +6118,7 @@ func (s *Server) bootstrapExedev(ctx context.Context, clawID, vmName string, p *
 
 	// Generate a random gateway password for this VM
 	gatewayPassword := randomHex(16)
-	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID), loadClawStageModelsRaw(s.db, clawID))
 
 	// Build bootstrap script using same pattern as replicated
 	script := GenerateReplicatedBootstrapScript(BootstrapParams{
@@ -6272,7 +6273,7 @@ func (s *Server) provisionDocker(ctx context.Context, clawID string, req types.C
 	}
 
 	gatewayPassword := randomHex(16)
-	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID), loadClawStageModelsRaw(s.db, clawID))
 
 	// Build env map for the container — passed directly as -e flags (no shell escaping needed).
 	// Merge request and workflow environments, then overlay hub-managed values
@@ -6532,7 +6533,7 @@ func (s *Server) provisionLambdaMicroVMs(ctx context.Context, clawID string, req
 	if defaultModel == "" {
 		defaultModel = hubCfg.DefaultModel
 	}
-	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID), loadClawStageModelsRaw(s.db, clawID))
 	gatewayPassword := randomHex(16)
 
 	env := map[string]string{
@@ -7728,7 +7729,7 @@ func (s *Server) bootstrapReplicated(clawID, clawName, vmID string, cfg types.Pr
 	clawToken := s.hubCfg.ClawToken
 	hubCfg := s.hubCfg
 	s.mu.RUnlock()
-	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID), loadClawStageModelsRaw(s.db, clawID))
 
 	script := GenerateReplicatedBootstrapScript(BootstrapParams{
 		ClawID:          clawID,

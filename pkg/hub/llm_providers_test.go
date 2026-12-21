@@ -106,7 +106,7 @@ func TestClawLLMProvidersForCreate(t *testing.T) {
 		{name: "no keys, hub default model", cfg: &types.HubConfig{DefaultModel: "openai/gpt-5.5"}, want: `["openai"]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, _ := llmProvidersForCreate(tc.cfg, tc.defaultModel, tc.llmKey, tc.stages)
+			got, _, _ := llmProvidersForCreate(tc.cfg, tc.defaultModel, tc.llmKey, tc.stages)
 			if got != tc.want {
 				t.Fatalf("llm_providers = %q, want %q", got, tc.want)
 			}
@@ -130,7 +130,7 @@ func TestClawLLMProvidersForCreate(t *testing.T) {
 	// The Server wrapper reads s.hubCfg under the lock and gives the same
 	// answer as the snapshot function.
 	s := &Server{hubCfg: anthropicAndOpenAI}
-	got, warnings := s.clawLLMProvidersForCreate("", "", []types.StageModelRef{stageModel("implement", "openai/gpt-5.5")})
+	got, _, warnings := s.clawLLMProvidersForCreate("", "", []types.StageModelRef{stageModel("implement", "openai/gpt-5.5")})
 	if got != `["anthropic","openai"]` || len(warnings) != 0 {
 		t.Fatalf("clawLLMProvidersForCreate = %q %q, want [anthropic openai] without warnings", got, warnings)
 	}
@@ -229,7 +229,7 @@ func TestWorkflowStageModelsV1AndV2(t *testing.T) {
 			if len(present) != 2 {
 				t.Fatalf("present stage models = %q, want plan and implement only (judge excluded)", present)
 			}
-			got, warnings := llmProvidersForCreate(cfg, "", "", refs)
+			got, _, warnings := llmProvidersForCreate(cfg, "", "", refs)
 			if got != `["anthropic","openai"]` {
 				t.Fatalf("llm_providers = %q, want [\"anthropic\",\"openai\"]", got)
 			}
@@ -274,7 +274,7 @@ func TestClawLLMProvidersForCreateWarnings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &types.HubConfig{LLMKeys: tc.keys}
-			stored, warnings := llmProvidersForCreate(cfg, "", "", []types.StageModelRef{stageModel("implement", tc.stage)})
+			stored, _, warnings := llmProvidersForCreate(cfg, "", "", []types.StageModelRef{stageModel("implement", tc.stage)})
 			if stored != tc.wantStored {
 				t.Fatalf("llm_providers = %q, want %q (provider kept despite the warning)", stored, tc.wantStored)
 			}
@@ -299,7 +299,7 @@ func TestClawLLMProvidersForCreateWarnings(t *testing.T) {
 		{"single provider without key for it", types.LLMKeysList{}, "openai/gpt-5.5", "openai/gpt-5.4", `["openai"]`},
 	} {
 		t.Run("no warning/"+tc.name, func(t *testing.T) {
-			stored, warnings := llmProvidersForCreate(&types.HubConfig{LLMKeys: tc.keys}, tc.defaultModel, "", []types.StageModelRef{stageModel("implement", tc.stage)})
+			stored, _, warnings := llmProvidersForCreate(&types.HubConfig{LLMKeys: tc.keys}, tc.defaultModel, "", []types.StageModelRef{stageModel("implement", tc.stage)})
 			if stored != tc.want || len(warnings) != 0 {
 				t.Fatalf("got %q %q, want %q without warnings", stored, warnings, tc.want)
 			}
@@ -345,7 +345,7 @@ func TestClawLLMProvidersForCreateLogsInvalidStageModelSafely(t *testing.T) {
 			{ID: "implement-x", Model: &bad},
 			{ID: "merged", Terminal: true},
 		}}
-		stored, warnings := llmProvidersForCreate(cfg, "", "", workflowStageModels(wf))
+		stored, _, warnings := llmProvidersForCreate(cfg, "", "", workflowStageModels(wf))
 		if stored != `["anthropic"]` || len(warnings) != 0 {
 			t.Fatalf("got %q %q, want [anthropic] without warnings", stored, warnings)
 		}
@@ -499,9 +499,10 @@ func TestClawLLMProvidersFromRow(t *testing.T) {
 // The four non-docker provisioning paths (daytona, exedev, lambda-microvms,
 // replicated) have no injectable seam (04 §3 known gap). They all build their
 // OpenClaw pieces as buildOpenClawLLMBootstrap(keys, llmKey, model,
-// loadClawLLMProvidersRaw(db, id)); this covers that composition on stored
-// rows, so a NULL or single-provider row keeps today's builders' output and a
-// forged row cannot add an extra without a P2 key.
+// loadClawLLMProvidersRaw(db, id), loadClawStageModelsRaw(db, id)); this
+// covers that composition on stored rows, so a NULL or single-provider row
+// keeps today's builders' output and a forged row cannot add an extra without
+// a P2 key.
 func TestStoredLLMProvidersDriveBootstrapBundle(t *testing.T) {
 	s, db := newReaperTestServer(t, &types.HubConfig{})
 	rows := map[string]any{
@@ -516,12 +517,14 @@ func TestStoredLLMProvidersDriveBootstrapBundle(t *testing.T) {
 		"out-scope":  `["anthropic","fireworks"]`,
 		"openai-1st": `["openai","anthropic"]`,
 	}
+	const stageModels = `["anthropic/claude-haiku-4-5","openai/gpt-5.4-mini"]`
 	for id, providers := range rows {
-		if _, err := db.Exec(`INSERT INTO claws(id,tenant_id,name,provider,status,created_at,llm_providers) VALUES(?,'tenant',?,'replicated','connected',?,?)`,
-			id, id, now(), providers); err != nil {
+		if _, err := db.Exec(`INSERT INTO claws(id,tenant_id,name,provider,status,created_at,llm_providers,stage_models) VALUES(?,'tenant',?,'replicated','connected',?,?,?)`,
+			id, id, now(), providers, stageModels); err != nil {
 			t.Fatal(err)
 		}
 	}
+	seedSnippet := buildOpenClawExtraProviderConfig([]string{"openai/gpt-5.4-mini"})
 	anthropicOpenAI := types.LLMKeysList{llmProvAnthropicKey(true), llmProvOpenAIKey("openai-team-alias", false)}
 	anthropicOnly := types.LLMKeysList{llmProvAnthropicKey(true)}
 	ambiguous := types.LLMKeysList{llmProvAnthropicKey(true), llmProvOpenAIKey("openai-team-alias", false), llmProvOpenAIKey("openai-personal-alias", false)}
@@ -548,7 +551,7 @@ func TestStoredLLMProvidersDriveBootstrapBundle(t *testing.T) {
 		{"openai-1st", openAIFirst, "openai/gpt-5.5", false, true, "--profile-id anthropic:default"},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
-			got := buildOpenClawLLMBootstrap(tc.keys, "", tc.model, loadClawLLMProvidersRaw(s.db, tc.id))
+			got := buildOpenClawLLMBootstrap(tc.keys, "", tc.model, loadClawLLMProvidersRaw(s.db, tc.id), loadClawStageModelsRaw(s.db, tc.id))
 			baseProvider := buildOpenClawProviderConfig(tc.keys, "")
 			baseAPIKey := buildOpenClawAPIKeyAuthSyncShell(tc.keys, "")
 			if got.Provider != resolveActiveProvider(tc.keys, "") ||
@@ -565,8 +568,8 @@ func TestStoredLLMProvidersDriveBootstrapBundle(t *testing.T) {
 			if !strings.HasSuffix(got.ProviderConfig, baseProvider) || !strings.HasSuffix(got.APIKeyAuthSync, baseAPIKey) {
 				t.Fatal("today's snippets must stay last")
 			}
-			if seeded := strings.Contains(got.ProviderConfig, "'openai/*'"); seeded != tc.wantSeed {
-				t.Fatalf("openai/* wildcard present=%v, want %v", seeded, tc.wantSeed)
+			if seeded := strings.HasPrefix(got.ProviderConfig, seedSnippet+"\n"); seeded != tc.wantSeed {
+				t.Fatalf("openai/gpt-5.4-mini seed snippet present=%v, want %v", seeded, tc.wantSeed)
 			}
 			if !strings.Contains(got.APIKeyAuthSync, tc.wantAuth) {
 				t.Fatalf("auth sync lacks %q:\n%s", tc.wantAuth, got.APIKeyAuthSync)

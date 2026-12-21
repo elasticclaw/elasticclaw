@@ -212,6 +212,35 @@ func migrate(db *sql.DB) error {
 	if err := addColumn(db, "claws", "llm_providers", `TEXT`); err != nil {
 		return err
 	}
+	// stage_models is the JSON array of the exact stage model ids a claw was
+	// created with (distinct, sorted), written once on the creation paths.
+	// NULL (rows from before this column and bridge-registered claws) turns
+	// per-stage model switching off for the claw; no backfill.
+	if err := addColumn(db, "claws", "stage_models", `TEXT`); err != nil {
+		return err
+	}
+	// desired_model / desired_model_generation are the session model the hub
+	// last asked for and its generation; applied_model is the one the bridge
+	// confirmed; model_fallback describes the last fallback to the default.
+	if err := addColumn(db, "claws", "desired_model", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if err := addColumn(db, "claws", "desired_model_generation", `INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	if err := addColumn(db, "claws", "applied_model", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	if err := addColumn(db, "claws", "model_fallback", `TEXT NOT NULL DEFAULT ''`); err != nil {
+		return err
+	}
+	// limit_key is the key identity of the provider the session runs on now,
+	// the key whose usage limit parks the claw. NULL means the claw's llm_key
+	// (every claw before this column, and every claw on its initial key), so
+	// existing rows behave as before; no backfill.
+	if err := addColumn(db, "claws", "limit_key", `TEXT`); err != nil {
+		return err
+	}
 	_, _ = db.Exec(`ALTER TABLE claw_prs ADD COLUMN last_comment_at TEXT NOT NULL DEFAULT ''`)
 	_, _ = db.Exec(`ALTER TABLE claw_prs ADD COLUMN pr_conditions_fired INTEGER NOT NULL DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE claw_prs ADD COLUMN permanent_failure_count INTEGER NOT NULL DEFAULT 0`)
@@ -642,7 +671,13 @@ func migrate(db *sql.DB) error {
 		llm_limited_until INTEGER NOT NULL DEFAULT 0,
 		llm_limit_noticed_until INTEGER NOT NULL DEFAULT 0,
 		pending_session_loss_notice TEXT NOT NULL DEFAULT '',
-		llm_providers TEXT
+		llm_providers TEXT,
+		stage_models TEXT,
+		desired_model TEXT NOT NULL DEFAULT '',
+		desired_model_generation INTEGER NOT NULL DEFAULT 0,
+		applied_model TEXT NOT NULL DEFAULT '',
+		model_fallback TEXT NOT NULL DEFAULT '',
+		limit_key TEXT
 	);
 
 	-- One row per LLM key that is currently out of allowance.
