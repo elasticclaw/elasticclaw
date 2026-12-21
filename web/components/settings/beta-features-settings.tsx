@@ -1,7 +1,8 @@
 "use client"
 
-import { useEffect, useState, type FormEvent } from "react"
+import { useEffect, useRef, useState, type FormEvent } from "react"
 import { Trash2 } from "lucide-react"
+import { CtaButton, HeaderCta } from "@/components/app-shell"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { cn } from "@/lib/utils"
@@ -46,6 +47,7 @@ export function BetaFeaturesSettings() {
   const [flags, setFlags] = useState<FeatureFlag[] | null>(null)
   const [testers, setTesters] = useState<BetaTester[]>([])
   const [loadError, setLoadError] = useState<string | null>(null)
+  const loginInputRef = useRef<HTMLInputElement>(null)
 
   const [savingKeys, setSavingKeys] = useState<ReadonlySet<string>>(new Set())
   const [flagErrors, setFlagErrors] = useState<Record<string, string>>({})
@@ -129,6 +131,7 @@ export function BetaFeaturesSettings() {
   return (
     <div className="space-y-8">
       <div>
+        <HeaderCta><CtaButton onClick={() => loginInputRef.current?.focus()}>Add tester</CtaButton></HeaderCta>
         <h2 className="text-base font-semibold mb-1">Beta features</h2>
         <p className="text-sm text-muted-foreground">
           Roll out features in stages. Beta turns a flag on only for the testers below.
@@ -249,6 +252,7 @@ export function BetaFeaturesSettings() {
 
             <form onSubmit={handleAdd} className="flex gap-2 max-w-md">
               <Input
+                ref={loginInputRef}
                 value={newLogin}
                 onChange={(e) => setNewLogin(e.target.value)}
                 placeholder="GitHub username"
