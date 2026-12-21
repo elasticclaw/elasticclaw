@@ -562,6 +562,10 @@ type HubConfig struct {
 	//         -----END RSA PRIVATE KEY-----
 	GitHubApps []*GitHubAppConfig `yaml:"github,omitempty"`
 
+	// TrustedReviewBots lists GitHub logins whose inline PR review comments count
+	// as review feedback for workflow v2 runs (e.g. doomer-ai[bot]).
+	TrustedReviewBots []string `yaml:"trusted_review_bots,omitempty"`
+
 	// UIPassword is the password for the web UI. If not set, defaults to "admin".
 	UIPassword string `yaml:"ui_password,omitempty"`
 

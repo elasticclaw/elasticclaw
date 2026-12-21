@@ -1857,6 +1857,27 @@ func (s *Server) isHumanGitHubActor(login, userType string) bool {
 	return true
 }
 
+// isTrustedReviewBot reports whether login is listed in hub.yaml's
+// trusted_review_bots, whose inline review comments count as workflow v2 feedback.
+func (s *Server) isTrustedReviewBot(login string) bool {
+	login = normalizeGitHubBotLogin(login)
+	if login == "" || s.hubCfg == nil {
+		return false
+	}
+	for _, trusted := range s.hubCfg.TrustedReviewBots {
+		if login == normalizeGitHubBotLogin(trusted) {
+			// Own-app bots never count; checked last because resolving app
+			// slugs can call the GitHub API.
+			return !s.isOwnAppBot(login + "[bot]")
+		}
+	}
+	return false
+}
+
+func normalizeGitHubBotLogin(login string) string {
+	return strings.TrimSuffix(strings.TrimSpace(strings.ToLower(login)), "[bot]")
+}
+
 func formatHumanReviewCommentMessage(login string, prNumber int, body, htmlURL, path string, line int) string {
 	location := ""
 	if path != "" {

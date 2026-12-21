@@ -264,3 +264,66 @@ func TestWorkflowV2ReconciledMergeWinsOverSimultaneousHeadChange(t *testing.T) {
 		t.Fatalf("event kind = %q, want pull_request.merged", got)
 	}
 }
+
+func TestWorkflowV2ReconciledCommentsAcceptTrustedReviewBotsOnlyInline(t *testing.T) {
+	cfg := &types.HubConfig{ClawToken: "claw-token", TrustedReviewBots: []string{"doomer-ai"}}
+	s, db := NewTestServerWithConfig(t, cfg, "", "", "")
+	if _, err := db.Exec(`INSERT INTO claws(id,tenant_id,name,template,provider,status,created_at)
+		VALUES('claw-v2-bot','test-tenant-id','v2-bot','github-v2','noop','connected',?)`, now()); err != nil {
+		t.Fatal(err)
+	}
+	store := workflowv2.NewStore(db)
+	run, err := store.CreateRun(context.Background(), workflowv2.CreateRunRequest{
+		ID: "run-v2-bot", TenantID: "test-tenant-id", InitialClawID: "claw-v2-bot",
+		WorkspaceYAML: []byte(workflowV2GitHubWorkspaceYAML), WorkflowYAML: []byte(workflowV2GitHubWorkflowYAML),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prURL := "https://github.com/org/api/pull/10"
+	observed := time.Date(2026, 8, 9, 11, 0, 0, 0, time.UTC)
+	if _, err := store.SubmitDelivery(context.Background(), run.ID, run.CurrentAttemptID, typesv2.DeliveryManifest{
+		PullRequests: []typesv2.PullRequestClaim{{URL: prURL}},
+	}, workflowv2.PullRequestVerifierFunc(func(context.Context, workflowv2.Run, *typesv2.Workspace,
+		typesv2.PullRequestClaim) (typesv2.VerifiedPullRequest, error) {
+		return typesv2.VerifiedPullRequest{URL: prURL, RepositoryName: "api", Repository: "org/api", Number: 10,
+			SourceBranch: "feature", BaseBranch: "main", HeadSHA: "head-1", State: "open", VerifiedAt: observed,
+			Provenance: typesv2.EvidenceProvenance{Producer: string(workflowv2.ProducerSourceControl),
+				Connection: "github", ObservedAt: observed}}, nil
+	})); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := store.ActiveDeliveryTargets(context.Background(), "org/api", 10)
+	if err != nil || len(targets) != 1 {
+		t.Fatalf("targets = %v, %v", targets, err)
+	}
+	feedbackEvents := func() int {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM workflow_v2_events WHERE run_id=? AND kind LIKE 'review.feedback.%'`,
+			run.ID).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	botComment := func(id int64) workflowV2GitHubComment {
+		comment := workflowV2GitHubComment{ID: id, Body: "Bot finding", CommitID: "head-1",
+			UpdatedAt: "2026-08-09T12:00:00Z", HTMLURL: "https://github.com/org/api/pull/10#discussion_r1"}
+		comment.User.Login, comment.User.Type = "doomer-ai[bot]", "Bot"
+		return comment
+	}
+
+	s.reconcileWorkflowV2GitHubComment(context.Background(), store, targets[0], botComment(1), "pull_request_comment")
+	if got := feedbackEvents(); got != 0 {
+		t.Fatalf("trusted bot issue comment produced %d feedback events, want 0", got)
+	}
+	s.reconcileWorkflowV2GitHubComment(context.Background(), store, targets[0], botComment(2), "inline_comment")
+	afterInline := feedbackEvents()
+	if afterInline == 0 {
+		t.Fatal("trusted bot inline comment produced no feedback event")
+	}
+	s.hubCfg.TrustedReviewBots = nil
+	s.reconcileWorkflowV2GitHubComment(context.Background(), store, targets[0], botComment(3), "inline_comment")
+	if got := feedbackEvents(); got != afterInline {
+		t.Fatalf("untrusted bot inline comment changed feedback events from %d to %d", afterInline, got)
+	}
+}
