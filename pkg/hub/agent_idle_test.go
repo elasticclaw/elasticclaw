@@ -16,10 +16,17 @@ import (
 // idleTestConn builds the in-memory connection state for a claw whose last
 // turn finished `idleFor` ago, on a connection old enough that the
 // connected-at floor never truncates the stretch.
+//
+// The connection is a second younger than idleFor+1h so a 10-minute stretch
+// sits strictly inside agentIdleResumeBlindGrace (70m). Callers read nowAt
+// before this helper runs; on a coarse monotonic clock (Apple Silicon ticks
+// every ~41ns) both reads can land on the same tick, which put the connection
+// age exactly on the 70m boundary and flipped the alert into deferring to the
+// auto-resume.
 func idleTestConn(clawID string, idleFor time.Duration) *clawConn {
 	return &clawConn{
 		id: clawID, tenantID: "test-tenant-id",
-		connectedAt:        time.Now().Add(-idleFor - time.Hour),
+		connectedAt:        time.Now().Add(-idleFor - time.Hour + time.Second),
 		lastTurnFinishedAt: time.Now().Add(-idleFor),
 	}
 }
