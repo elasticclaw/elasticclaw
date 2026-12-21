@@ -1332,57 +1332,63 @@ func (s *Server) restoreCheckpointToDocker(ctx context.Context, clawID, containe
 	return nil
 }
 
-func (s *Server) restoreCheckpointToDaytona(ctx context.Context, clawID, instanceID string, p *daytonaProvider.Provider) error {
+// restoreCheckpointToDaytona overlays the claw's pending checkpoint and returns
+// its ID, or "" when no checkpoint was pending.
+func (s *Server) restoreCheckpointToDaytona(ctx context.Context, clawID, instanceID string, p *daytonaProvider.Provider) (string, error) {
 	checkpointID := s.pendingRestoreCheckpoint(clawID)
 	if checkpointID == "" {
-		return nil
+		return "", nil
 	}
 	s.setBootstrapStatus(clawID, "Restoring checkpoint files")
 	files, err := s.restoreCheckpointFiles(checkpointID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := s.restoreCheckpointFilesTo(ctx, clawID, checkpointID, files, func(path string) string {
 		return restoreRemotePath(path, "/home/daytona", "/home/daytona/.openclaw/workspace")
 	}, defaultCheckpointRestoreParallelism, func(ctx context.Context, remote string, data []byte) error {
 		return p.WriteFile(ctx, instanceID, remote, data)
 	}); err != nil {
-		return err
+		return "", err
 	}
 	s.markRestoreApplied(clawID, checkpointID)
-	return nil
+	return checkpointID, nil
 }
 
-func (s *Server) restoreCheckpointToExedev(ctx context.Context, clawID, vmName string, p *exedevProvider.Provider) error {
+// restoreCheckpointToExedev overlays the claw's pending checkpoint and returns
+// its ID, or "" when no checkpoint was pending.
+func (s *Server) restoreCheckpointToExedev(ctx context.Context, clawID, vmName string, p *exedevProvider.Provider) (string, error) {
 	checkpointID := s.pendingRestoreCheckpoint(clawID)
 	if checkpointID == "" {
-		return nil
+		return "", nil
 	}
 	s.setBootstrapStatus(clawID, "Restoring checkpoint files")
 	files, err := s.restoreCheckpointFiles(checkpointID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := s.restoreCheckpointFilesTo(ctx, clawID, checkpointID, files, func(path string) string {
 		return restoreRemotePath(path, ".", ".openclaw/workspace")
 	}, 1, func(ctx context.Context, remote string, data []byte) error {
 		return p.WriteFile(ctx, vmName, remote, data)
 	}); err != nil {
-		return err
+		return "", err
 	}
 	s.markRestoreApplied(clawID, checkpointID)
-	return nil
+	return checkpointID, nil
 }
 
-func (s *Server) restoreCheckpointToSSH(clawID, user, host string) error {
+// restoreCheckpointToSSH overlays the claw's pending checkpoint and returns its
+// ID, or "" when no checkpoint was pending.
+func (s *Server) restoreCheckpointToSSH(clawID, user, host string) (string, error) {
 	checkpointID := s.pendingRestoreCheckpoint(clawID)
 	if checkpointID == "" {
-		return nil
+		return "", nil
 	}
 	s.setBootstrapStatus(clawID, "Restoring checkpoint files")
 	files, err := s.restoreCheckpointFiles(checkpointID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	sshCfg := &gossh.ClientConfig{
 		User:            user,
@@ -1392,7 +1398,7 @@ func (s *Server) restoreCheckpointToSSH(clawID, user, host string) error {
 	}
 	client, err := gossh.Dial("tcp", host, sshCfg)
 	if err != nil {
-		return fmt.Errorf("ssh dial: %w", err)
+		return "", fmt.Errorf("ssh dial: %w", err)
 	}
 	defer client.Close()
 	if err := s.restoreCheckpointFilesTo(context.Background(), clawID, checkpointID, files, func(path string) string {
@@ -1400,10 +1406,42 @@ func (s *Server) restoreCheckpointToSSH(clawID, user, host string) error {
 	}, 1, func(ctx context.Context, remote string, data []byte) error {
 		return sshWriteBytes(ctx, client, remote, data)
 	}); err != nil {
-		return err
+		return "", err
 	}
 	s.markRestoreApplied(clawID, checkpointID)
+	return checkpointID, nil
+}
+
+// restoreCheckpointThenReapply runs restore, which overlays the claw's pending
+// checkpoint from the hub and returns its ID ("" when none was pending), and
+// then reapply through run when restore applied a checkpoint. The decision
+// follows restore's outcome rather than a check made before it, so a
+// checkpoint claimed while provisioning is still re-applied. The overlay
+// rewrites ~/.openclaw/openclaw.json and the legacy auth profiles after
+// bootstrap registered the providers, so a checkpoint older than a
+// multi-provider claw's registration would drop its extras. reapply is
+// openClawLLMBootstrap.RestoreReapply: "" for single-provider claws, which
+// keeps their provisioning unchanged. A failing reapply only logs, as a
+// failing extra never aborts bootstrap.
+func (s *Server) restoreCheckpointThenReapply(clawID, reapply string, restore func() (string, error), run func(script string) error) error {
+	applied, err := restore()
+	if err != nil {
+		return err
+	}
+	if reapply == "" || applied == "" {
+		return nil
+	}
+	if err := run(reapply); err != nil {
+		log.Printf("[checkpoint] claw %s: re-registering extra LLM providers after restore failed (continuing): %s", shortID(clawID), sanitizeBootstrapError(err))
+	}
 	return nil
+}
+
+// bridgeOpenClawShell prefixes an OpenClaw snippet with what the replicated
+// and exedev bridge bootstrap runs it with: the user npm prefix holding
+// openclaw (ensureUserNPMBinOnPath in cmd/claw-bridge) and the LLM key exports.
+func bridgeOpenClawShell(llmKeyEnv, script string) string {
+	return "export PATH=\"$HOME/.local/bin:$PATH\"\n" + llmKeyEnv + script
 }
 
 func sshWriteBytes(ctx context.Context, client *gossh.Client, remote string, data []byte) error {

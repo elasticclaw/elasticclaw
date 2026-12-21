@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -695,24 +696,116 @@ func (s *Server) resolveClawLLMKey(clawID string) (keyID, provider string) {
 	s.mu.RLock()
 	cfg := s.hubCfg
 	s.mu.RUnlock()
-	if cfg != nil {
-		for _, key := range cfg.LLMKeys {
-			if key == nil {
-				continue
-			}
-			if (keyID != "" && key.Name == keyID) || (keyID == "" && key.Default) {
-				provider = strings.TrimSpace(key.Provider)
-				break
-			}
+	return keyID, clawLLMKeyProvider(cfg, keyID, defaultModel)
+}
+
+// llmLimitKeyMatches reports whether a limit recorded under recordKeyID is a
+// limit on the key named keyName. Both sides read "" as the first default
+// key, as resolveClawLLMKey does, so a limit recorded under the empty name
+// matches a claw that names the default key, and vice versa. With no default
+// key "" names nothing and matches nothing.
+func llmLimitKeyMatches(cfg *types.HubConfig, recordKeyID, keyName string) bool {
+	recordKeyID = canonicalLLMKeyName(cfg, recordKeyID)
+	return recordKeyID != "" && recordKeyID == canonicalLLMKeyName(cfg, keyName)
+}
+
+// canonicalLLMKeyName maps "" to the name of the first default key and keeps
+// any other name as is.
+func canonicalLLMKeyName(cfg *types.HubConfig, name string) string {
+	if name != "" || cfg == nil {
+		return name
+	}
+	for _, key := range cfg.LLMKeys {
+		if key != nil && key.Default {
+			return key.Name
 		}
 	}
-	if provider == "" {
-		provider = providerFromModel(defaultModel)
+	return ""
+}
+
+// clawLimitedProviders reports every provider of the claw whose key has an
+// active limit record. records come from one llmUsageLimitRecords call and
+// providers from clawLLMProvidersFromRow / clawLLMProviders; it reads no
+// state of its own, so it is safe while a rows cursor is open.
+//
+// The key of the stored initial provider (first element) is the claw's own
+// llm_key, but only when that key's provider (as resolveClawLLMKey reads it)
+// is that provider: a claw whose initial model drifted onto another
+// provider's key would otherwise show the key's limit under the model's
+// provider. Every other provider uses providerKey and is skipped without a
+// usable key. An entry is Active when the matching record is the one the
+// latch parks the claw on: recorded under the claw's own llm_key.
+func (s *Server) clawLimitedProviders(cfg *types.HubConfig, records []llmUsageLimitRecord, llmKey string, providers []string) []types.ClawLimitedProvider {
+	if len(providers) == 0 || !slices.ContainsFunc(records, llmUsageLimitRecord.Active) {
+		return nil
 	}
-	if provider == "" && cfg != nil {
-		provider = providerFromModel(cfg.DefaultModel)
+	var keys []*types.LLMKeyConfig
+	if cfg != nil {
+		keys = cfg.LLMKeys
 	}
-	return keyID, provider
+	var out []types.ClawLimitedProvider
+	for i, provider := range providers {
+		identity := llmKey
+		if i > 0 || !llmKeyServesProvider(cfg, llmKey, provider) {
+			key, status := providerKey(keys, llmKey, provider)
+			if status != providerKeyOK {
+				continue
+			}
+			identity = key.Name
+		}
+		record, ok := activeLLMLimitFor(cfg, records, identity, llmKey)
+		if !ok {
+			continue
+		}
+		entry := types.ClawLimitedProvider{
+			Provider: provider,
+			Reason:   publicLLMLimitReason(record.Reason),
+			Active:   record.KeyID == llmKey,
+		}
+		if !record.RetryAt.IsZero() {
+			at := record.RetryAt.UTC()
+			entry.RetryAt = &at
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// llmKeyServesProvider reports whether the claw's key belongs to provider as
+// resolveClawLLMKey reads it. A key name without an llm_keys entry falls back
+// to the claw's model there, whose provider is the stored initial one.
+func llmKeyServesProvider(cfg *types.HubConfig, llmKey, provider string) bool {
+	keyProvider := llmKeyEntryProvider(cfg, llmKey)
+	return keyProvider == "" || keyProvider == provider
+}
+
+// activeLLMLimitFor returns the active record on the key identity. When
+// several records match (the empty name and the default key's name), the one
+// recorded under the claw's own llm_key wins, as it is the one that parks.
+func activeLLMLimitFor(cfg *types.HubConfig, records []llmUsageLimitRecord, identity, llmKey string) (llmUsageLimitRecord, bool) {
+	var found llmUsageLimitRecord
+	ok := false
+	for _, record := range records {
+		if !record.Active() || !llmLimitKeyMatches(cfg, record.KeyID, identity) {
+			continue
+		}
+		if record.KeyID == llmKey {
+			return record, true
+		}
+		if !ok || record.RetryAt.After(found.RetryAt) {
+			found, ok = record, true
+		}
+	}
+	return found, ok
+}
+
+// publicLLMLimitReason passes only the known reason codes to the API.
+func publicLLMLimitReason(reason string) string {
+	switch reason {
+	case types.LLMLimitUsage, types.LLMLimitCredit:
+		return reason
+	}
+	return ""
 }
 
 func llmLimitNotice(record llmUsageLimitRecord) string {
@@ -822,6 +915,12 @@ func (s *Server) handleClawLLMLimit(w http.ResponseWriter, r *http.Request, claw
 			if !record.RegainAt.IsZero() {
 				payload["regain_at"] = record.RegainAt.Format(time.RFC3339)
 			}
+		}
+		s.mu.RLock()
+		cfg := s.hubCfg
+		s.mu.RUnlock()
+		if limitedProviders := s.clawLimitedProviders(cfg, s.llmUsageLimitRecords(), keyID, s.clawLLMProviders(clawID)); len(limitedProviders) > 0 {
+			payload["limited_providers"] = limitedProviders
 		}
 		jsonOK(w, payload)
 	case http.MethodDelete:

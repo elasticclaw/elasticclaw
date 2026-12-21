@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -84,6 +85,191 @@ func resolveActiveProvider(keys []*types.LLMKeyConfig, selectedKeyName string) s
 		return key.Provider
 	}
 	return ""
+}
+
+// distinctProviderCount returns how many distinct names providers holds.
+func distinctProviderCount(providers []string) int {
+	n := 0
+	for i, p := range providers {
+		if !slices.Contains(providers[:i], p) {
+			n++
+		}
+	}
+	return n
+}
+
+// openClawExtraAPIKeyProfiles is the closed table of providers a
+// multi-provider claw can register as extras in Stage A, with the auth
+// profile id their extra auth block writes.
+var openClawExtraAPIKeyProfiles = map[string]string{
+	"anthropic": "anthropic:default",
+	"openai":    "openai:default",
+}
+
+// extraLLMProviders returns the providers of a multi-provider claw that get
+// an extra OpenClaw auth block next to the active (initial) provider. It is
+// nil when providers has at most one distinct entry, so single-provider and
+// NULL claws keep today's bootstrap. Otherwise it keeps, in input order and
+// without duplicates, each provider that differs from active also after
+// canonicalization (codex and openai share a runtime), is anthropic or openai
+// (the Stage A registration scope) and has a usable key (providerKey, the
+// same entry buildLLMKeyEnv exports).
+func extraLLMProviders(keys []*types.LLMKeyConfig, selectedKeyName string, providers []string, active string) []string {
+	if distinctProviderCount(providers) <= 1 {
+		return nil
+	}
+	var extras []string
+	for _, p := range providers {
+		if p == active || canonicalModelProvider(p) == canonicalModelProvider(active) || slices.Contains(extras, p) {
+			continue
+		}
+		if _, ok := openClawExtraAPIKeyProfiles[p]; !ok {
+			continue
+		}
+		if _, status := providerKey(keys, selectedKeyName, p); status != providerKeyOK {
+			continue
+		}
+		extras = append(extras, p)
+	}
+	return extras
+}
+
+// seedOpenAIWildcard reports whether a multi-provider claw needs the
+// agents.defaults.models["openai/*"] OpenClaw-runtime entry: openai is in the
+// set and is either the active provider or an extra. A codex active key never
+// seeds it because extraLLMProviders filters openai out next to codex.
+func seedOpenAIWildcard(providers []string, active string, extras []string) bool {
+	if distinctProviderCount(providers) <= 1 || !slices.Contains(providers, "openai") {
+		return false
+	}
+	return active == "openai" || slices.Contains(extras, "openai")
+}
+
+// buildOpenClawExtraProviderConfig returns a python snippet that registers
+// every openai/* model on the OpenClaw runtime (without it OpenClaw requires
+// the codex harness for openai/* session models), or "" when seedOpenAI is
+// false. It touches only the openai/* entry, is idempotent and carries no
+// model id, key or workflow text. Anthropic needs no registration.
+func buildOpenClawExtraProviderConfig(seedOpenAI bool) string {
+	if !seedOpenAI {
+		return ""
+	}
+	return `python3 << 'PYEOF'
+import json, os
+path = os.path.expanduser('~/.openclaw/openclaw.json')
+os.makedirs(os.path.dirname(path), exist_ok=True)
+try:
+    with open(path) as f:
+        config = json.load(f)
+except Exception:
+    config = {}
+agent_defaults = config.setdefault('agents', {}).setdefault('defaults', {})
+agent_models = agent_defaults.get('models')
+if not isinstance(agent_models, dict):
+    agent_models = {}
+    agent_defaults['models'] = agent_models
+entry = agent_models.get('openai/*')
+if not isinstance(entry, dict):
+    entry = {}
+    agent_models['openai/*'] = entry
+entry['agentRuntime'] = {'id': 'openclaw'}
+with open(path, 'w') as f:
+    json.dump(config, f, indent=2)
+print('OpenClaw extra providers registered: openai')
+PYEOF`
+}
+
+// buildOpenClawExtraAPIKeyAuthSyncShell returns one auth block per extra
+// provider, in order: it strips the provider's legacy auth-profiles.json
+// profiles (and any legacy Anthropic profile, which blocks every auth
+// operation in OpenClaw 2026.9.4) and pastes the key from the provider's env var into OpenClaw's auth
+// store. The key travels on stdin only and a failed paste only logs
+// "[auth-sync] <provider>: paste failed", so the blocks never abort bootstrap.
+// A block is skipped when its env var is empty at run time. The script names
+// the env var only, never a key value or a key name.
+func buildOpenClawExtraAPIKeyAuthSyncShell(keys []*types.LLMKeyConfig, selectedKeyName string, extras []string) string {
+	var blocks []string
+	for _, p := range extras {
+		profileID, ok := openClawExtraAPIKeyProfiles[p]
+		if !ok {
+			continue
+		}
+		key, status := providerKey(keys, selectedKeyName, p)
+		if status != providerKeyOK {
+			continue
+		}
+		// The same entry buildLLMKeyEnv exported into this env var.
+		envVar := key.EnvVarName()
+		blocks = append(blocks, fmt.Sprintf(`if [ -n "${%[1]s:-}" ]; then
+  python3 - <<'PYEOF'
+import json, os
+path = os.path.expanduser('~/.openclaw/agents/main/agent/auth-profiles.json')
+try:
+    with open(path) as f:
+        auth = json.load(f)
+except (FileNotFoundError, json.JSONDecodeError):
+    auth = None
+if isinstance(auth, dict):
+    profiles = auth.get('profiles') or {}
+    # OpenClaw refuses every auth operation while an Anthropic profile remains in
+    # the legacy file, so drop those too before pasting an extra provider's key.
+    legacy = {'anthropic', '%[2]s'}
+    for name in [n for n, p in profiles.items() if isinstance(p, dict) and p.get('provider') in legacy]:
+        profiles.pop(name)
+    for provider in legacy:
+        (auth.get('order') or {}).pop(provider, None)
+    if profiles:
+        with open(path, 'w') as f:
+            json.dump(auth, f, indent=2)
+    else:
+        os.remove(path)
+PYEOF
+  printf '%%s\n' "${%[1]s}" | openclaw models auth paste-api-key --provider %[2]s --profile-id %[3]s || echo "[auth-sync] %[2]s: paste failed, continuing" >&2
+fi`, envVar, p, profileID))
+	}
+	return strings.Join(blocks, "\n")
+}
+
+// joinShell joins two shell snippets with a newline, skipping empty ones.
+// Without set -e the exit status of the result is that of b when b is set.
+func joinShell(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	default:
+		return a + "\n" + b
+	}
+}
+
+// openClawLLMBootstrap holds the OpenClaw LLM pieces of a claw's bootstrap.
+// RestoreReapply holds only the extra-provider snippets of ProviderConfig and
+// APIKeyAuthSync, rerun after a checkpoint overlay that the bridge does not
+// follow with its own snippet run; it is "" unless the claw has extras.
+type openClawLLMBootstrap struct {
+	Provider, ProviderConfig, APIKeyAuthSync, OAuthAuthSync, OnboardFlags, RestoreReapply string
+}
+
+// buildOpenClawLLMBootstrap builds the OpenClaw LLM pieces for a claw from the
+// hub keys, its key name, default model and stored provider set (nil for a
+// NULL column). Extra-provider snippets come first and today's builder output
+// last, so the initial key still decides the exit status (a failing extra
+// never aborts bootstrap). With at most one distinct provider every field is
+// exactly today's builder output and RestoreReapply is "".
+func buildOpenClawLLMBootstrap(keys []*types.LLMKeyConfig, llmKeyName, defaultModel string, providers []string) openClawLLMBootstrap {
+	active := resolveActiveProvider(keys, llmKeyName)
+	extras := extraLLMProviders(keys, llmKeyName, providers, active)
+	extraConfig := buildOpenClawExtraProviderConfig(seedOpenAIWildcard(providers, active, extras))
+	extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, llmKeyName, extras)
+	return openClawLLMBootstrap{
+		Provider:       active,
+		ProviderConfig: joinShell(extraConfig, buildOpenClawProviderConfig(keys, llmKeyName)),
+		APIKeyAuthSync: joinShell(extraAuth, buildOpenClawAPIKeyAuthSyncShell(keys, llmKeyName)),
+		OAuthAuthSync:  buildOpenClawOAuthAuthSyncShell(keys, llmKeyName),
+		OnboardFlags:   buildOnboardFlags(keys, llmKeyName, defaultModel),
+		RestoreReapply: joinShell(extraConfig, extraAuth),
+	}
 }
 
 // buildOpenClawProviderConfig returns a python snippet that patches

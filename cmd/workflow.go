@@ -507,7 +507,7 @@ func readWorkflowFiles(paths []string) ([]*types.WorkflowConfig, error) {
 			return nil, fmt.Errorf("parse %s: %w", path, err)
 		}
 		if v2.IsV2(version) {
-			resolved, err := v2.ParseAndValidateWorkflow(data)
+			resolved, err := v2.ParseAndValidateWorkflowForSave(data)
 			if err != nil {
 				return nil, fmt.Errorf("validate %s: %w", path, err)
 			}

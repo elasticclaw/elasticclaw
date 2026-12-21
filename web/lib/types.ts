@@ -51,6 +51,20 @@ export interface Claw {
   tenant_id?: string
   /** ISO instant when the model provider's allowance returns; absent = not limited. */
   llm_limited_until?: string
+  /** Every LLM provider the claw holds (initial first); absent for older claws. */
+  llm_providers?: string[]
+  /** Providers of this claw whose key has an active limit; only `active` ones pause it. */
+  limited_providers?: ClawLimitedProvider[]
+}
+
+export interface ClawLimitedProvider {
+  provider: string
+  /** ISO instant when the provider's allowance returns. */
+  retry_at?: string
+  /** "usage_limit" | "credit_balance" */
+  reason?: string
+  /** true = this limit pauses the claw (it is the one behind llm_limited_until). */
+  active: boolean
 }
 
 export interface Message {
@@ -134,6 +148,8 @@ export interface ApiClaw {
   github_issue_id?: string
   github_issue_url?: string
   llm_limited_until?: string
+  llm_providers?: string[]
+  limited_providers?: ClawLimitedProvider[]
 }
 
 export interface ApiMessage {
@@ -220,6 +236,19 @@ export interface CostDailyPoint {
 
 export interface CostModelSeries { model: string; dailySeries: CostDailyPoint[] }
 
+/** Run-scope only: absent for the ledger scope, which has no provider column. */
+export interface CostProviderBreakdown {
+  provider: string
+  costUsd: number
+  approximateCostUsd?: number
+  totalTokens: number
+  runCount: number
+}
+
+export interface CostProviderModelBreakdown extends CostProviderBreakdown {
+  model: string
+}
+
 export interface CostOverview {
   approximateCostUsd?: number
   today: CostToday
@@ -230,6 +259,8 @@ export interface CostOverview {
   prior: { periodCostUsd: number }
   priorPeriodCostUsd?: number
   seriesByModel?: CostModelSeries[]
+  byProvider?: CostProviderBreakdown[]
+  byModel?: CostProviderModelBreakdown[]
 }
 
 export interface GeneralStatMetric {

@@ -6,7 +6,7 @@ import { Pin, Bot } from "lucide-react"
 import { sidebarItemClass } from "@/components/app-shell"
 import { BootstrapProgress } from "@/components/bootstrap-progress"
 import { ClawTitle } from "@/components/claw-title"
-import { LLMLimitChip } from "@/components/llm-limit-chip"
+import { LLMLimitChip, LLMProviderLimitChip, nonPausingLLMLimits } from "@/components/llm-limit-chip"
 import { useNowMinuteTick } from "@/hooks/use-now"
 import { memo } from "react"
 
@@ -59,6 +59,7 @@ function rowAge(claw: Claw, now: number) {
 export const ClawCard = memo(function ClawCard({ claw, isSelected, onClick, onTogglePin, showPinButton = true, activityLine, subagentLine, stateChip }: ClawCardProps) {
   const now = useNowMinuteTick(Boolean(claw.last_seen))
   const hasUnread = claw.unreadCount > 0
+  const nonPausingLimits = nonPausingLLMLimits(claw.limited_providers)
   const detail = activityLine || claw.template
   const age = rowAge(claw, now)
 
@@ -130,6 +131,13 @@ export const ClawCard = memo(function ClawCard({ claw, isSelected, onClick, onTo
       {claw.llm_limited_until && (
         <div className="flex min-w-0 font-normal">
           <LLMLimitChip limitedUntil={claw.llm_limited_until} compact className="max-w-full" />
+        </div>
+      )}
+      {nonPausingLimits.length > 0 && (
+        <div className="flex min-w-0 flex-col items-start gap-[3px] font-normal">
+          {nonPausingLimits.map((limit) => (
+            <LLMProviderLimitChip key={limit.provider} limit={limit} compact className="max-w-full" />
+          ))}
         </div>
       )}
       {subagentLine && (

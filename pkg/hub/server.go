@@ -1711,8 +1711,20 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Everything the per-claw provider fields need is read before the cursor
+	// opens: no query may run while it is open (one connection in tests).
+	s.mu.RLock()
+	cfg := s.hubCfg
+	var accessCfg *types.AccessConfig
+	if cfg.Auth != nil {
+		accessCfg = cfg.Auth.Access
+	}
+	s.mu.RUnlock()
+	ghLogin := githubLoginFromContext(r.Context())
+	limitRecords := s.llmUsageLimitRecords()
+
 	rows, err := s.db.Query(
-		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0) FROM claws WHERE tenant_id = ? AND status != 'deleted' ORDER BY created_at DESC`,
+		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,'') FROM claws WHERE tenant_id = ? AND status != 'deleted' ORDER BY created_at DESC`,
 		tenantID,
 	)
 	if err != nil {
@@ -1722,22 +1734,16 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	// Resolve access config and GitHub login for tag-based filtering
-	s.mu.RLock()
-	var accessCfg *types.AccessConfig
-	if s.hubCfg.Auth != nil {
-		accessCfg = s.hubCfg.Auth.Access
-	}
-	s.mu.RUnlock()
-	ghLogin := githubLoginFromContext(r.Context())
-
 	var out []types.Claw
+	var llmKeys []string // llm_key of out[i], for limited_providers
 	for rows.Next() {
 		var c types.Claw
 		var lastSeen sql.NullTime
 		var tagsJSON string
 		var llmLimitedUntil int64
-		if err := rows.Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil); err != nil {
+		var llmProviders sql.NullString
+		var llmKey, defaultModel string
+		if err := rows.Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel); err != nil {
 			continue
 		}
 		c.LLMLimitedUntil = optionalTime(llmLimitedUntil)
@@ -1767,7 +1773,12 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 		if ghLogin != "" && !canViewClaw(accessCfg, ghLogin, c.Tags) {
 			continue
 		}
+		c.LLMProviders = clawLLMProvidersFromRow(cfg, c.ID, llmProviders, llmKey, defaultModel)
 		out = append(out, c)
+		llmKeys = append(llmKeys, llmKey)
+	}
+	for i := range out {
+		out[i].LimitedProviders = s.clawLimitedProviders(cfg, limitRecords, llmKeys[i], out[i].LLMProviders)
 	}
 	if out == nil {
 		out = []types.Claw{}
@@ -1958,6 +1969,7 @@ func (s *Server) handleCreateClaw(w http.ResponseWriter, r *http.Request, tenant
 		s.mu.RUnlock()
 	}
 	req.DefaultModel = defaultModel
+	llmProvidersJSON, llmProviderWarnings := s.clawLLMProvidersForCreate(req.DefaultModel, req.LLMKey, nil)
 
 	tags := mergeTags(req.TemplateName, req.Tags, nil) // CLI tags already merged client-side
 	tagsJSON, _ := json.Marshal(tags)
@@ -2051,14 +2063,16 @@ func (s *Server) handleCreateClaw(w http.ResponseWriter, r *http.Request, tenant
 	req.MCPs = mcpConfigs
 
 	_, err := s.db.Exec(
-		`INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at, llm_providers) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		clawID, tenantID, req.Name, req.TemplateName, req.Provider, req.DefaultModel, string(filesJSON),
 		githubReposJSON, linearWorkspace, nixEnabled, dockerEnabled, string(tagsJSON), color, req.LLMKey, "provisioning", now(),
+		llmProvidersArg(llmProvidersJSON),
 	)
 	if err != nil {
 		http.Error(w, "db error", http.StatusInternalServerError)
 		return
 	}
+	s.publishLLMProviderWarnings(clawID, llmProviderWarnings)
 
 	// Provision asynchronously so the HTTP request returns quickly
 	// Use a stable short ID as the provider-side name so renaming the claw
@@ -2305,10 +2319,12 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 	var lastSeen sql.NullTime
 	var tagsJSON string
 	var llmLimitedUntil int64
+	var llmProviders sql.NullString
+	var llmKey, defaultModel string
 	err := s.db.QueryRow(
-		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0) FROM claws WHERE id = ? AND tenant_id = ? AND status != 'deleted'`,
+		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,'') FROM claws WHERE id = ? AND tenant_id = ? AND status != 'deleted'`,
 		clawID, tenantID,
-	).Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil)
+	).Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel)
 	_ = json.Unmarshal([]byte(tagsJSON), &c.Tags)
 	if err == sql.ErrNoRows {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -2325,6 +2341,11 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 	c.TenantID = tenantID
 	c.GitHubIssueURL = githubIssueURL(c.GitHubIssueID)
 	c.LLMLimitedUntil = optionalTime(llmLimitedUntil)
+	s.mu.RLock()
+	cfg := s.hubCfg
+	s.mu.RUnlock()
+	c.LLMProviders = clawLLMProvidersFromRow(cfg, c.ID, llmProviders, llmKey, defaultModel)
+	c.LimitedProviders = s.clawLimitedProviders(cfg, s.llmUsageLimitRecords(), llmKey, c.LLMProviders)
 	if lastSeen.Valid {
 		c.LastSeen = lastSeen.Time
 	}
@@ -4456,6 +4477,9 @@ var daytonaNodeSetup = `export HOME=/home/daytona; export NVM_DIR=/usr/local/sha
 	`if [ -s "$NVM_DIR/nvm.sh" ]; then . "$NVM_DIR/nvm.sh"; nvm use 24 >/dev/null 2>&1 || true; ` + cliversion.NodeCompatibleCheck + ` >/dev/null 2>&1 || nvm install 24 >/dev/null 2>&1; fi; ` +
 	cliversion.NodeCompatibleCheck + ` >/dev/null 2>&1 || { echo "Node $(node --version 2>/dev/null || echo 'not found') does not satisfy ` + cliversion.NodeCompatibleRange + ` (CVE-2026-111497)"; exit 1; }; `
 
+// daytonaOpenClawEnv is the env prefix of the hub-run OpenClaw auth snippets.
+const daytonaOpenClawEnv = `export HOME=/home/daytona; export NVM_DIR=/usr/local/share/nvm; export PATH=$HOME/.local/bin:$NVM_DIR/current/bin:$PATH; `
+
 func (s *Server) bootstrapDaytona(ctx context.Context, clawID, clawName, instanceID string, p *daytona.Provider, env map[string]string) error {
 	log.Printf("[daytona] bootstrapping claw %s (instance %s)", clawID, instanceID)
 	s.setBootstrapStatus(clawID, "Preparing runtime")
@@ -4652,6 +4676,7 @@ docker --version`); err != nil {
 	s.setBootstrapStatus(clawID, "Configuring OpenClaw")
 	var llmKeyNameDaytona string
 	_ = s.db.QueryRow(`SELECT COALESCE(llm_key,'') FROM claws WHERE id=?`, clawID).Scan(&llmKeyNameDaytona)
+	llmProvidersDaytona := loadClawLLMProvidersRaw(s.db, clawID)
 	activeKeyNameDaytona := ""
 	activeKeyProviderDaytona := ""
 	s.mu.RLock()
@@ -4659,10 +4684,11 @@ docker --version`); err != nil {
 	defaultModelDaytona := resolveDefaultModelForKey(s.hubCfg, activeKeyDaytona)
 	llmKeyEnvDaytona := buildLLMKeyEnv(s.hubCfg.LLMKeys, llmKeyNameDaytona)
 	modelAuthEnvDaytona := buildModelAuthEnv(s.hubCfg, llmKeyNameDaytona)
-	apiKeyAuthSyncDaytona := buildOpenClawAPIKeyAuthSyncShell(s.hubCfg.LLMKeys, llmKeyNameDaytona)
-	oauthAuthSyncDaytona := buildOpenClawOAuthAuthSyncShell(s.hubCfg.LLMKeys, llmKeyNameDaytona)
-	onboardFlags := buildOnboardFlags(s.hubCfg.LLMKeys, llmKeyNameDaytona, defaultModelDaytona)
-	providerConfigScript := buildOpenClawProviderConfig(s.hubCfg.LLMKeys, llmKeyNameDaytona)
+	llmBootstrapDaytona := buildOpenClawLLMBootstrap(s.hubCfg.LLMKeys, llmKeyNameDaytona, defaultModelDaytona, llmProvidersDaytona)
+	apiKeyAuthSyncDaytona := llmBootstrapDaytona.APIKeyAuthSync
+	oauthAuthSyncDaytona := llmBootstrapDaytona.OAuthAuthSync
+	onboardFlags := llmBootstrapDaytona.OnboardFlags
+	providerConfigScript := llmBootstrapDaytona.ProviderConfig
 	if activeKeyDaytona != nil {
 		activeKeyNameDaytona = activeKeyDaytona.Name
 		activeKeyProviderDaytona = activeKeyDaytona.Provider
@@ -4709,13 +4735,13 @@ docker --version`); err != nil {
 		}
 	}
 	if oauthAuthSyncDaytona != "" {
-		syncCmd := `export HOME=/home/daytona; export NVM_DIR=/usr/local/share/nvm; export PATH=$HOME/.local/bin:$NVM_DIR/current/bin:$PATH; ` + oauthAuthSyncDaytona
+		syncCmd := daytonaOpenClawEnv + oauthAuthSyncDaytona
 		if err := exec("sync openclaw OAuth auth", 30*time.Second, syncCmd); err != nil {
 			return fmt.Errorf("sync openclaw OAuth auth: %w", err)
 		}
 	}
 	if apiKeyAuthSyncDaytona != "" {
-		syncCmd := `export HOME=/home/daytona; export NVM_DIR=/usr/local/share/nvm; export PATH=$HOME/.local/bin:$NVM_DIR/current/bin:$PATH; ` + llmKeyEnvDaytona + apiKeyAuthSyncDaytona
+		syncCmd := daytonaOpenClawEnv + llmKeyEnvDaytona + apiKeyAuthSyncDaytona
 		if err := exec("sync openclaw api key auth", 30*time.Second, syncCmd); err != nil {
 			return fmt.Errorf("sync openclaw api key auth: %w", err)
 		}
@@ -4966,7 +4992,11 @@ gh auth status`
 		}
 	}
 
-	if err := s.restoreCheckpointToDaytona(ctx, clawID, instanceID, p); err != nil {
+	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrapDaytona.RestoreReapply, func() (string, error) {
+		return s.restoreCheckpointToDaytona(ctx, clawID, instanceID, p)
+	}, func(script string) error {
+		return exec("reapply openclaw extra providers", 30*time.Second, daytonaOpenClawEnv+llmKeyEnvDaytona+script)
+	}); err != nil {
 		return fmt.Errorf("restore checkpoint: %w", err)
 	}
 
@@ -5935,7 +5965,7 @@ func daytonaBootstrapStatusForStep(label string) string {
 		return "Preparing runtime"
 	case "install nix", "install docker", "preflight required commands", "stage openclaw plugin deps":
 		return "Preparing runtime"
-	case "configure openclaw model", "start openclaw gateway":
+	case "configure openclaw model", "start openclaw gateway", "reapply openclaw extra providers":
 		return "Configuring OpenClaw"
 	case "install git credential helper", "install gh cli", "configure gh token refresh":
 		return "Preparing repository access"
@@ -6087,6 +6117,7 @@ func (s *Server) bootstrapExedev(ctx context.Context, clawID, vmName string, p *
 
 	// Generate a random gateway password for this VM
 	gatewayPassword := randomHex(16)
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
 
 	// Build bootstrap script using same pattern as replicated
 	script := GenerateReplicatedBootstrapScript(BootstrapParams{
@@ -6097,7 +6128,7 @@ func (s *Server) bootstrapExedev(ctx context.Context, clawID, vmName string, p *
 		TemplateName:    templateName,
 		HubURL:          s.clawHubURL(),
 		DefaultModel:    defaultModel,
-		LLMProvider:     resolveActiveProvider(hubCfg.LLMKeys, llmKeyName),
+		LLMProvider:     llmBootstrap.Provider,
 		GatewayPassword: gatewayPassword,
 		BridgeURL:       bridgeURL,
 		BridgeSHA256:    bridgeSHA256,
@@ -6108,11 +6139,11 @@ func (s *Server) bootstrapExedev(ctx context.Context, clawID, vmName string, p *
 		GitHubRepos:     githubRepos,
 		LLMKeyEnv:       llmKeyEnv,
 		ModelAuthEnv:    modelAuthEnv,
-		APIKeyAuthSync:  buildOpenClawAPIKeyAuthSyncShell(hubCfg.LLMKeys, llmKeyName),
-		OAuthAuthSync:   buildOpenClawOAuthAuthSyncShell(hubCfg.LLMKeys, llmKeyName),
+		APIKeyAuthSync:  llmBootstrap.APIKeyAuthSync,
+		OAuthAuthSync:   llmBootstrap.OAuthAuthSync,
 		LinearEnv:       buildLinearEnv(linearToken),
-		ProviderConfig:  buildOpenClawProviderConfig(hubCfg.LLMKeys, llmKeyName),
-		OnboardFlags:    buildOnboardFlags(hubCfg.LLMKeys, llmKeyName, defaultModel),
+		ProviderConfig:  llmBootstrap.ProviderConfig,
+		OnboardFlags:    llmBootstrap.OnboardFlags,
 		Env:             env,
 	})
 
@@ -6175,7 +6206,11 @@ func (s *Server) bootstrapExedev(ctx context.Context, clawID, vmName string, p *
 			return fmt.Errorf("workspace files incomplete: %s", sanitizeBootstrapError(err))
 		}
 	}
-	if err := s.restoreCheckpointToExedev(ctx, clawID, vmName, p); err != nil {
+	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrap.RestoreReapply, func() (string, error) {
+		return s.restoreCheckpointToExedev(ctx, clawID, vmName, p)
+	}, func(script string) error {
+		return p.SetupScript(ctx, vmName, bridgeOpenClawShell(llmKeyEnv, script))
+	}); err != nil {
 		return fmt.Errorf("restore checkpoint: %w", err)
 	}
 	// Same workspace resolution as handleGitHubToken so workspace-scoped apps
@@ -6237,10 +6272,7 @@ func (s *Server) provisionDocker(ctx context.Context, clawID string, req types.C
 	}
 
 	gatewayPassword := randomHex(16)
-	providerConfig := buildOpenClawProviderConfig(hubCfg.LLMKeys, llmKeyName)
-	apiKeyAuthSync := buildOpenClawAPIKeyAuthSyncShell(hubCfg.LLMKeys, llmKeyName)
-	oauthAuthSync := buildOpenClawOAuthAuthSyncShell(hubCfg.LLMKeys, llmKeyName)
-	onboardFlags := buildOnboardFlags(hubCfg.LLMKeys, llmKeyName, defaultModel)
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
 
 	// Build env map for the container — passed directly as -e flags (no shell escaping needed).
 	// Merge request and workflow environments, then overlay hub-managed values
@@ -6259,13 +6291,13 @@ func (s *Server) provisionDocker(ctx context.Context, clawID string, req types.C
 		"ELASTICCLAW_GATEWAY_PASSWORD":   gatewayPassword,
 		"OPENCLAW_GATEWAY_PASSWORD":      gatewayPassword,
 		"OPENCLAW_DEFAULT_MODEL":         defaultModel,
-		"ELASTICCLAW_LLM_PROVIDER":       resolveActiveProvider(hubCfg.LLMKeys, llmKeyName),
+		"ELASTICCLAW_LLM_PROVIDER":       llmBootstrap.Provider,
 		"ELASTICCLAW_NIX":                boolEnv(nixEnabled != 0),
 		"ELASTICCLAW_DOCKER":             boolEnv(dockerEnabled != 0),
-		"ELASTICCLAW_PROVIDER_CONFIG":    providerConfig,
-		"ELASTICCLAW_API_KEY_AUTH_SYNC":  apiKeyAuthSync,
-		"ELASTICCLAW_OAUTH_AUTH_SYNC":    oauthAuthSync,
-		"ELASTICCLAW_ONBOARD_FLAGS":      onboardFlags,
+		"ELASTICCLAW_PROVIDER_CONFIG":    llmBootstrap.ProviderConfig,
+		"ELASTICCLAW_API_KEY_AUTH_SYNC":  llmBootstrap.APIKeyAuthSync,
+		"ELASTICCLAW_OAUTH_AUTH_SYNC":    llmBootstrap.OAuthAuthSync,
+		"ELASTICCLAW_ONBOARD_FLAGS":      llmBootstrap.OnboardFlags,
 	})
 
 	// Inject LLM keys: buildLLMKeyEnv returns "export VAR=val\n" lines — parse into k/v
@@ -6500,10 +6532,7 @@ func (s *Server) provisionLambdaMicroVMs(ctx context.Context, clawID string, req
 	if defaultModel == "" {
 		defaultModel = hubCfg.DefaultModel
 	}
-	providerConfig := buildOpenClawProviderConfig(hubCfg.LLMKeys, llmKeyName)
-	apiKeyAuthSync := buildOpenClawAPIKeyAuthSyncShell(hubCfg.LLMKeys, llmKeyName)
-	oauthAuthSync := buildOpenClawOAuthAuthSyncShell(hubCfg.LLMKeys, llmKeyName)
-	onboardFlags := buildOnboardFlags(hubCfg.LLMKeys, llmKeyName, defaultModel)
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
 	gatewayPassword := randomHex(16)
 
 	env := map[string]string{
@@ -6519,13 +6548,13 @@ func (s *Server) provisionLambdaMicroVMs(ctx context.Context, clawID string, req
 		"ELASTICCLAW_GATEWAY_PASSWORD":   gatewayPassword,
 		"OPENCLAW_GATEWAY_PASSWORD":      gatewayPassword,
 		"OPENCLAW_DEFAULT_MODEL":         defaultModel,
-		"ELASTICCLAW_LLM_PROVIDER":       resolveActiveProvider(hubCfg.LLMKeys, llmKeyName),
+		"ELASTICCLAW_LLM_PROVIDER":       llmBootstrap.Provider,
 		"ELASTICCLAW_NIX":                boolEnv(nixEnabled != 0),
 		"ELASTICCLAW_DOCKER":             boolEnv(dockerEnabled != 0),
-		"ELASTICCLAW_PROVIDER_CONFIG":    providerConfig,
-		"ELASTICCLAW_API_KEY_AUTH_SYNC":  apiKeyAuthSync,
-		"ELASTICCLAW_OAUTH_AUTH_SYNC":    oauthAuthSync,
-		"ELASTICCLAW_ONBOARD_FLAGS":      onboardFlags,
+		"ELASTICCLAW_PROVIDER_CONFIG":    llmBootstrap.ProviderConfig,
+		"ELASTICCLAW_API_KEY_AUTH_SYNC":  llmBootstrap.APIKeyAuthSync,
+		"ELASTICCLAW_OAUTH_AUTH_SYNC":    llmBootstrap.OAuthAuthSync,
+		"ELASTICCLAW_ONBOARD_FLAGS":      llmBootstrap.OnboardFlags,
 	}
 	for _, line := range strings.Split(llmKeyEnv+modelAuthEnv, "\n") {
 		line = strings.TrimSpace(line)
@@ -7699,6 +7728,7 @@ func (s *Server) bootstrapReplicated(clawID, clawName, vmID string, cfg types.Pr
 	clawToken := s.hubCfg.ClawToken
 	hubCfg := s.hubCfg
 	s.mu.RUnlock()
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
 
 	script := GenerateReplicatedBootstrapScript(BootstrapParams{
 		ClawID:          clawID,
@@ -7708,7 +7738,7 @@ func (s *Server) bootstrapReplicated(clawID, clawName, vmID string, cfg types.Pr
 		TemplateName:    templateName,
 		HubURL:          s.clawHubURL(),
 		DefaultModel:    defaultModel,
-		LLMProvider:     resolveActiveProvider(hubCfg.LLMKeys, llmKeyName),
+		LLMProvider:     llmBootstrap.Provider,
 		GatewayPassword: gatewayPassword,
 		BridgeURL:       bridgeURL,
 		BridgeSHA256:    bridgeSHA256,
@@ -7719,11 +7749,11 @@ func (s *Server) bootstrapReplicated(clawID, clawName, vmID string, cfg types.Pr
 		GitHubRepos:     githubRepos,
 		LLMKeyEnv:       llmKeyEnv,
 		ModelAuthEnv:    modelAuthEnv,
-		APIKeyAuthSync:  buildOpenClawAPIKeyAuthSyncShell(hubCfg.LLMKeys, llmKeyName),
-		OAuthAuthSync:   buildOpenClawOAuthAuthSyncShell(hubCfg.LLMKeys, llmKeyName),
+		APIKeyAuthSync:  llmBootstrap.APIKeyAuthSync,
+		OAuthAuthSync:   llmBootstrap.OAuthAuthSync,
 		LinearEnv:       buildLinearEnv(linearToken),
-		ProviderConfig:  buildOpenClawProviderConfig(hubCfg.LLMKeys, llmKeyName),
-		OnboardFlags:    buildOnboardFlags(hubCfg.LLMKeys, llmKeyName, defaultModel),
+		ProviderConfig:  llmBootstrap.ProviderConfig,
+		OnboardFlags:    llmBootstrap.OnboardFlags,
 		Env:             env,
 	})
 	// Inject GitHub tools context into TOOLS.md if GitHub is configured
@@ -7852,7 +7882,11 @@ This should return "username=x-access-token" and a password. The helper is the s
 		log.Printf("Template files written for claw %s", clawName)
 	}
 
-	if err := s.restoreCheckpointToSSH(clawID, sshUser, sshHost); err != nil {
+	if err := s.restoreCheckpointThenReapply(clawID, llmBootstrap.RestoreReapply, func() (string, error) {
+		return s.restoreCheckpointToSSH(clawID, sshUser, sshHost)
+	}, func(script string) error {
+		return s.sshRun(sshUser, sshHost, bridgeOpenClawShell(llmKeyEnv, script))
+	}); err != nil {
 		log.Printf("[bootstrap] restore checkpoint failed: %v", err)
 		s.stopAgentIfInstance(clawID, vmID, fmt.Sprintf("Restore checkpoint failed: %s", sanitizeBootstrapError(err)), false)
 		return
@@ -7994,51 +8028,14 @@ func buildLinearEnv(token string) string {
 	return fmt.Sprintf("export LINEAR_API_KEY=%q", token)
 }
 
-// buildLLMKeyEnv converts llm_keys slice to shell env var export lines.
-// If selectedKeyName is non-empty, the selected key is prioritized over default keys.
-// All keys are exported so each claw has access to whichever provider it needs.
+// buildLLMKeyEnv converts llm_keys to shell env var export lines: one line per
+// env var, with the key resolveLLMEnvKeys picks for it (the selected key first,
+// then default keys, then the rest). Every provider with a credential is
+// exported so each claw has access to whichever provider it needs.
 func buildLLMKeyEnv(keys []*types.LLMKeyConfig, selectedKeyName string) string {
-	if len(keys) == 0 {
-		return ""
-	}
 	var b strings.Builder
-	seen := map[string]bool{}
-
-	// First pass: export the selected key if specified
-	if selectedKeyName != "" {
-		for _, k := range keys {
-			if k.Name == selectedKeyName && llmKeyHasRequiredAPIKey(k) {
-				envVar := k.EnvVarName()
-				seen[envVar] = true
-				fmt.Fprintf(&b, "export %s=%q\n", envVar, k.APIKey)
-				break
-			}
-		}
-	}
-
-	// Second pass: export default keys for providers not yet seen
-	for _, k := range keys {
-		if !k.Default || !llmKeyHasRequiredAPIKey(k) {
-			continue
-		}
-		envVar := k.EnvVarName()
-		if seen[envVar] {
-			continue
-		}
-		seen[envVar] = true
-		fmt.Fprintf(&b, "export %s=%q\n", envVar, k.APIKey)
-	}
-	// Third pass: export non-default keys for providers not yet seen
-	for _, k := range keys {
-		if !llmKeyHasRequiredAPIKey(k) {
-			continue
-		}
-		envVar := k.EnvVarName()
-		if seen[envVar] {
-			continue
-		}
-		seen[envVar] = true
-		fmt.Fprintf(&b, "export %s=%q\n", envVar, k.APIKey)
+	for _, k := range resolveLLMEnvKeys(keys, selectedKeyName) {
+		fmt.Fprintf(&b, "export %s=%q\n", k.EnvVarName(), k.APIKey)
 	}
 	return b.String()
 }
