@@ -134,6 +134,9 @@ export function AppShell({
   )
 }
 
+// A rail tab is 44px tall (h-11) with a 6px gap (gap-1.5).
+const RAIL_TAB_STEP = 50
+
 function AppRail({
   location,
   isAdmin,
@@ -144,6 +147,7 @@ function AppRail({
   const { appName, logoUrl } = useBranding()
   const [menuOpen, setMenuOpen] = useState(false)
   const accountLit = menuOpen || location === "settings"
+  const activeIndex = MODULES.findIndex((module) => module.id === location)
 
   return (
     <nav aria-label="Modules" className="relative z-[2] flex h-screen-safe w-14 shrink-0 flex-col bg-background">
@@ -154,7 +158,18 @@ function AppRail({
           <svg aria-hidden width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z" /></svg>
         )}
       </div>
-      <div className="flex flex-col gap-1.5 py-2.5 pl-2">
+      <div className="relative flex flex-col gap-1.5 py-2.5 pl-2">
+        {/* The active tab: one surface that slides between the modules. It has
+            no right border and overlaps the sidebar's left hairline by 1px, so
+            the two surfaces merge. Settings lights no module, so it fades out. */}
+        <div
+          aria-hidden
+          className={cn(
+            "pointer-events-none absolute left-2 -right-px top-2.5 h-11 rounded-l-[10px] border border-r-0 border-border bg-card transition-[transform,opacity] duration-200 ease-out motion-reduce:transition-none",
+            activeIndex < 0 && "opacity-0"
+          )}
+          style={{ transform: `translateY(${Math.max(activeIndex, 0) * RAIL_TAB_STEP}px)` }}
+        />
         {MODULES.map(({ id, label, icon: Icon }) => {
           const active = location === id
           return (
@@ -165,11 +180,9 @@ function AppRail({
               aria-label={label}
               aria-pressed={active}
               onClick={() => onSelectModule(id)}
-              // The active tab drops its right border and overlaps the
-              // sidebar's left hairline by 1px, so the two surfaces merge.
               className={cn(
-                "-mr-px flex h-11 items-center justify-center rounded-l-[10px] border border-r-0 transition-colors hover:text-foreground",
-                active ? "border-border bg-card text-foreground" : "border-transparent text-muted-foreground"
+                "relative flex h-11 items-center justify-center rounded-l-[10px] transition-colors hover:text-foreground",
+                active ? "text-foreground" : "text-muted-foreground"
               )}
             >
               <Icon />
