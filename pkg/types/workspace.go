@@ -192,6 +192,11 @@ type WorkflowStage struct {
 	// NormalizeWorkflowConfig re-marshal into PipelineYAML or freeform plan
 	// approval incorrectly stays on for workflows that set plan_gate: true.
 	PlanGate bool `yaml:"plan_gate,omitempty" json:"planGate,omitempty"`
+	// Model is the optional `provider/model` of this stage. A pointer keeps an
+	// explicit `model: ""` distinguishable from an absent key so save-time
+	// validation can reject it, and the field must exist here so it survives the
+	// NormalizeWorkflowConfig re-marshal into PipelineYAML.
+	Model *string `yaml:"model,omitempty" json:"model,omitempty"`
 }
 
 func (w *WorkspaceConfig) Validate() error {
