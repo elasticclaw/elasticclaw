@@ -7,6 +7,7 @@ import { sidebarItemClass } from "@/components/app-shell"
 import { BootstrapProgress } from "@/components/bootstrap-progress"
 import { ClawTitle } from "@/components/claw-title"
 import { LLMLimitChipRow, nonPausingLLMLimits } from "@/components/llm-limit-chip"
+import { ModelFallbackChip } from "@/components/model-fallback-chip"
 import { useNowMinuteTick } from "@/hooks/use-now"
 import { memo } from "react"
 
@@ -129,6 +130,18 @@ export const ClawCard = memo(function ClawCard({ claw, isSelected, onClick, onTo
           line: a capped agent still reads "connected" everywhere else, so this
           is the only thing on the row that explains the silence. */}
       <LLMLimitChipRow limitedUntil={claw.llm_limited_until} limits={nonPausingLimits} className="font-normal" />
+      {claw.current_model && (
+        <div className="flex min-w-0 font-normal">
+          <span className="min-w-0 truncate font-mono text-[10.5px] leading-4 text-muted-foreground" title={`Model: ${claw.current_model}`}>
+            {claw.current_model}
+          </span>
+        </div>
+      )}
+      {claw.model_fallback && (
+        <div className="flex min-w-0 font-normal">
+          <ModelFallbackChip fallback={claw.model_fallback} className="max-w-full" />
+        </div>
+      )}
       {subagentLine && (
         <div className="flex min-w-0 items-center gap-1 font-normal">
           <Bot className="size-3 shrink-0 text-muted-foreground" />

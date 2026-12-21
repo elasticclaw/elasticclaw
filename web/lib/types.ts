@@ -55,6 +55,20 @@ export interface Claw {
   llm_providers?: string[]
   /** Providers of this claw whose key has an active limit; only `active` ones pause it. */
   limited_providers?: ClawLimitedProvider[]
+  /** Model the session runs on (`provider/model`); absent when unknown. */
+  current_model?: string
+  /** Set while the session is on the default because a stage model could not be used. */
+  model_fallback?: ClawModelFallback
+}
+
+export interface ClawModelFallback {
+  /** The stage model that could not be used. */
+  requested: string
+  /** Fallback reason, e.g. "provider_limited", "no_key", "not_seeded". */
+  reason: string
+  stage_id?: string
+  /** ISO instant of the fallback. */
+  at: string
 }
 
 export interface ClawLimitedProvider {
@@ -150,6 +164,8 @@ export interface ApiClaw {
   llm_limited_until?: string
   llm_providers?: string[]
   limited_providers?: ClawLimitedProvider[]
+  current_model?: string
+  model_fallback?: ClawModelFallback
 }
 
 export interface ApiMessage {
@@ -380,6 +396,11 @@ export interface TaskRunStage {
   exitedAt?: number
   durationMs: number
   source: string
+  /** Session model of the stage; absent when no model switch was recorded. */
+  model?: string
+  /** model_selected status; "fallback" marks a stage that fell back to the default. */
+  modelStatus?: string
+  fallbackReason?: string
 }
 
 export interface TaskRunsResponse {

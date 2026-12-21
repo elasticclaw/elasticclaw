@@ -1767,7 +1767,7 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 	limitRecords := s.llmUsageLimitRecords()
 
 	rows, err := s.db.Query(
-		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,''), `+clawLimitKeySQL+` FROM claws WHERE tenant_id = ? AND status != 'deleted' ORDER BY created_at DESC`,
+		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,''), `+clawLimitKeySQL+`, applied_model, model_fallback FROM claws WHERE tenant_id = ? AND status != 'deleted' ORDER BY created_at DESC`,
 		tenantID,
 	)
 	if err != nil {
@@ -1779,17 +1779,23 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 
 	var out []types.Claw
 	var llmKeys, limitKeys []string // llm_key and effective limit key of out[i], for limited_providers
+	// Connection, applied_model and default_model of out[i], for current_model:
+	// cc.mu is taken only after the cursor closes, since requestCheckpoint
+	// holds cc.mu across a DB write (lock-order inversion on one connection).
+	var conns []*clawConn
+	var appliedModels, defaultModels []string
 	for rows.Next() {
 		var c types.Claw
 		var lastSeen sql.NullTime
 		var tagsJSON string
 		var llmLimitedUntil int64
 		var llmProviders sql.NullString
-		var llmKey, defaultModel, limitKey string
-		if err := rows.Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel, &limitKey); err != nil {
+		var llmKey, defaultModel, limitKey, appliedModel, modelFallback string
+		if err := rows.Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel, &limitKey, &appliedModel, &modelFallback); err != nil {
 			continue
 		}
 		c.LLMLimitedUntil = optionalTime(llmLimitedUntil)
+		c.ModelFallback = parseClawModelFallback(c.ID, modelFallback)
 		c.GitHubIssueURL = githubIssueURL(c.GitHubIssueID)
 		_ = json.Unmarshal([]byte(tagsJSON), &c.Tags)
 		c.TenantID = tenantID
@@ -1820,8 +1826,13 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 		out = append(out, c)
 		llmKeys = append(llmKeys, llmKey)
 		limitKeys = append(limitKeys, limitKey)
+		conns = append(conns, cc)
+		appliedModels = append(appliedModels, appliedModel)
+		defaultModels = append(defaultModels, defaultModel)
 	}
+	// rows.Next returning false has closed the cursor.
 	for i := range out {
+		out[i].CurrentModel = clawCurrentModel(conns[i], appliedModels[i], defaultModels[i])
 		out[i].LimitedProviders = s.clawLimitedProviders(cfg, limitRecords, llmKeys[i], limitKeys[i], out[i].LLMProviders)
 	}
 	if out == nil {
@@ -2364,11 +2375,11 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 	var tagsJSON string
 	var llmLimitedUntil int64
 	var llmProviders sql.NullString
-	var llmKey, defaultModel, limitKey string
+	var llmKey, defaultModel, limitKey, appliedModel, modelFallback string
 	err := s.db.QueryRow(
-		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,''), `+clawLimitKeySQL+` FROM claws WHERE id = ? AND tenant_id = ? AND status != 'deleted'`,
+		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,''), `+clawLimitKeySQL+`, applied_model, model_fallback FROM claws WHERE id = ? AND tenant_id = ? AND status != 'deleted'`,
 		clawID, tenantID,
-	).Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel, &limitKey)
+	).Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel, &limitKey, &appliedModel, &modelFallback)
 	_ = json.Unmarshal([]byte(tagsJSON), &c.Tags)
 	if err == sql.ErrNoRows {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -2385,6 +2396,7 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 	c.TenantID = tenantID
 	c.GitHubIssueURL = githubIssueURL(c.GitHubIssueID)
 	c.LLMLimitedUntil = optionalTime(llmLimitedUntil)
+	c.ModelFallback = parseClawModelFallback(c.ID, modelFallback)
 	s.mu.RLock()
 	cfg := s.hubCfg
 	s.mu.RUnlock()
@@ -2406,7 +2418,60 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 	} else if c.Status != "provisioning" && c.Status != "error" {
 		c.Status = "offline"
 	}
+	c.CurrentModel = clawCurrentModel(cc, appliedModel, defaultModel)
 	jsonOK(w, c)
+}
+
+// heartbeatSessionModel is the heartbeat's session model, provider-qualified
+// when the gateway reports a bare id; "" when absent or not a plausible model
+// id (VM-supplied text never reaches the API unchecked). An id the usage
+// sanitizer would have to rewrite is not plausible: a cleaned-up remnant of it
+// would name a model the session does not run.
+func heartbeatSessionModel(model, provider string) string {
+	model = strings.TrimSpace(model)
+	if model == "" || model == taskRunUsageUnknownLabel || normalizeTaskRunUsageModel(model) != model {
+		return ""
+	}
+	if strings.Contains(model, "/") {
+		return model
+	}
+	provider = normalizeTaskRunUsageProvider(provider)
+	if provider == "" || provider == taskRunUsageUnknownLabel {
+		return model
+	}
+	return provider + "/" + model
+}
+
+// clawCurrentModel is types.Claw.CurrentModel (02 §12.5): the heartbeat model
+// of a live connection (cc may be nil), else the confirmed session model with
+// the default ("default", or empty before any switch) resolved to default_model.
+func clawCurrentModel(cc *clawConn, appliedModel, defaultModel string) string {
+	if cc != nil {
+		cc.mu.RLock()
+		model := cc.heartbeatModel
+		cc.mu.RUnlock()
+		if model != "" {
+			return model
+		}
+	}
+	if appliedModel == "" || appliedModel == stageModelDefault {
+		return defaultModel
+	}
+	return appliedModel
+}
+
+// parseClawModelFallback reads claws.model_fallback; nil when unset or
+// unreadable.
+func parseClawModelFallback(clawID, raw string) *types.ClawModelFallback {
+	if raw == "" {
+		return nil
+	}
+	var fallback types.ClawModelFallback
+	if err := json.Unmarshal([]byte(raw), &fallback); err != nil {
+		log.Printf("[stage-model] claw %s: unreadable model_fallback: %v", shortID(clawID), err)
+		return nil
+	}
+	return &fallback
 }
 
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
@@ -3416,6 +3481,9 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 					// Log only on status changes, not every heartbeat
 					prevUsage = activeCC.contextUsage
 					activeCC.contextUsage = hb.ContextUsage
+					if model := heartbeatSessionModel(hb.Model, hb.ModelProvider); model != "" {
+						activeCC.heartbeatModel = model
+					}
 					activeCC.applySubagentHeartbeatLocked(hb.SubagentsActive, hb.SubagentActiveCount)
 					if s.gatewayRestartCounts == nil {
 						s.gatewayRestartCounts = make(map[string]int)
