@@ -3,13 +3,12 @@
 import { useState, useMemo, useEffect, useCallback, useRef, useSyncExternalStore, Suspense } from "react"
 import dynamic from "next/dynamic"
 import { usePathname } from "next/navigation"
-import { Sidebar } from "@/components/sidebar"
+import { AppShell, PageHeader, SidebarNavItem, SidebarSection, type ShellModule } from "@/components/app-shell"
+import { FactorySidebar } from "@/components/sidebar"
+import { useCreateAgent } from "@/components/create-agent"
 import { ConversationView } from "@/components/conversation-view"
 import { SetupScreen } from "@/components/setup-screen"
 import { ManualTriggerModal } from "@/components/manual-trigger-modal"
-import { MobileTabBar } from "@/components/mobile-tab-bar"
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
-import { useIsMobile } from "@/hooks/use-mobile"
 import { useHub } from "@/hooks/use-hub"
 import { useBoardActivityPrefetch } from "@/hooks/use-board-activity-prefetch"
 import { currentTurnSubagents, subagentCounts, subagentSummaryLine } from "@/lib/subagents"
@@ -18,14 +17,12 @@ import { demoteStaleRunning, pairActivitySteps, trailingActivityRun } from "@/li
 import { type Workflow } from "@/lib/api"
 import {
   subscribeToShellStorage,
-  getSelectedClawId,
-  getServerSelectedClawId,
-  writeSelectedClawId,
   getConfigured,
   getServerConfigured,
   markConfigured,
 } from "@/lib/shell-storage"
 import { requestAuthToken } from "@/lib/auth-storage"
+import { agentIdFromPath, agentPath } from "@/lib/agent-route"
 import { isWaitingOnYou } from "@/lib/waiting-on-you"
 import { agentSection, type AgentSectionName } from "@/components/ds/agent-section"
 import { Spinner } from "@/components/ui/spinner"
@@ -34,40 +31,30 @@ const AnalyticsCommandCenter = dynamic(() => import("@/components/analytics-comm
   loading: () => <div className="flex min-h-64 items-center justify-center text-muted-foreground"><Spinner className="size-5" /></div>,
 })
 
-export type HomeView = "agents" | "analytics"
-
 /**
- * Shell shared by "/" and "/analytics": one sidebar, one hub connection, and a
- * right-hand pane that swaps between the agents board and analytics. The view
- * is derived from the pathname; toggling uses history.pushState so the app
- * never remounts (Next syncs usePathname/useSearchParams with the history API)
- * and the hub WebSocket stays alive. Both static-export routes render this
- * same component so deep links to either path hydrate into the same shell.
+ * Shell shared by "/", "/agents/<id>" and "/analytics": one hub connection, a
+ * module rail, and a page that swaps between the Factory board, one agent and
+ * Reports. The page is derived from the pathname; navigating uses
+ * history.pushState so the app never remounts (Next syncs usePathname and
+ * useSearchParams with the history API) and the hub WebSocket stays alive.
+ * Every static-export route renders this same component, so a deep link to
+ * any of them hydrates into the same shell.
  */
 export function HomeShell() {
   const pathname = usePathname()
-  const view: HomeView = pathname.startsWith("/analytics") ? "analytics" : "agents"
-  // Last analytics query string, so toggling away and back restores filters.
+  const view: ShellModule = pathname.startsWith("/analytics") ? "reports" : "factory"
+  const selectedClawId = agentIdFromPath(pathname)
+  // Last analytics query string, so leaving Reports and coming back restores filters.
   const analyticsSearchRef = useRef("")
 
+  const [searchQuery, setSearchQuery] = useState("")
+  const [activeTagFilters, setActiveTagFilters] = useState<string[]>([])
+  // Below 768px the module sidebar becomes a slide-over drawer opened from
+  // the page header hamburger; the rail's destinations move to a bottom tab bar.
+  const [drawerOpen, setDrawerOpen] = useState(false)
   // Storage-backed state comes from an external store, never from a useState
   // initializer: reading localStorage during the first client render makes it
   // disagree with the SSR pass and React throws away the tree.
-  const selectedClawId = useSyncExternalStore(
-    subscribeToShellStorage,
-    getSelectedClawId,
-    getServerSelectedClawId
-  )
-  const [searchQuery, setSearchQuery] = useState("")
-  const [activeTagFilters, setActiveTagFilters] = useState<string[]>([])
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
-  const handleToggleSidebarCollapse = useCallback(() => {
-    setSidebarCollapsed((collapsed) => !collapsed)
-  }, [])
-  // Below 768px the sidebar becomes a slide-over drawer opened from the
-  // board header hamburger; the footer destinations move to a bottom tab bar.
-  const isMobile = useIsMobile()
-  const [drawerOpen, setDrawerOpen] = useState(false)
   const configuredState = useSyncExternalStore(
     subscribeToShellStorage,
     getConfigured,
@@ -145,14 +132,20 @@ export function HomeShell() {
     return () => { cancelled = true; window.removeEventListener("focus", guardedLoadAdminStatus) }
   }, [loadAdminStatus])
 
-  const handleToggleView = useCallback(() => {
-    if (view === "analytics") {
-      analyticsSearchRef.current = window.location.search
-      window.history.pushState(null, "", "/")
-    } else {
-      window.history.pushState(null, "", `/analytics/${analyticsSearchRef.current}`)
-    }
-  }, [view])
+  // Every in-shell navigation goes through here, so leaving Reports always
+  // remembers its filters.
+  const navigate = useCallback((path: string) => {
+    if (window.location.pathname.startsWith("/analytics")) analyticsSearchRef.current = window.location.search
+    window.history.pushState(null, "", path)
+    setDrawerOpen(false)
+  }, [])
+
+  const handleSelectModule = useCallback((module: ShellModule) => {
+    if (module === view) return
+    navigate(module === "reports" ? `/analytics/${analyticsSearchRef.current}` : "/")
+  }, [view, navigate])
+
+  const handleSelectBoard = useCallback(() => navigate("/"), [navigate])
 
   const hub = useHub(selectedClawId)
 
@@ -186,6 +179,14 @@ export function HomeShell() {
   const selectedClaw = useMemo(() => {
     return claws.find((c) => c.id === selectedClawId) ?? null
   }, [claws, selectedClawId])
+
+  // An agent route whose agent is gone (killed, or a stale link) falls back
+  // to the board instead of leaving a dead URL in the address bar.
+  useEffect(() => {
+    if (selectedClawId && !selectedClaw && !loading && !hubError) {
+      window.history.replaceState(null, "", "/")
+    }
+  }, [selectedClawId, selectedClaw, loading, hubError])
 
   const pinnedClaws = useMemo(() => claws.filter((c) => c.pinned), [claws])
   const unpinnedClaws = useMemo(() => claws.filter((c) => !c.pinned), [claws])
@@ -247,7 +248,7 @@ export function HomeShell() {
   // Board cards need step rows without interaction: as each timeline lands,
   // expand its trailing activity summaries (bounded + concurrency-capped).
   useBoardActivityPrefetch({
-    active: view === "agents" && !selectedClawId,
+    active: view === "factory" && !selectedClawId,
     claws,
     messages,
     prefetch: prefetchTrailingActivity,
@@ -311,28 +312,23 @@ export function HomeShell() {
     setSidebarSubagents(calculatedSidebarSubagents)
   }
 
-  // Mark messages as read when selecting a claw + lazy load history
-  const handleSelectClaw = useCallback(
-    (id: string) => {
-      // Selecting an agent while on analytics jumps back to the agents view.
-      if (window.location.pathname.startsWith("/analytics")) {
-        analyticsSearchRef.current = window.location.search
-        window.history.pushState(null, "", "/")
-      }
-      writeSelectedClawId(id)
-      setUnreadCount(id, 0)
-      loadMessages(id)
-      setDrawerOpen(false)
-    },
-    [loadMessages, setUnreadCount]
-  )
+  const handleSelectClaw = useCallback((id: string) => navigate(agentPath(id)), [navigate])
+
+  // Opening an agent marks it read and lazy-loads its history. Keyed on the
+  // route, not on the click, so deep links and the back button behave the same.
+  const openClawId = selectedClaw?.id
+  useEffect(() => {
+    if (!openClawId) return
+    setUnreadCount(openClawId, 0)
+    loadMessages(openClawId)
+  }, [openClawId, loadMessages, setUnreadCount])
 
   // When in board view (no claw selected), all cards are visible — clear unread
   // for any claw that has messages showing on screen. Analytics shares this
   // shell with selectedClawId === null but shows no cards, so it must not
   // silently mark replies as read.
   useEffect(() => {
-    if (view !== "agents" || selectedClawId) return
+    if (view !== "factory" || selectedClawId) return
     const withUnread = claws.filter((c) => c.unreadCount > 0)
     if (withUnread.length === 0) return
     for (const c of withUnread) {
@@ -378,18 +374,18 @@ export function HomeShell() {
   const handleKill = useCallback(() => {
     if (!selectedClawId) return
     killClaw(selectedClawId)
-    writeSelectedClawId(null)
-  }, [selectedClawId, killClaw])
+    navigate("/")
+  }, [selectedClawId, killClaw, navigate])
 
   const handleKillClaw = useCallback(
     (clawId: string) => {
       killClaw(clawId)
-      if (selectedClawId === clawId) {
-        writeSelectedClawId(null)
-      }
+      if (selectedClawId === clawId) navigate("/")
     },
-    [selectedClawId, killClaw]
+    [selectedClawId, killClaw, navigate]
   )
+
+  const createAgent = useCreateAgent(claws.length, setSelectedWorkflow)
 
   // Show loading state until we know if configured
   if (configuredState === null) {
@@ -401,8 +397,14 @@ export function HomeShell() {
     return <SetupScreen onConnected={markConfigured} />
   }
 
-  const sidebar = (
-    <Sidebar
+  const sidebar = view === "reports" ? (
+    <div className="flex flex-col gap-2 px-2 py-2.5">
+      <SidebarSection label="Analytics">
+        <SidebarNavItem active onClick={() => {}}>Dashboard</SidebarNavItem>
+      </SidebarSection>
+    </div>
+  ) : (
+    <FactorySidebar
       claws={filteredClaws}
       pinnedClaws={filteredPinnedClaws}
       allClawIds={allClawIds}
@@ -413,94 +415,82 @@ export function HomeShell() {
       searchQuery={searchQuery}
       onSearchChange={setSearchQuery}
       allTags={allTags}
+      loading={loading}
       activeTagFilters={activeTagFilters}
       onAddTagFilter={handleAddTagFilter}
       onRemoveTagFilter={handleRemoveTagFilter}
       onClearTagFilters={handleClearTagFilters}
-      isCollapsed={!isMobile && sidebarCollapsed}
-      onToggleCollapse={handleToggleSidebarCollapse}
       onReorderClaws={reorderClaws}
       activityLines={sidebarActivity}
       subagentLines={sidebarSubagents}
-      isAdmin={isAdmin}
-      onSelectWorkflow={setSelectedWorkflow}
-      view={view}
-      onToggleView={handleToggleView}
-      variant={isMobile ? "drawer" : "inline"}
+      boardActive={!selectedClaw}
+      onSelectBoard={handleSelectBoard}
     />
   )
 
-  // The tab bar shows on the board and analytics; the agent detail view is
-  // full-screen (back chevron returns to the board).
-  const showTabBar = isMobile && (view === "analytics" || !selectedClaw)
-
   return (
-    <div className="flex h-screen-safe bg-background">
-      {isMobile ? (
-        <Sheet open={drawerOpen} onOpenChange={setDrawerOpen}>
-          <SheetContent side="left" className="w-[85vw] max-w-[320px] gap-0 p-0">
-            <SheetTitle className="sr-only">Agents</SheetTitle>
-            {sidebar}
-          </SheetContent>
-        </Sheet>
-      ) : (
-        sidebar
-      )}
-      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
-        {view === "analytics" ? (
-          // Everyone reads analytics; only admins see the cost widgets, so the
-          // view waits for the admin check instead of rendering a page whose
-          // cost sections would pop in (or wrongly stay hidden) afterwards.
-          adminChecked ? (
-            <Suspense fallback={null}>
-              <AnalyticsCommandCenter canViewCosts={isAdmin} />
-            </Suspense>
-          ) : adminCheckFailed ? (
-            <div className="flex min-h-64 items-center justify-center p-6">
-              <div className="max-w-sm rounded-lg border bg-card p-5 text-center">
-                <p className="font-medium">Unable to check your access level.</p>
-                <p className="mt-1 text-sm text-muted-foreground">Check your connection and try again.</p>
-                <button type="button" className="mt-4 rounded-md bg-primary px-3 py-2 text-sm text-primary-foreground" onClick={() => void loadAdminStatus()}>Retry</button>
+    <AppShell
+      location={view}
+      title={view === "reports" ? "Reports" : "Factory"}
+      sidebar={sidebar}
+      isAdmin={isAdmin}
+      onSelectModule={handleSelectModule}
+      drawerOpen={drawerOpen}
+      onDrawerOpenChange={setDrawerOpen}
+      // The agent page is full-screen on phones (back chevron returns to the board).
+      showTabBar={view === "reports" || !selectedClaw}
+    >
+      {view === "reports" ? (
+        <>
+          <PageHeader module="Reports" page="Dashboard" />
+          <div className="min-h-0 flex-1">
+            {/* Everyone reads analytics; only admins see the cost widgets, so the
+                view waits for the admin check instead of rendering a page whose
+                cost sections would pop in (or wrongly stay hidden) afterwards. */}
+            {adminChecked ? (
+              <Suspense fallback={null}>
+                <AnalyticsCommandCenter canViewCosts={isAdmin} />
+              </Suspense>
+            ) : adminCheckFailed ? (
+              <div className="flex min-h-64 items-center justify-center p-6">
+                <div className="max-w-sm rounded-lg border bg-card p-5 text-center">
+                  <p className="font-medium">Unable to check your access level.</p>
+                  <p className="mt-1 text-sm text-muted-foreground">Check your connection and try again.</p>
+                  <button type="button" className="mt-4 rounded-md bg-primary px-3 py-2 text-sm text-primary-foreground" onClick={() => void loadAdminStatus()}>Retry</button>
+                </div>
               </div>
-            </div>
-          ) : null
-        ) : (
-          <ConversationView
-            claw={selectedClaw}
-            allClaws={claws}
-            downtimeDependencies={downtimeDependencies}
-            limitedDependencies={limitedDependencies}
-            messages={selectedClaw ? messages[selectedClaw.id] || [] : []}
-            allMessages={messages}
-            streamingBuffers={streamingBuffers}
-            onSendMessage={handleSendMessage}
-            onSendMessageToClaw={handleSendMessageToClaw}
-            onKill={handleKill}
-            onKillClaw={handleKillClaw}
-            onSelectClaw={handleSelectClaw}
-            onDeselectClaw={() => writeSelectedClawId(null)}
-            onReorderClaws={reorderClaws}
-            loading={loading}
-            hubError={hubError}
-            currentUserLogin={currentUserLogin}
-            currentUserResolved={currentUserResolved}
-            onOpenMenu={isMobile ? () => setDrawerOpen(true) : undefined}
-          />
-        )}
-        {showTabBar && (
-          <MobileTabBar
-            view={view}
-            isAdmin={isAdmin}
-            onSelectAgents={() => { if (view === "analytics") handleToggleView() }}
-            onSelectAnalytics={() => { if (view === "agents") handleToggleView() }}
-          />
-        )}
-      </div>
+            ) : null}
+          </div>
+        </>
+      ) : (
+        <ConversationView
+          claw={selectedClaw}
+          allClaws={claws}
+          downtimeDependencies={downtimeDependencies}
+          limitedDependencies={limitedDependencies}
+          messages={selectedClaw ? messages[selectedClaw.id] || [] : []}
+          allMessages={messages}
+          streamingBuffers={streamingBuffers}
+          onSendMessage={handleSendMessage}
+          onSendMessageToClaw={handleSendMessageToClaw}
+          onKill={handleKill}
+          onKillClaw={handleKillClaw}
+          onSelectClaw={handleSelectClaw}
+          onDeselectClaw={handleSelectBoard}
+          onReorderClaws={reorderClaws}
+          loading={loading}
+          hubError={hubError}
+          currentUserLogin={currentUserLogin}
+          currentUserResolved={currentUserResolved}
+          createAgent={createAgent}
+        />
+      )}
+      {createAgent.picker}
       <ManualTriggerModal
         open={!!selectedWorkflow}
         onOpenChange={(open) => { if (!open) setSelectedWorkflow(null) }}
         workflow={selectedWorkflow}
       />
-    </div>
+    </AppShell>
   )
 }

@@ -1,6 +1,8 @@
 "use client"
 
+import { useRef, useState } from "react"
 import { CircleSlash } from "lucide-react"
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ClawLimitedProvider } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -139,6 +141,8 @@ interface LLMProviderLimitChipProps {
   className?: string
   /** Shortens the date, as LLMLimitChip does, for the ~170px sidebar row. */
   compact?: boolean
+  /** Wraps the label instead of truncating it, for a surface that can grow tall. */
+  wrap?: boolean
 }
 
 /**
@@ -146,7 +150,7 @@ interface LLMProviderLimitChipProps {
  * says that one of the agent's other providers is out of allowance, so an
  * operator is not surprised when a stage that would use it cannot.
  */
-export function LLMProviderLimitChip({ limit, className, compact = false }: LLMProviderLimitChipProps) {
+export function LLMProviderLimitChip({ limit, className, compact = false, wrap = false }: LLMProviderLimitChipProps) {
   const name = providerLabels.get(limit.provider) ?? limit.provider
   const until = limit.retry_at ? ` until ${compact ? shortDeadline(limit.retry_at) : formatLLMLimitDeadline(limit.retry_at)}` : ""
   const label = `${name} out of allowance${until} · not in use`
@@ -158,12 +162,13 @@ export function LLMProviderLimitChip({ limit, className, compact = false }: LLMP
         <span
           aria-label={`${name} out of allowance${until}; this agent is not using it, so this limit does not pause it`}
           className={cn(
-            "inline-flex h-6 max-w-full items-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-muted/50 px-2 text-[11px] font-medium text-muted-foreground",
+            "inline-flex max-w-full items-center gap-1.5 rounded-md border border-border bg-muted/50 px-2 text-[11px] font-medium text-muted-foreground",
+            wrap ? "min-h-6 py-1 leading-4" : "h-6 whitespace-nowrap",
             className
           )}
         >
           <CircleSlash className="size-3 shrink-0" />
-          <span className="truncate">{label}</span>
+          <span className={wrap ? undefined : "truncate"}>{label}</span>
         </span>
       </TooltipTrigger>
       <TooltipContent side="bottom" className="max-w-72 text-left">
@@ -175,5 +180,54 @@ export function LLMProviderLimitChip({ limit, className, compact = false }: LLMP
         it.
       </TooltipContent>
     </Tooltip>
+  )
+}
+
+/**
+ * One line for a narrow surface (the sidebar row): the chip that matters most,
+ * then a "+N" counter that shows the remaining chips, in full, on hover. The
+ * pausing limit goes first, since it is the one that explains a quiet agent.
+ */
+export function LLMLimitChipRow({ limitedUntil, limits, className }: {
+  limitedUntil?: string
+  /** The non-pausing limits, as nonPausingLLMLimits returns them. */
+  limits: ClawLimitedProvider[]
+  className?: string
+}) {
+  const hidden = limitedUntil ? limits : limits.slice(1)
+  // Hover cards ignore touch, so a tap toggles the card itself. The tap must
+  // not reach the row underneath, which would open the agent instead.
+  const [open, setOpen] = useState(false)
+  const touched = useRef(false)
+  if (!limitedUntil && limits.length === 0) return null
+
+  return (
+    <div className={cn("flex min-w-0 items-center gap-1", className)}>
+      {limitedUntil
+        ? <LLMLimitChip limitedUntil={limitedUntil} compact className="min-w-0" />
+        : <LLMProviderLimitChip limit={limits[0]} compact className="min-w-0" />}
+      {hidden.length > 0 && (
+        <HoverCard open={open} onOpenChange={setOpen} openDelay={100} closeDelay={100}>
+          <HoverCardTrigger asChild>
+            <span
+              onPointerDown={(event) => { touched.current = event.pointerType !== "mouse" }}
+              onClick={(event) => {
+                event.stopPropagation()
+                setOpen((current) => (touched.current ? !current : true))
+              }}
+              aria-label={`${hidden.length} more provider ${hidden.length === 1 ? "limit" : "limits"}`}
+              className="inline-flex h-6 shrink-0 items-center rounded-md border border-border bg-muted/50 px-1.5 font-mono text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              +{hidden.length}
+            </span>
+          </HoverCardTrigger>
+          <HoverCardContent side="bottom" align="start" collisionPadding={8} className="flex w-auto max-w-[min(calc(100vw-1rem),28rem)] flex-col items-start gap-1.5 p-2">
+            {hidden.map((limit) => (
+              <LLMProviderLimitChip key={limit.provider} limit={limit} wrap />
+            ))}
+          </HoverCardContent>
+        </HoverCard>
+      )}
+    </div>
   )
 }

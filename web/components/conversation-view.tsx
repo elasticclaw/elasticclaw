@@ -1,7 +1,9 @@
 "use client"
 
-import { useState, useRef, useEffect, useCallback, useMemo, memo } from "react"
-import { Send, Terminal, TerminalSquare, ChevronLeft, ChevronRight, ChevronDown, Loader2, LayoutGrid, Info, Trash2, AlertCircle, Wrench, GripVertical, Settings2, Paperclip, File as FileIcon, X, Menu, MoreVertical, LogOut, ClipboardCopy, CheckCircle2, GitPullRequest, Bot } from "lucide-react"
+import { useState, useRef, useEffect, useCallback, useMemo, useDeferredValue, memo } from "react"
+import { Send, Terminal, TerminalSquare, ChevronLeft, ChevronDown, Loader2, ArrowLeft, ArrowRight, Info, Trash2, AlertCircle, Wrench, GripVertical, Settings2, Paperclip, File as FileIcon, X, MoreVertical, LogOut, ClipboardCopy, CheckCircle2, GitPullRequest, Bot } from "lucide-react"
+import { CtaButton, PageHeader } from "@/components/app-shell"
+import type { CreateAgent } from "@/components/create-agent"
 import {
   compactActivityRuns,
   demoteStaleRunning,
@@ -63,7 +65,7 @@ import {
 import { useIsMobile } from "@/hooks/use-mobile"
 import { signOut } from "@/lib/sign-out"
 import { copyTextToClipboard, formatChatTranscript } from "@/lib/transcript"
-import { cn } from "@/lib/utils"
+import { cn, formatClock } from "@/lib/utils"
 import type { Claw, DependencyStatus, Message, ClawStatus } from "@/lib/types"
 import { getTerminalWsUrl, fetchClawPRs, patchClaw, type ClawPR } from "@/lib/api"
 import { buildAttachmentsFooter, splitAttachmentsFooter, formatBytes, type ParsedAttachment } from "@/lib/attachments"
@@ -109,13 +111,14 @@ interface ConversationViewProps {
   currentUserLogin?: string | null
   currentUserResolved: boolean
   /** Mobile only: opens the sidebar drawer from the board header hamburger. */
-  onOpenMenu?: () => void
+  createAgent: CreateAgent
 }
 
 const FOLLOW_LATEST_THRESHOLD_PX = 24
 /** Last N durable conversation turns on board cards (activities do not count). */
 const BOARD_CARD_DURABLE_MESSAGE_WINDOW = 50
 const EMPTY_MESSAGES: Message[] = []
+const EAGER_BOARD_CARDS = 4
 const noopClawAction = (_clawId: string) => {}
 const noopClawMessageAction = (_clawId: string, _content: string) => {}
 const clawPRCache = new Map<string, ClawPR[]>()
@@ -231,7 +234,7 @@ function StreamingMessage({
         <div className="flex items-center gap-1 mb-0.5">
           <span className="font-medium text-foreground/70">{clawName}</span>
           <span className="text-muted-foreground" suppressHydrationWarning>
-            {formatTimestamp(startedAt)}
+            {formatClock(startedAt)}
           </span>
         </div>
         <MarkdownContent content={text} className="text-xs text-foreground" />
@@ -250,7 +253,7 @@ function StreamingMessage({
         <div className="flex items-center gap-2 mb-1">
           <span className="text-xs font-medium text-foreground">{clawName}</span>
           <span className="text-xs text-muted-foreground" suppressHydrationWarning>
-            {formatTimestamp(startedAt)}
+            {formatClock(startedAt)}
           </span>
         </div>
         <MarkdownContent content={text} className="text-sm text-foreground" />
@@ -595,7 +598,7 @@ function ClawCardBack({ claw, open }: { claw: Claw; open: boolean }) {
 
 const ClawBoardCard = memo(function ClawBoardCard({
   claw, 
-  messages,
+  messages: liveMessages,
   streamingBuffer,
   onClick,
   onSendMessage,
@@ -603,6 +606,7 @@ const ClawBoardCard = memo(function ClawBoardCard({
   dragHandleProps,
   currentUserLogin,
   currentUserResolved,
+  deferTranscript = false,
 }: { 
   claw: Claw
   messages: Message[]
@@ -613,7 +617,14 @@ const ClawBoardCard = memo(function ClawBoardCard({
   dragHandleProps?: React.HTMLAttributes<HTMLElement>
   currentUserLogin?: string | null
   currentUserResolved: boolean
+  /** Render the transcript at low priority; for cards that start off screen. */
+  deferTranscript?: boolean
 }) {
+  // A board mounts every card at once, and rendering all the transcripts in one
+  // blocking pass freezes the page, so the cards past the first screen render
+  // theirs at low priority.
+  const deferredMessages = useDeferredValue(liveMessages, EMPTY_MESSAGES)
+  const messages = deferTranscript ? deferredMessages : liveMessages
   const [input, setInput] = useState("")
   const cardTextareaRef = useRef<HTMLTextAreaElement>(null)
   const cardFileInputRef = useRef<HTMLInputElement>(null)
@@ -879,7 +890,7 @@ const ClawBoardCard = memo(function ClawBoardCard({
           >
             {/* Content wrapper — the ResizeObserver in usePinnedAutoScroll watches it. */}
             <div ref={cardContentRef} className="space-y-2">
-            {messages.length === 0 && !streamingBuffer ? (
+            {liveMessages.length === 0 && !streamingBuffer ? (
               <p className="text-xs text-muted-foreground text-center py-4">
                 No messages yet
               </p>
@@ -963,7 +974,7 @@ const ClawBoardCard = memo(function ClawBoardCard({
                       <span className="font-medium text-foreground/70" style={author.kind === "teammate" ? { color: author.color } : undefined}>{author.kind === "self" ? "You" : author.kind === "teammate" ? author.name : author.kind === "unknown" ? "Teammate" : claw.name}</span>
                       {(author.kind === "teammate" || author.kind === "unknown") && <span className="text-[9px] text-muted-foreground">teammate</span>}
                       <span className="text-muted-foreground" suppressHydrationWarning>
-                        {formatTimestamp(message.timestamp)}
+                        {formatClock(message.timestamp)}
                       </span>
                     </div>
                     {cardBody.trim() && (
@@ -1152,6 +1163,7 @@ const SortableClawBoardCard = memo(function SortableClawBoardCard({
   onKill,
   currentUserLogin,
   currentUserResolved,
+  deferTranscript,
 }: {
   claw: Claw
   messages: Message[]
@@ -1161,9 +1173,14 @@ const SortableClawBoardCard = memo(function SortableClawBoardCard({
   onKill: (clawId: string) => void
   currentUserLogin?: string | null
   currentUserResolved: boolean
+  deferTranscript?: boolean
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
     useSortable({ id: claw.id })
+
+  // useSortable re-renders on every change to the sortable list (filtering,
+  // dragging); a fresh object here would re-render the card's whole transcript.
+  const dragHandleProps = useMemo(() => ({ ...attributes, ...listeners }), [attributes, listeners])
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -1183,7 +1200,8 @@ const SortableClawBoardCard = memo(function SortableClawBoardCard({
         onKill={onKill}
         currentUserLogin={currentUserLogin}
         currentUserResolved={currentUserResolved}
-        dragHandleProps={{ ...attributes, ...listeners }}
+        dragHandleProps={dragHandleProps}
+        deferTranscript={deferTranscript}
       />
     </div>
   )
@@ -1211,10 +1229,6 @@ function BoardSection({
       {children}
     </section>
   )
-}
-
-function formatTimestamp(date: Date): string {
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
 }
 
 const MessageBubble = memo(function MessageBubble({
@@ -1328,7 +1342,7 @@ const MessageBubble = memo(function MessageBubble({
           <span className={cn("text-xs font-medium", author.kind === "self" ? "text-muted-foreground" : "text-foreground")} style={author.kind === "teammate" ? { color: author.color } : undefined}>{author.kind === "self" ? "You" : author.kind === "teammate" ? author.name : author.kind === "unknown" ? "Teammate" : clawName}</span>
           {(author.kind === "teammate" || author.kind === "unknown") && <span className="text-[10px] text-muted-foreground">teammate</span>}
           <span className="text-xs text-muted-foreground" suppressHydrationWarning>
-            {formatTimestamp(message.timestamp)}
+            {formatClock(message.timestamp)}
           </span>
         </div>
         {body.trim() && (
@@ -1668,12 +1682,21 @@ function ClawChatView({
           <div className="text-sm text-foreground font-medium">Drop files to attach</div>
         </div>
       )}
+      {/* Kill is the page's one main action; phones keep it in the ⋯ menu. */}
+      {!isMobile && (
+        <PageHeader
+          module="Factory"
+          page={<ClawTitle name={claw.name} githubIssueId={claw.githubIssueId} githubIssueUrl={claw.githubIssueUrl} />}
+          cta={<CtaButton variant="destructive" onClick={() => setConfirmKill(true)}>Kill</CtaButton>}
+        />
+      )}
       <header className="border-b border-border">
-        <div className="px-4 md:px-6 pt-2">
-          <ContextProgressBar usage={claw.contextUsage} size="lg" />
-        </div>
         {isMobile ? (
           /* Full-screen detail: back chevron, truncated name, actions in ⋯ */
+          <>
+          <div className="px-4 pt-2">
+            <ContextProgressBar usage={claw.contextUsage} size="lg" />
+          </div>
           <div className="flex items-center gap-1 px-2 py-1.5">
             <Button variant="ghost" size="icon" onClick={onDeselectClaw} title="Back to dashboard" className="size-11 shrink-0">
               <ChevronLeft className="size-5" />
@@ -1722,42 +1745,33 @@ function ClawChatView({
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
+          </>
         ) : (
-          <div className="flex items-center justify-between px-6 py-3">
-            <div className="flex min-w-0 items-center gap-4">
-              <Button variant="ghost" size="icon" onClick={onDeselectClaw} title="Back to dashboard" className="size-8">
-                <LayoutGrid className="size-4" />
+          <div className="flex flex-wrap items-center gap-2 px-6 py-3">
+            <Button variant="outline" size="sm" className="h-[30px] rounded-lg px-3 text-xs" onClick={onDeselectClaw}>Back to dashboard</Button>
+            <StatusBadge status={claw.status} paused={Boolean(claw.llm_limited_until)} />
+            <LLMLimitChip limitedUntil={claw.llm_limited_until} compact />
+            <span className="font-mono text-xs text-muted-foreground">{formatUptime(claw.uptime)}</span>
+            <span className="font-mono text-xs text-muted-foreground">ctx {claw.contextUsage}%</span>
+            <span className="flex-1" />
+            {/* Only offered when there is something to show — an agent that
+                never spawned a subagent looks exactly as it did before. */}
+            {subagents.length > 0 && (
+              <SubagentViewToggle view={subagentView} onChange={setSubagentView} />
+            )}
+            <CopyTranscriptButton
+              claw={claw}
+              messages={messages}
+              streamingText={streamingBuffer?.text}
+              size="sm"
+              className="h-[30px] rounded-lg px-3 text-xs"
+            />
+            {claw.ssh_host && (
+              <Button variant="outline" size="sm" className="h-[30px] rounded-lg px-3 text-xs" onClick={() => setTerminalOpen(true)}>
+                <TerminalSquare className="size-3.5 mr-1.5" />
+                Terminal
               </Button>
-              <ClawTitle
-                name={claw.name}
-                githubIssueId={claw.githubIssueId}
-                githubIssueUrl={claw.githubIssueUrl}
-                className="flex-1 font-mono text-xl font-semibold text-foreground"
-              />
-              <StatusBadge status={claw.status} paused={Boolean(claw.llm_limited_until)} />
-              <LLMLimitChip limitedUntil={claw.llm_limited_until} compact />
-              <span className="text-sm text-muted-foreground font-mono">{formatUptime(claw.uptime)}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              {/* Only offered when there is something to show — an agent that
-                  never spawned a subagent looks exactly as it did before. */}
-              {subagents.length > 0 && (
-                <SubagentViewToggle view={subagentView} onChange={setSubagentView} />
-              )}
-              <CopyTranscriptButton
-                claw={claw}
-                messages={messages}
-                streamingText={streamingBuffer?.text}
-                size="sm"
-              />
-              {claw.ssh_host && (
-                <Button variant="outline" size="sm" onClick={() => setTerminalOpen(true)}>
-                  <TerminalSquare className="size-3.5 mr-1.5" />
-                  Terminal
-                </Button>
-              )}
-              <Button variant="destructive" size="sm" onClick={() => setConfirmKill(true)}>Kill</Button>
-            </div>
+            )}
           </div>
         )}
         <BootstrapProgress claw={claw} variant="full" />
@@ -1983,7 +1997,7 @@ export function ConversationView({
   onSelectClaw,
   onDeselectClaw,
   onReorderClaws,
-  onOpenMenu,
+  createAgent,
   currentUserLogin,
   currentUserResolved,
 }: ConversationViewProps) {
@@ -2016,6 +2030,11 @@ export function ConversationView({
       return { key, meta: AGENT_SECTION[key], items, ids }
     })
   }, [allClaws, boardSectionIds])
+  // The cards a board opens on; the rest start off screen.
+  const eagerCardIds = useMemo(
+    () => new Set(boardSections.flatMap((section) => section.ids).slice(0, EAGER_BOARD_CARDS)),
+    [boardSections]
+  )
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -2099,29 +2118,28 @@ export function ConversationView({
 
     return (
       <main className="flex-1 flex flex-col bg-background min-w-0 overflow-hidden">
-        {/* Header */}
-        {/* Kit BoardScreen header: one row — glyph, "Agents", the section
-            summary inline in mono, and the overflow menu on the right edge.
-            The old status legend is gone: the section bands carry that
-            vocabulary now. */}
-        <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 md:px-4 md:py-2.5">
-          {isMobile && onOpenMenu ? (
-            <Button variant="ghost" size="icon" className="size-11 shrink-0" onClick={onOpenMenu} title="Open agent list">
-              <Menu className="size-5" />
-            </Button>
-          ) : (
-            <LayoutGrid className="size-4 shrink-0 text-muted-foreground" />
+        <PageHeader
+          module="Factory"
+          page="Board"
+          cta={createAgent.available && (
+            <CtaButton onClick={createAgent.launch} disabled={createAgent.loading}>
+              {createAgent.loading && <Loader2 className="size-4 animate-spin" />}
+              Create Agent
+            </CtaButton>
           )}
-          <span className="shrink-0 text-sm font-medium">Agents</span>
-          <span className="min-w-0 truncate font-mono text-[10.5px] text-muted-foreground">{loading ? "Loading agents" : sectionSummary}</span>
-          <div className="ml-auto flex min-w-0 items-center gap-2">
-            <ApiLimitBanner dependencies={limitedDependencies} />
-            <DependencyDowntimeBanner dependencies={downtimeDependencies} />
-            {/* Sign out lives here on mobile — the tab bar has no room for it */}
+        />
+        {/* Board toolbar: the section summary in mono, dependency notices,
+            and the paging arrows (desktop) or the overflow menu (phones). */}
+        <div className="flex shrink-0 flex-wrap items-center gap-2 px-3 pt-3 md:px-6 md:pt-6">
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">{loading ? "Loading agents" : sectionSummary}</span>
+          <ApiLimitBanner dependencies={limitedDependencies} />
+          <DependencyDowntimeBanner dependencies={downtimeDependencies} />
+          {isMobile ? (
+            /* Sign out lives here on mobile — the tab bar has no room for it */
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size={isMobile ? "icon" : "icon-sm"} className={isMobile ? "size-11 shrink-0" : "shrink-0"} title="More" aria-label="More">
-                  <MoreVertical className={isMobile ? "size-5" : "size-4"} />
+                <Button variant="ghost" size="icon" className="size-11 shrink-0" title="More" aria-label="More">
+                  <MoreVertical className="size-5" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
@@ -2131,8 +2149,17 @@ export function ConversationView({
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-          </div>
-        </header>
+          ) : (
+            <>
+              <Button variant="outline" className="size-[30px] rounded-lg p-0" aria-label="Scroll left" onClick={() => scrollBoard("left")}>
+                <ArrowLeft className="size-3.5" />
+              </Button>
+              <Button variant="outline" className="size-[30px] rounded-lg p-0" aria-label="Scroll right" onClick={() => scrollBoard("right")}>
+                <ArrowRight className="size-3.5" />
+              </Button>
+            </>
+          )}
+        </div>
 
         {/* Board view */}
         <div className="flex-1 relative min-h-0">
@@ -2159,19 +2186,9 @@ export function ConversationView({
             /* Single-column vertical list: full-width cards, no reordering,
                no scroll arrows — one-finger vertical scrolling only. */
             <div className="h-full overflow-y-auto overflow-x-hidden p-3 space-y-5">
-              {boardSections.filter((section) => section.items.length).map((section) => <BoardSection key={section.key} section={section} isMobile><div className="flex flex-col gap-3">{section.items.map((c) => <ClawBoardCard key={c.id} claw={c} messages={allMessages[c.id] ?? EMPTY_MESSAGES} streamingBuffer={streamingBuffers[c.id]} onClick={handleCardClick} onSendMessage={handleCardSendMessage} onKill={handleCardKill} currentUserLogin={currentUserLogin} currentUserResolved={currentUserResolved} />)}</div></BoardSection>)}
+              {boardSections.filter((section) => section.items.length).map((section) => <BoardSection key={section.key} section={section} isMobile><div className="flex flex-col gap-3">{section.items.map((c) => <ClawBoardCard key={c.id} claw={c} messages={allMessages[c.id] ?? EMPTY_MESSAGES} streamingBuffer={streamingBuffers[c.id]} onClick={handleCardClick} onSendMessage={handleCardSendMessage} onKill={handleCardKill} currentUserLogin={currentUserLogin} currentUserResolved={currentUserResolved} deferTranscript={!eagerCardIds.has(c.id)} />)}</div></BoardSection>)}
             </div>
           ) : (
-          <>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="absolute left-2 top-1/2 -translate-y-1/2 z-10 bg-background/80 backdrop-blur-sm border border-border shadow-sm"
-            onClick={() => scrollBoard("left")}
-          >
-            <ChevronLeft className="size-4" />
-          </Button>
-
           <DndContext
             sensors={sensors}
             collisionDetection={collisionDetectionForClaws}
@@ -2180,10 +2197,10 @@ export function ConversationView({
           >
               <div
                 ref={boardRef}
-                className="flex gap-6 h-full overflow-x-auto overflow-y-hidden p-3 items-stretch"
+                className="flex gap-4 h-full overflow-x-auto overflow-y-hidden px-6 pt-3 pb-6 items-stretch"
                 style={{ scrollbarWidth: "none", msOverflowStyle: "none" }}
               >
-                {boardSections.filter((section) => section.items.length).map((section) => <BoardSection key={section.key} section={section} className="h-full shrink-0"><SortableContext items={section.ids} strategy={horizontalListSortingStrategy}><div className="flex flex-1 min-h-0 gap-3">{section.items.map((c) => <SortableClawBoardCard key={c.id} claw={c} messages={allMessages[c.id] ?? EMPTY_MESSAGES} streamingBuffer={streamingBuffers[c.id]} onClick={handleCardClick} onSendMessage={handleCardSendMessage} onKill={handleCardKill} currentUserLogin={currentUserLogin} currentUserResolved={currentUserResolved} />)}</div></SortableContext></BoardSection>)}
+                {boardSections.filter((section) => section.items.length).map((section) => <BoardSection key={section.key} section={section} className="h-full shrink-0"><SortableContext items={section.ids} strategy={horizontalListSortingStrategy}><div className="flex flex-1 min-h-0 gap-3">{section.items.map((c) => <SortableClawBoardCard key={c.id} claw={c} messages={allMessages[c.id] ?? EMPTY_MESSAGES} streamingBuffer={streamingBuffers[c.id]} onClick={handleCardClick} onSendMessage={handleCardSendMessage} onKill={handleCardKill} currentUserLogin={currentUserLogin} currentUserResolved={currentUserResolved} deferTranscript={!eagerCardIds.has(c.id)} />)}</div></SortableContext></BoardSection>)}
               </div>
 
             {/* Ghost card following cursor during drag */}
@@ -2204,16 +2221,6 @@ export function ConversationView({
               ) : null}
             </DragOverlay>
           </DndContext>
-
-          <Button
-            variant="ghost"
-            size="icon"
-            className="absolute right-2 top-1/2 -translate-y-1/2 z-10 bg-background/80 backdrop-blur-sm border border-border shadow-sm"
-            onClick={() => scrollBoard("right")}
-          >
-            <ChevronRight className="size-4" />
-          </Button>
-          </>
           )}
         </div>
       </main>

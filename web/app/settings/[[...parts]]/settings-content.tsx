@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { cn } from "@/lib/utils"
+import { AppShell, CtaButton, HeaderCta, PageHeader, SidebarSection, sidebarItemClass } from "@/components/app-shell"
 import Link from "next/link"
 import { VALID_SECTIONS, type Section } from "./sections"
 import { fetchWorkspaces, updateWorkflowControls, type RepositoryAccess, type Workspace, type Workflow } from "@/lib/api"
@@ -293,6 +294,15 @@ async function fetchModelAuthLogin(id: string): Promise<ModelAuthLoginJob> {
 // Sentinel value used in static-export paths to represent "select first workspace"
 const WORKSPACE_PLACEHOLDER = "_workspace"
 
+// Settings sections share one shell, so moving between them goes through the
+// history API, which keeps it mounted (Next still syncs usePathname). A router
+// navigation remounts the page, and for workspace paths, which the static
+// export cannot prerender, it reloads the whole document.
+function navigateSettings(path: string, mode: "push" | "replace" = "push") {
+  if (mode === "replace") window.history.replaceState(null, "", path)
+  else window.history.pushState(null, "", path)
+}
+
 export default function SettingsSectionPage() {
   const params = useParams()
   const pathname = usePathname()
@@ -320,13 +330,13 @@ export default function SettingsSectionPage() {
   //   - Placeholder without workspace loaded yet → handled by workspace selection effect
   useEffect(() => {
     if (parts.length > 2) {
-      router.replace("/settings/workspaces")
+      navigateSettings("/settings/workspaces", "replace")
       return
     }
     if (!isValidSection(rawSection)) {
-      router.replace("/settings/workspaces")
+      navigateSettings("/settings/workspaces", "replace")
     }
-  }, [parts.length, rawSection, router])
+  }, [parts.length, rawSection])
 
   const [settings, setSettings] = useState<SettingsData | null>(null)
   const [saving, setSaving] = useState(false)
@@ -344,7 +354,7 @@ export default function SettingsSectionPage() {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([])
   const [selectedWorkspace, setSelectedWorkspace] = useState("")
   const selectedWorkspaceLabel = selectedWorkspace || "No workspaces"
-  const selectedWorkspaceInitial = selectedWorkspace ? selectedWorkspace.trim()[0].toUpperCase() : "-"
+  const [drawerOpen, setDrawerOpen] = useState(false)
 
   // Rejects on failure: the re-fetch that follows a save is part of the save,
   // not bookkeeping after it (see runSave), so its caller has to see the error.
@@ -390,9 +400,9 @@ export default function SettingsSectionPage() {
     const target = section === "workspaces" ? workspaceBase : `${workspaceBase}/${section}`
     const needsRedirect = (!routeWorkspace && selectedWorkspace) || routeHasOverviewSlug || firstPartIsPlaceholder
     if (needsRedirect) {
-      router.replace(target)
+      navigateSettings(target, "replace")
     }
-  }, [firstPartIsPlaceholder, routeHasOverviewSlug, routeWorkspace, router, section, selectedWorkspace, workspaces])
+  }, [firstPartIsPlaceholder, routeHasOverviewSlug, routeWorkspace, section, selectedWorkspace, workspaces])
 
   // runSave patches the settings and re-fetches them, returning null on success
   // or the message to show. The re-fetch is not optional bookkeeping: every
@@ -467,38 +477,39 @@ export default function SettingsSectionPage() {
     }
   }
 
-  const navGroups: { label: string; items: { id: Section; label: string; icon: React.ElementType }[] }[] = [
+  const navGroups: { label: string; items: { id: Section; label: string }[] }[] = [
     {
       label: "Workspace",
       items: [
-        { id: "workspaces", label: "Overview", icon: LayoutTemplate },
-        { id: "workflows", label: "Workflows", icon: GitBranch },
-        { id: "github", label: "GitHub Apps", icon: Github },
-        { id: "issue-trackers", label: "Issue Trackers", icon: Zap },
-        { id: "secrets", label: "Secrets", icon: Lock },
-        { id: "mcp-servers", label: "MCP Servers", icon: Zap },
+        { id: "workspaces", label: "Overview" },
+        { id: "workflows", label: "Workflows" },
+        { id: "github", label: "GitHub Apps" },
+        { id: "issue-trackers", label: "Issue Trackers" },
+        { id: "secrets", label: "Secrets" },
+        { id: "mcp-servers", label: "MCP Servers" },
       ],
     },
     {
       label: "System",
       items: [
-        { id: "runtimes", label: "Sandboxes", icon: Cpu },
-        { id: "models", label: "Models", icon: Key },
-        { id: "authentication", label: "Authentication", icon: Shield },
-        { id: "api-tokens", label: "API Tokens", icon: KeyRound },
-        { id: "notifier", label: "Notifier", icon: Bell },
-        { id: "beta-features", label: "Beta features", icon: FlaskConical },
-        { id: "ai-config", label: "Configure with AI", icon: Sparkles },
+        { id: "runtimes", label: "Sandboxes" },
+        { id: "models", label: "Models" },
+        { id: "authentication", label: "Authentication" },
+        { id: "api-tokens", label: "API Tokens" },
+        { id: "notifier", label: "Notifier" },
+        { id: "beta-features", label: "Beta features" },
+        { id: "ai-config", label: "Configure with AI" },
       ],
     },
     {
       label: "Diagnostics",
       items: [
-        { id: "doctor", label: "Doctor", icon: Stethoscope },
-        { id: "troubleshoot", label: "Troubleshoot", icon: Wrench },
+        { id: "doctor", label: "Doctor" },
+        { id: "troubleshoot", label: "Troubleshoot" },
       ],
     },
   ]
+  const pageLabel = navGroups.flatMap((group) => group.items).find((item) => item.id === section)?.label ?? "Overview"
   const settingsHref = (id: Section) => {
     if (WORKSPACE_SECTIONS.has(id) && selectedWorkspace) {
       const workspaceBase = `/settings/${encodeURIComponent(selectedWorkspace)}`
@@ -506,84 +517,86 @@ export default function SettingsSectionPage() {
     }
     return `/settings/${id}`
   }
+  // Banners belong to the section that raised them.
+  const openSettingsPath = (path: string) => {
+    setError("")
+    setSuccess("")
+    setDrawerOpen(false)
+    navigateSettings(path)
+  }
   const selectWorkspace = (workspace: string) => {
     setSelectedWorkspace(workspace)
     const targetSection = WORKSPACE_SECTIONS.has(section) ? section : "workspaces"
     const workspaceBase = `/settings/${encodeURIComponent(workspace)}`
-    router.push(targetSection === "workspaces" ? workspaceBase : `${workspaceBase}/${targetSection}`)
+    openSettingsPath(targetSection === "workspaces" ? workspaceBase : `${workspaceBase}/${targetSection}`)
   }
 
-  return (
-    <div className="h-screen bg-background flex flex-col overflow-hidden">
-      {/* Header */}
-      <header className="border-b border-border px-6 py-4 flex items-center gap-4">
-        <Button variant="ghost" size="icon" onClick={() => window.location.href = "/"}>
-          <ChevronLeft className="size-4" />
-        </Button>
-        <h1 className="text-lg font-semibold">Configure</h1>
-        {version && <span className="ml-auto text-xs text-muted-foreground font-mono">{version}</span>}
-      </header>
-
-      <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* Left nav */}
-        <aside className="w-56 border-r border-border p-4 flex flex-col overflow-y-auto">
-          <div className="relative mb-1">
-            <div className="pointer-events-none absolute left-3 top-1/2 z-10 flex size-5 -translate-y-1/2 items-center justify-center rounded bg-blue-600 text-[11px] font-semibold text-white shadow-sm">
-              {selectedWorkspaceInitial}
-            </div>
-            <select
-              aria-label="Workspace"
-              value={selectedWorkspace}
-              onChange={(event) => selectWorkspace(event.target.value)}
-              disabled={workspaces.length === 0}
-              className="h-10 w-full appearance-none rounded-lg border border-transparent bg-transparent pl-10 pr-10 text-sm font-semibold outline-none transition-colors hover:bg-secondary focus:bg-secondary"
-            >
-              {workspaces.length === 0 ? (
-                <option value="">{selectedWorkspaceLabel}</option>
-              ) : (
-                workspaces.map((workspace) => (
-                  <option key={workspace.name} value={workspace.name}>{workspace.name}</option>
-                ))
-              )}
-            </select>
-            <ChevronDown className="pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-          </div>
-          <div className="space-y-1 flex-1">
-            {navGroups.map((group, groupIdx) => (
-              <div key={group.label}>
-                {groupIdx > 0 && <div className="h-5" />}
-                {groupIdx > 0 && (
-                  <p className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground/70">
-                    {group.label}
-                  </p>
-                )}
-                {group.items.map(({ id, label, icon: Icon }) => (
-                  <Link
-                    key={id}
-                    href={settingsHref(id)}
-                    className={cn(
-                      "w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition-colors text-left",
-                      section === id
-                        ? "bg-primary/10 text-primary font-medium"
-                        : "text-muted-foreground hover:bg-secondary hover:text-foreground"
-                    )}
-                  >
-                    <Icon className="size-4 flex-shrink-0" />
-                    {label}
-                  </Link>
-                ))}
-              </div>
-            ))}
-          </div>
-          {version && (
-            <p className="text-xs text-muted-foreground/50 px-3 pt-4 font-mono">
-              v{version}
-            </p>
+  const sidebar = (
+    <>
+      <div className="relative px-2.5 pt-2.5">
+        <select
+          aria-label="Workspace"
+          value={selectedWorkspace}
+          onChange={(event) => selectWorkspace(event.target.value)}
+          disabled={workspaces.length === 0}
+          className="h-8 w-full appearance-none rounded-lg border border-border bg-background pl-3 pr-8 text-[13px] outline-none transition-colors focus-visible:border-ring"
+        >
+          {workspaces.length === 0 ? (
+            <option value="">{selectedWorkspaceLabel}</option>
+          ) : (
+            workspaces.map((workspace) => (
+              <option key={workspace.name} value={workspace.name}>{workspace.name}</option>
+            ))
           )}
-        </aside>
+        </select>
+        <ChevronDown className="pointer-events-none absolute right-5 top-[calc(50%+5px)] size-4 -translate-y-1/2 text-muted-foreground" />
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 py-2.5">
+        {navGroups.map((group) => (
+          <SidebarSection key={group.label} label={group.label}>
+            {group.items.map(({ id, label }) => (
+              <Link
+                key={id}
+                href={settingsHref(id)}
+                aria-current={section === id ? "page" : undefined}
+                onClick={(event) => {
+                  // Modified clicks keep the browser's behaviour (new tab, download).
+                  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+                  event.preventDefault()
+                  openSettingsPath(settingsHref(id))
+                }}
+                className={sidebarItemClass(section === id)}
+              >
+                {label}
+              </Link>
+            ))}
+          </SidebarSection>
+        ))}
+      </div>
+      {version && (
+        <p className="shrink-0 px-4 py-3 font-mono text-xs text-muted-foreground/50">
+          v{version}
+        </p>
+      )}
+    </>
+  )
 
+  return (
+    <AppShell
+      location="settings"
+      title="Settings"
+      sidebar={sidebar}
+      // Settings is admin-only: reaching this page means the account menu
+      // and the tab bar may link back to it.
+      isAdmin
+      onSelectModule={(module) => router.push(module === "reports" ? "/analytics/" : "/")}
+      drawerOpen={drawerOpen}
+      onDrawerOpenChange={setDrawerOpen}
+    >
+      <PageHeader module="Settings" page={pageLabel} />
+      <div className="flex flex-1 min-h-0 overflow-hidden">
         {/* Content */}
-        <main className={(section === "ai-config" || section === "troubleshoot") ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "flex-1 overflow-y-auto p-8 max-w-4xl"}>
+        <main className={(section === "ai-config" || section === "troubleshoot") ? "flex-1 min-h-0 flex flex-col overflow-hidden" : "flex-1 overflow-y-auto p-4 md:p-6 max-w-4xl"}>
           {error && <p className="mb-4 text-sm text-red-500">{error}</p>}
           {success && <p className="mb-4 text-sm text-green-500">{success}</p>}
 
@@ -632,7 +645,7 @@ export default function SettingsSectionPage() {
           )}
         </main>
       </div>
-    </div>
+    </AppShell>
   )
 }
 
@@ -926,9 +939,7 @@ function RuntimesSection({ settings, onSave, saving }: { settings: SettingsData;
       )}
 
       {availableProviders.length > 0 && (
-        <Button onClick={openAdd} className="gap-2">
-          <span className="text-sm">+</span> Add Sandbox Provider
-        </Button>
+        <HeaderCta><CtaButton onClick={openAdd}>Add Sandbox Provider</CtaButton></HeaderCta>
       )}
 
       {/* SSH Keys — global, stays at bottom */}
@@ -1614,9 +1625,7 @@ function LLMSection({ settings, onSave, saving }: { settings: SettingsData; onSa
         </div>
       )}
 
-      <Button onClick={openAdd} className="gap-2">
-        <span className="text-sm">+</span> Add Model Key
-      </Button>
+      <HeaderCta><CtaButton onClick={openAdd}>Add Model Key</CtaButton></HeaderCta>
 
       {/* Modal */}
       <Dialog open={showModal} onOpenChange={open => { setShowModal(open); if (!open) resetForm() }}>
@@ -2076,9 +2085,7 @@ function GitHubSection({ settings, onSave, saving, workspace }: { settings: Sett
         </div>
       )}
 
-      <Button onClick={openModal} className="gap-2">
-        <Github className="size-4" /> Add GitHub App
-      </Button>
+      <HeaderCta><CtaButton onClick={openModal}>Add GitHub App</CtaButton></HeaderCta>
 
       {/* Modal */}
       <Dialog open={showModal} onOpenChange={open => { if (!open) closeModal(); else setShowModal(true) }}>
@@ -2521,6 +2528,11 @@ function AuthenticationSection({ settings, onSave, saving }: { settings: Setting
             {ghErr && <p className="text-xs text-red-500">{ghErr}</p>}
 
             <div className="flex gap-2">
+              <HeaderCta>
+                <CtaButton disabled={saving} onClick={handleGitHubSave}>
+                  {ghOAuth ? 'Save Changes' : 'Enable GitHub OAuth'}
+                </CtaButton>
+              </HeaderCta>
               <Button size="sm" disabled={saving} onClick={handleGitHubSave}>
                 {ghOAuth ? 'Save Changes' : 'Enable GitHub OAuth'}
               </Button>
@@ -2865,13 +2877,12 @@ function IntegrationsSection({ settings, onSave, saving, selectedWorkspace, hubP
         </div>
       )}
 
-      {/* Add dropdown */}
+      {/* Add dropdown, in the page header */}
+      <HeaderCta>
       <div className="relative" ref={addMenuRef}>
-        <Button size="sm" variant="outline" onClick={() => setShowAddMenu(!showAddMenu)} className="gap-1">
-          <span className="text-sm">+</span> Add issue tracker
-        </Button>
+        <CtaButton onClick={() => setShowAddMenu(!showAddMenu)}>Add issue tracker</CtaButton>
         {showAddMenu && (
-          <div className="absolute top-full left-0 mt-1 bg-background border border-border rounded-lg shadow-lg py-1 z-50 min-w-[180px]">
+          <div className="absolute top-full right-0 mt-1 bg-background border border-border rounded-lg shadow-lg py-1 z-50 min-w-[180px]">
             <button
               onClick={() => openAdd("linear")}
               className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-muted transition-colors text-left"
@@ -2903,6 +2914,7 @@ function IntegrationsSection({ settings, onSave, saving, selectedWorkspace, hubP
           </div>
         )}
       </div>
+      </HeaderCta>
 
       {/* Unified Modal */}
       <Dialog open={showModal} onOpenChange={open => { setShowModal(open); if (!open) resetModal() }}>
@@ -3417,6 +3429,7 @@ function SecretsSection({ settings, workspace }: { settings: SettingsData | null
   // prop would latch "Hub" on every direct load of /settings/secrets and write
   // hub.yaml secrets while the screen still said Workspace was available.
   const [scopeChoice, setScopeChoice] = useState<"workspace" | "hub" | null>(null)
+  const nameInputRef = useRef<HTMLInputElement>(null)
   const scoped = Boolean(workspace) && scopeChoice !== "hub"
 
   const hubUrl = getHubUrl()
@@ -3497,6 +3510,7 @@ function SecretsSection({ settings, workspace }: { settings: SettingsData | null
   return (
     <div className="space-y-6">
       <div>
+        <HeaderCta><CtaButton onClick={() => nameInputRef.current?.focus()}>Add Secret</CtaButton></HeaderCta>
         <h2 className="text-base font-semibold mb-1">Secrets</h2>
         <p className="text-sm text-muted-foreground mb-4">
           {scoped
@@ -3531,7 +3545,7 @@ function SecretsSection({ settings, workspace }: { settings: SettingsData | null
       <div className="border border-border rounded-lg p-5 space-y-4">
         <h3 className="text-sm font-medium">Add Secret</h3>
         <div className="flex gap-2">
-          <Input placeholder="Name (e.g. linear_webhook_secret)" value={newName} onChange={e => setNewName(e.target.value)} className="font-mono text-sm" />
+          <Input ref={nameInputRef} placeholder="Name (e.g. linear_webhook_secret)" value={newName} onChange={e => setNewName(e.target.value)} className="font-mono text-sm" />
           <Input placeholder="Value" type="password" value={newValue} onChange={e => setNewValue(e.target.value)} className="font-mono text-sm" />
           <Button onClick={handleAdd} disabled={saving || !newName.trim() || !newValue.trim()}>
             {saving ? "Saving…" : "Save"}
@@ -4218,13 +4232,11 @@ function AIConfigSection() {
           {/* Apply / Discard buttons */}
           {proposedYaml && (
             <div className="flex-none flex gap-2">
-              <Button
-                onClick={applyConfig}
-                disabled={applying || !allPlaceholdersFilled}
-                className="flex-1"
-              >
-                {applying ? "Applying\u2026" : "Apply"}
-              </Button>
+              <HeaderCta>
+                <CtaButton onClick={applyConfig} disabled={applying || !allPlaceholdersFilled}>
+                  {applying ? "Applying\u2026" : "Apply"}
+                </CtaButton>
+              </HeaderCta>
               <Button
                 variant="outline"
                 disabled={applying}
@@ -4414,9 +4426,7 @@ function MCPServersSection({ settings, onSave, saving }: { settings: SettingsDat
         </div>
       )}
 
-      <Button onClick={openAdd} className="gap-2">
-        <span className="text-sm">+</span> Add MCP Server
-      </Button>
+      <HeaderCta><CtaButton onClick={openAdd}>Add MCP Server</CtaButton></HeaderCta>
 
       {/* Modal */}
       <Dialog open={showModal} onOpenChange={open => { setShowModal(open); if (!open) resetForm() }}>
@@ -5998,9 +6008,7 @@ function NotifierSection({ settings, onSave, saving }: { settings: SettingsData;
         </div>
       )}
 
-      <Button onClick={openAdd} className="gap-2">
-        <span className="text-sm">+</span> Add Channel
-      </Button>
+      <HeaderCta><CtaButton onClick={openAdd}>Add Channel</CtaButton></HeaderCta>
 
       {/* Scheduled reports — time-driven digests, independent of the lifecycle
           alerts above: they are not routed by event type and the master switch
@@ -7632,9 +7640,7 @@ function TroubleshootSection() {
               </div>
             </div>
 
-            <Button onClick={submit} disabled={!canSubmit}>
-              Diagnose
-            </Button>
+            <HeaderCta><CtaButton onClick={submit} disabled={!canSubmit}>Diagnose</CtaButton></HeaderCta>
           </div>
         </div>
       ) : (

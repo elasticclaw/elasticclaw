@@ -1,7 +1,8 @@
 "use client"
 
 import { useEffect, useState, type FormEvent } from "react"
-import { Copy, KeyRound, Plus } from "lucide-react"
+import { Copy, KeyRound } from "lucide-react"
+import { CtaButton, HeaderCta } from "@/components/app-shell"
 import { ApiError, createApiToken, fetchApiTokens, revokeApiToken, type ApiTokenExpirationDays, type PersonalApiToken } from "@/lib/api"
 import { getHubUrl } from "@/lib/hub-url"
 import { Button } from "@/components/ui/button"
@@ -112,7 +113,7 @@ export function ApiTokensSettings({ hubPublicUrl = "" }: { hubPublicUrl?: string
           <h2 className="text-base font-semibold mb-1">API Tokens</h2>
           <p className="text-sm text-muted-foreground">Personal tokens for the Factory MCP server. Only you can see and manage your tokens; access ends if you stop being an admin.</p>
         </div>
-        {tokens !== null && <Button size="sm" onClick={() => { setCreateError(""); setCreateOpen(true) }}><Plus className="size-4" />Create token</Button>}
+        {tokens !== null && <HeaderCta><CtaButton onClick={() => { setCreateError(""); setCreateOpen(true) }}>Create token</CtaButton></HeaderCta>}
       </div>
 
       {githubRequired ? (

@@ -1578,6 +1578,13 @@ func (s *Server) serveWebUI(mux *http.ServeMux, staticFS fs.FS) {
 				return
 			}
 		}
+		if agentStaticPath(p) {
+			if f, err := staticFS.Open(agentStaticPlaceholder); err == nil {
+				f.Close()
+				serveFile(w, r, agentStaticPlaceholder)
+				return
+			}
+		}
 		if workspacePath, ok := settingsWorkspaceStaticPath(p); ok {
 			if f, err := staticFS.Open(workspacePath); err == nil {
 				f.Close()
@@ -1593,6 +1600,16 @@ func (s *Server) serveWebUI(mux *http.ServeMux, staticFS fs.FS) {
 	// and on the API endpoints (withAuth middleware).
 	// Static HTML/JS/CSS files don't contain secrets so no server-side gate needed.
 	mux.Handle("/", fileServer)
+}
+
+// agentStaticPlaceholder is the one page the static export emits for the
+// per-agent route. Agent ids only exist at runtime, so every /agents/{id}
+// request is served this file and the client reads the id from the URL.
+const agentStaticPlaceholder = "agents/_agent/index.html"
+
+func agentStaticPath(requestPath string) bool {
+	parts := strings.Split(strings.Trim(requestPath, "/"), "/")
+	return len(parts) == 2 && parts[0] == "agents" && parts[1] != ""
 }
 
 func settingsWorkspaceStaticPath(requestPath string) (string, bool) {
