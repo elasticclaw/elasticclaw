@@ -494,6 +494,41 @@ func TestServeWebUIMapsWorkspaceSettingsRoutesToStaticPlaceholder(t *testing.T) 
 	}
 }
 
+func TestServeWebUIMapsAgentRoutesToStaticPlaceholder(t *testing.T) {
+	s, _ := NewTestServerWithConfig(t, &types.HubConfig{}, "", "", "")
+	mux := http.NewServeMux()
+	s.serveWebUI(mux, fstest.MapFS{
+		"index.html":               &fstest.MapFile{Data: []byte("root")},
+		"agents/index.html":        &fstest.MapFile{Data: []byte("agents-root")},
+		"agents/_agent/index.html": &fstest.MapFile{Data: []byte("agent")},
+	})
+
+	tests := []struct {
+		path string
+		want string
+	}{
+		{path: "/agents/claw-123", want: "agent"},
+		{path: "/agents/claw-123/", want: "agent"},
+		{path: "/agents/_agent/", want: "agent"},
+		{path: "/agents/", want: "agents-root"},
+		{path: "/agents/claw-123/extra", want: "root"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, tt.path, nil)
+			mux.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rr.Code)
+			}
+			if got := rr.Body.String(); got != tt.want {
+				t.Fatalf("body = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestResolveDefaultModelForKey(t *testing.T) {
 	tests := []struct {
 		name          string
