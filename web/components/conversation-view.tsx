@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useRef, useEffect, useCallback, useMemo, memo } from "react"
+import { useState, useRef, useEffect, useCallback, useMemo, useDeferredValue, memo } from "react"
 import { Send, Terminal, TerminalSquare, ChevronLeft, ChevronDown, Loader2, ArrowLeft, ArrowRight, Info, Trash2, AlertCircle, Wrench, GripVertical, Settings2, Paperclip, File as FileIcon, X, MoreVertical, LogOut, ClipboardCopy, CheckCircle2, GitPullRequest, Bot } from "lucide-react"
 import { CtaButton, PageHeader } from "@/components/app-shell"
 import type { CreateAgent } from "@/components/create-agent"
@@ -65,7 +65,7 @@ import {
 import { useIsMobile } from "@/hooks/use-mobile"
 import { signOut } from "@/lib/sign-out"
 import { copyTextToClipboard, formatChatTranscript } from "@/lib/transcript"
-import { cn } from "@/lib/utils"
+import { cn, formatClock } from "@/lib/utils"
 import type { Claw, DependencyStatus, Message, ClawStatus } from "@/lib/types"
 import { getTerminalWsUrl, fetchClawPRs, patchClaw, type ClawPR } from "@/lib/api"
 import { buildAttachmentsFooter, splitAttachmentsFooter, formatBytes, type ParsedAttachment } from "@/lib/attachments"
@@ -233,7 +233,7 @@ function StreamingMessage({
         <div className="flex items-center gap-1 mb-0.5">
           <span className="font-medium text-foreground/70">{clawName}</span>
           <span className="text-muted-foreground" suppressHydrationWarning>
-            {formatTimestamp(startedAt)}
+            {formatClock(startedAt)}
           </span>
         </div>
         <MarkdownContent content={text} className="text-xs text-foreground" />
@@ -252,7 +252,7 @@ function StreamingMessage({
         <div className="flex items-center gap-2 mb-1">
           <span className="text-xs font-medium text-foreground">{clawName}</span>
           <span className="text-xs text-muted-foreground" suppressHydrationWarning>
-            {formatTimestamp(startedAt)}
+            {formatClock(startedAt)}
           </span>
         </div>
         <MarkdownContent content={text} className="text-sm text-foreground" />
@@ -597,7 +597,7 @@ function ClawCardBack({ claw, open }: { claw: Claw; open: boolean }) {
 
 const ClawBoardCard = memo(function ClawBoardCard({
   claw, 
-  messages,
+  messages: liveMessages,
   streamingBuffer,
   onClick,
   onSendMessage,
@@ -616,6 +616,9 @@ const ClawBoardCard = memo(function ClawBoardCard({
   currentUserLogin?: string | null
   currentUserResolved: boolean
 }) {
+  // Transcripts render at low priority: a board mounts every card at once, and
+  // rendering them all in one blocking pass freezes the page.
+  const messages = useDeferredValue(liveMessages, EMPTY_MESSAGES)
   const [input, setInput] = useState("")
   const cardTextareaRef = useRef<HTMLTextAreaElement>(null)
   const cardFileInputRef = useRef<HTMLInputElement>(null)
@@ -873,7 +876,7 @@ const ClawBoardCard = memo(function ClawBoardCard({
           >
             {/* Content wrapper — the ResizeObserver in usePinnedAutoScroll watches it. */}
             <div ref={cardContentRef} className="space-y-2">
-            {messages.length === 0 && !streamingBuffer ? (
+            {liveMessages.length === 0 && !streamingBuffer ? (
               <p className="text-xs text-muted-foreground text-center py-4">
                 No messages yet
               </p>
@@ -957,7 +960,7 @@ const ClawBoardCard = memo(function ClawBoardCard({
                       <span className="font-medium text-foreground/70" style={author.kind === "teammate" ? { color: author.color } : undefined}>{author.kind === "self" ? "You" : author.kind === "teammate" ? author.name : author.kind === "unknown" ? "Teammate" : claw.name}</span>
                       {(author.kind === "teammate" || author.kind === "unknown") && <span className="text-[9px] text-muted-foreground">teammate</span>}
                       <span className="text-muted-foreground" suppressHydrationWarning>
-                        {formatTimestamp(message.timestamp)}
+                        {formatClock(message.timestamp)}
                       </span>
                     </div>
                     {cardBody.trim() && (
@@ -1159,6 +1162,10 @@ const SortableClawBoardCard = memo(function SortableClawBoardCard({
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
     useSortable({ id: claw.id })
 
+  // useSortable re-renders on every change to the sortable list (filtering,
+  // dragging); a fresh object here would re-render the card's whole transcript.
+  const dragHandleProps = useMemo(() => ({ ...attributes, ...listeners }), [attributes, listeners])
+
   const style = {
     transform: CSS.Transform.toString(transform),
     transition,
@@ -1177,7 +1184,7 @@ const SortableClawBoardCard = memo(function SortableClawBoardCard({
         onKill={onKill}
         currentUserLogin={currentUserLogin}
         currentUserResolved={currentUserResolved}
-        dragHandleProps={{ ...attributes, ...listeners }}
+        dragHandleProps={dragHandleProps}
       />
     </div>
   )
@@ -1205,10 +1212,6 @@ function BoardSection({
       {children}
     </section>
   )
-}
-
-function formatTimestamp(date: Date): string {
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
 }
 
 const MessageBubble = memo(function MessageBubble({
@@ -1322,7 +1325,7 @@ const MessageBubble = memo(function MessageBubble({
           <span className={cn("text-xs font-medium", author.kind === "self" ? "text-muted-foreground" : "text-foreground")} style={author.kind === "teammate" ? { color: author.color } : undefined}>{author.kind === "self" ? "You" : author.kind === "teammate" ? author.name : author.kind === "unknown" ? "Teammate" : clawName}</span>
           {(author.kind === "teammate" || author.kind === "unknown") && <span className="text-[10px] text-muted-foreground">teammate</span>}
           <span className="text-xs text-muted-foreground" suppressHydrationWarning>
-            {formatTimestamp(message.timestamp)}
+            {formatClock(message.timestamp)}
           </span>
         </div>
         {body.trim() && (
