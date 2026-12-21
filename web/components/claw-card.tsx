@@ -6,7 +6,7 @@ import { Pin, Bot } from "lucide-react"
 import { sidebarItemClass } from "@/components/app-shell"
 import { BootstrapProgress } from "@/components/bootstrap-progress"
 import { ClawTitle } from "@/components/claw-title"
-import { LLMLimitChip, LLMProviderLimitChip, nonPausingLLMLimits } from "@/components/llm-limit-chip"
+import { LLMLimitChipRow, nonPausingLLMLimits } from "@/components/llm-limit-chip"
 import { useNowMinuteTick } from "@/hooks/use-now"
 import { memo } from "react"
 
@@ -128,18 +128,7 @@ export const ClawCard = memo(function ClawCard({ claw, isSelected, onClick, onTo
       {/* The provider block gets its own row rather than sharing the status
           line: a capped agent still reads "connected" everywhere else, so this
           is the only thing on the row that explains the silence. */}
-      {claw.llm_limited_until && (
-        <div className="flex min-w-0 font-normal">
-          <LLMLimitChip limitedUntil={claw.llm_limited_until} compact className="max-w-full" />
-        </div>
-      )}
-      {nonPausingLimits.length > 0 && (
-        <div className="flex min-w-0 flex-col items-start gap-[3px] font-normal">
-          {nonPausingLimits.map((limit) => (
-            <LLMProviderLimitChip key={limit.provider} limit={limit} compact className="max-w-full" />
-          ))}
-        </div>
-      )}
+      <LLMLimitChipRow limitedUntil={claw.llm_limited_until} limits={nonPausingLimits} className="font-normal" />
       {subagentLine && (
         <div className="flex min-w-0 items-center gap-1 font-normal">
           <Bot className="size-3 shrink-0 text-muted-foreground" />

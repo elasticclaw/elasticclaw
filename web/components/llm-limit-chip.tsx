@@ -1,6 +1,7 @@
 "use client"
 
 import { CircleSlash } from "lucide-react"
+import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import type { ClawLimitedProvider } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -175,5 +176,45 @@ export function LLMProviderLimitChip({ limit, className, compact = false }: LLMP
         it.
       </TooltipContent>
     </Tooltip>
+  )
+}
+
+/**
+ * One line for a narrow surface (the sidebar row): the chip that matters most,
+ * then a "+N" counter that shows the remaining chips, in full, on hover. The
+ * pausing limit goes first, since it is the one that explains a quiet agent.
+ */
+export function LLMLimitChipRow({ limitedUntil, limits, className }: {
+  limitedUntil?: string
+  /** The non-pausing limits, as nonPausingLLMLimits returns them. */
+  limits: ClawLimitedProvider[]
+  className?: string
+}) {
+  const hidden = limitedUntil ? limits : limits.slice(1)
+  if (!limitedUntil && limits.length === 0) return null
+
+  return (
+    <div className={cn("flex min-w-0 items-center gap-1", className)}>
+      {limitedUntil
+        ? <LLMLimitChip limitedUntil={limitedUntil} compact className="min-w-0" />
+        : <LLMProviderLimitChip limit={limits[0]} compact className="min-w-0" />}
+      {hidden.length > 0 && (
+        <HoverCard openDelay={100} closeDelay={100}>
+          <HoverCardTrigger asChild>
+            <span
+              aria-label={`${hidden.length} more provider ${hidden.length === 1 ? "limit" : "limits"}`}
+              className="inline-flex h-6 shrink-0 items-center rounded-md border border-border bg-muted/50 px-1.5 font-mono text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              +{hidden.length}
+            </span>
+          </HoverCardTrigger>
+          <HoverCardContent side="bottom" align="start" className="flex w-auto max-w-[min(90vw,28rem)] flex-col items-start gap-1.5 p-2">
+            {hidden.map((limit) => (
+              <LLMProviderLimitChip key={limit.provider} limit={limit} />
+            ))}
+          </HoverCardContent>
+        </HoverCard>
+      )}
+    </div>
   )
 }
