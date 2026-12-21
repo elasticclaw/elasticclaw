@@ -1,11 +1,12 @@
 "use client"
 
 import { useEffect, useEffectEvent, useRef, useState } from "react"
-import { useRouter, useSearchParams } from "next/navigation"
+import { useSearchParams } from "next/navigation"
 import { ApiError, dismissAIChatTicketAttempt, cancelAIChatTurn, createAIChatThread, fetchAIChatThread, streamAIChatTurn, streamAIChatAction, type AIChatArtifactRequest, type AIChatActionRequest, type AIChatTicketRequest, type AIChatAnswers, type AIChatAnswersSummary, type AIChatStepAnswers, type AIChatConversation, type AIChatThread, type AIChatMessage } from "@/lib/api"
 import type { ChatMode } from "./mode-cards"
 import { summarizeInterview, applyStreamEvent, type StreamTurn } from "./stream-turn"
 import { effectivePin } from "./artifact-kit"
+import { chatPath } from "@/lib/chat-route"
 import { useChatSources } from "./use-chat-sources"
 
 // `rejected` marks a message the hub refused before starting a turn (an HTTP
@@ -72,7 +73,6 @@ function errorMessage(error: unknown, fallback: string) {
 // cancelling turns. Every async result is checked against the stale-response
 // guards below before it touches the screen.
 export function useConversation() {
-  const router = useRouter()
   const requestedThread = useSearchParams().get("thread") ?? ""
   const threadRef = useRef("")
   const loadedThread = useRef("")
@@ -197,7 +197,7 @@ export function useConversation() {
 
   const newChat = () => {
     resetConversation()
-    router.replace("/chat")
+    if (window.location.pathname + window.location.search !== chatPath()) window.history.pushState(null, "", chatPath())
     refresh()
   }
 
@@ -219,7 +219,7 @@ export function useConversation() {
     setThread(created)
     setWorkspace(created.workspace)
     setMode(created.mode as ChatMode)
-    router.replace(`/chat?thread=${encodeURIComponent(created.id)}`)
+    window.history.replaceState(null, "", chatPath("chat", created.id))
   }
 
   const canStartTurn = (text: string, retry: boolean) => !sending.current && !streaming && (retry || !!text.trim())

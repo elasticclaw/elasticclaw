@@ -14,12 +14,13 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 import { useBranding } from "@/hooks/use-branding"
+import { useFeatureFlag } from "@/hooks/use-feature-flag"
 import { useIsMobile } from "@/hooks/use-mobile"
 import { signOut } from "@/lib/sign-out"
 import { cn } from "@/lib/utils"
 
 /** Modules on the rail. Settings shares the shell but has no rail entry. */
-export type ShellModule = "reports" | "factory"
+export type ShellModule = "reports" | "factory" | "chat"
 export type ShellLocation = ShellModule | "settings"
 
 const iconProps = {
@@ -42,10 +43,21 @@ function FactoryIcon() {
   return <svg {...iconProps}><path d="M3 21V10l6 4v-4l6 4V4h6v17z" /><path d="M8 17h2M14 17h2" /></svg>
 }
 
+function ChatIcon() {
+  return <svg {...iconProps}><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" /><path d="M19 16v4M17 18h4" /></svg>
+}
+
 const MODULES: { id: ShellModule; label: string; icon: () => React.ReactElement }[] = [
   { id: "reports", label: "Reports", icon: ReportsIcon },
   { id: "factory", label: "Factory", icon: FactoryIcon },
+  { id: "chat", label: "AI Chat", icon: ChatIcon },
 ]
+
+/** The modules this user sees: AI Chat only behind its feature flag. */
+function useModules() {
+  const chatEnabled = useFeatureFlag("ai-chat")
+  return chatEnabled ? MODULES : MODULES.filter((module) => module.id !== "chat")
+}
 
 interface ShellContextValue {
   /** Opens the module sidebar drawer; undefined on desktop, where it is inline. */
@@ -152,7 +164,8 @@ function AppRail({
   const { appName, logoUrl } = useBranding()
   const [menuOpen, setMenuOpen] = useState(false)
   const accountLit = menuOpen || location === "settings"
-  const activeIndex = MODULES.findIndex((module) => module.id === location)
+  const modules = useModules()
+  const activeIndex = modules.findIndex((module) => module.id === location)
   const tabRef = useRef<HTMLDivElement>(null)
   const accountRef = useRef<HTMLButtonElement>(null)
 
@@ -166,7 +179,7 @@ function AppRail({
     if (!tab || !account || previous === null || previous === location) return
     if (previous !== "settings" && location !== "settings") return
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return
-    const indexOf = (target: ShellLocation) => MODULES.findIndex((module) => module.id === target)
+    const indexOf = (target: ShellLocation) => modules.findIndex((module) => module.id === target)
     const restingTop = tab.getBoundingClientRect().top - Math.max(activeIndex, 0) * RAIL_TAB_STEP
     const accountY = account.getBoundingClientRect().top - restingTop
     const frame = (target: ShellLocation) => target === "settings"
@@ -177,7 +190,7 @@ function AppRail({
     // The fade is kept to the end of the trip nearest the account button.
     const middle = location === "settings" ? { opacity: 1, offset: 0.55 } : { opacity: 1, offset: 0.45 }
     tab.animate([from, middle, to], { duration: 320, easing: "cubic-bezier(0.22, 1, 0.36, 1)" })
-  }, [location, activeIndex])
+  }, [location, activeIndex, modules])
 
   return (
     <nav aria-label="Modules" className="relative z-[2] flex h-screen-safe w-14 shrink-0 flex-col bg-background">
@@ -201,7 +214,7 @@ function AppRail({
           )}
           style={{ transform: `translateY(${Math.max(activeIndex, 0) * RAIL_TAB_STEP}px)` }}
         />
-        {MODULES.map(({ id, label, icon: Icon }) => {
+        {modules.map(({ id, label, icon: Icon }) => {
           const active = location === id
           return (
             <button
@@ -361,7 +374,7 @@ export function CtaButton({ className, variant = "default", ...props }: React.Co
 
 /**
  * Fixed bottom tab bar for phones, standing in for the module rail: Factory
- * and Reports always, Settings for admins. Sign out lives in the board header
+ * and Reports always, AI Chat behind its flag, Settings for admins. Sign out lives in the board header
  * overflow menu, not here. Padded above the home indicator via the safe-area
  * inset (non-zero thanks to viewportFit: 'cover').
  */
@@ -372,9 +385,11 @@ function MobileTabBar({
 }: Pick<AppShellProps, "location" | "isAdmin" | "onSelectModule">) {
   const router = useRouter()
   const openSettings = () => router.push("/settings")
+  const chatEnabled = useFeatureFlag("ai-chat")
   const tabs = [
     { label: "Factory", active: location === "factory", onClick: () => onSelectModule("factory"), icon: <FactoryIcon /> },
     { label: "Reports", active: location === "reports", onClick: () => onSelectModule("reports"), icon: <ReportsIcon /> },
+    ...(chatEnabled ? [{ label: "AI Chat", active: location === "chat", onClick: () => onSelectModule("chat"), icon: <ChatIcon /> }] : []),
     ...(isAdmin ? [{ label: "Settings", active: location === "settings", onClick: openSettings, icon: <Settings className="size-[18px]" /> }] : []),
   ]
   return (

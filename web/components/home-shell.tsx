@@ -23,18 +23,23 @@ import {
 } from "@/lib/shell-storage"
 import { requestAuthToken } from "@/lib/auth-storage"
 import { agentIdFromPath, agentPath } from "@/lib/agent-route"
+import { chatPath } from "@/lib/chat-route"
 import { isWaitingOnYou } from "@/lib/waiting-on-you"
 import { agentSection, type AgentSectionName } from "@/components/ds/agent-section"
 import { Spinner } from "@/components/ui/spinner"
+
+const ChatScreen = dynamic(() => import("@/components/ai-chat/chat-screen").then((module) => module.ChatScreen))
+const ChatSidebar = dynamic(() => import("@/components/ai-chat/chat-sidebar").then((module) => module.ChatSidebar))
+const MODULE_TITLES: Record<ShellModule, string> = { reports: "Reports", factory: "Factory", chat: "AI Chat" }
 
 const AnalyticsCommandCenter = dynamic(() => import("@/components/analytics-command-center").then((module) => module.AnalyticsCommandCenter), {
   loading: () => <div className="flex min-h-64 items-center justify-center text-muted-foreground"><Spinner className="size-5" /></div>,
 })
 
 /**
- * Shell shared by "/", "/agents/<id>" and "/analytics": one hub connection, a
- * module rail, and a page that swaps between the Factory board, one agent and
- * Reports. The page is derived from the pathname; navigating uses
+ * Shell shared by "/", "/agents/<id>", "/analytics" and "/chat": one hub
+ * connection, a module rail, and a page that swaps between the Factory board,
+ * one agent, Reports and AI Chat. The page is derived from the pathname; navigating uses
  * history.pushState so the app never remounts (Next syncs usePathname and
  * useSearchParams with the history API) and the hub WebSocket stays alive.
  * Every static-export route renders this same component, so a deep link to
@@ -42,7 +47,7 @@ const AnalyticsCommandCenter = dynamic(() => import("@/components/analytics-comm
  */
 export function HomeShell() {
   const pathname = usePathname()
-  const view: ShellModule = pathname.startsWith("/analytics") ? "reports" : "factory"
+  const view: ShellModule = pathname.startsWith("/analytics") ? "reports" : pathname.startsWith("/chat") ? "chat" : "factory"
   const selectedClawId = agentIdFromPath(pathname)
   // Last analytics query string, so leaving Reports and coming back restores filters.
   const analyticsSearchRef = useRef("")
@@ -142,7 +147,7 @@ export function HomeShell() {
 
   const handleSelectModule = useCallback((module: ShellModule) => {
     if (module === view) return
-    navigate(module === "reports" ? `/analytics/${analyticsSearchRef.current}` : "/")
+    navigate(module === "reports" ? `/analytics/${analyticsSearchRef.current}` : module === "chat" ? chatPath() : "/")
   }, [view, navigate])
 
   const handleSelectBoard = useCallback(() => navigate("/"), [navigate])
@@ -403,6 +408,9 @@ export function HomeShell() {
         <SidebarNavItem active onClick={() => {}}>Dashboard</SidebarNavItem>
       </SidebarSection>
     </div>
+  ) : view === "chat" ? (
+    // The sidebar reads the open thread from the query string.
+    <Suspense fallback={null}><ChatSidebar onNavigate={navigate} /></Suspense>
   ) : (
     <FactorySidebar
       claws={filteredClaws}
@@ -431,14 +439,14 @@ export function HomeShell() {
   return (
     <AppShell
       location={view}
-      title={view === "reports" ? "Reports" : "Factory"}
+      title={MODULE_TITLES[view]}
       sidebar={sidebar}
       isAdmin={isAdmin}
       onSelectModule={handleSelectModule}
       drawerOpen={drawerOpen}
       onDrawerOpenChange={setDrawerOpen}
       // The agent page is full-screen on phones (back chevron returns to the board).
-      showTabBar={view === "reports" || !selectedClaw}
+      showTabBar={view !== "factory" || !selectedClaw}
     >
       {view === "reports" ? (
         <>
@@ -462,6 +470,8 @@ export function HomeShell() {
             ) : null}
           </div>
         </>
+      ) : view === "chat" ? (
+        <ChatScreen />
       ) : (
         <ConversationView
           claw={selectedClaw}

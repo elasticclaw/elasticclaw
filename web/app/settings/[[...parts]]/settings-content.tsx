@@ -589,7 +589,7 @@ export default function SettingsSectionPage() {
       // Settings is admin-only: reaching this page means the account menu
       // and the tab bar may link back to it.
       isAdmin
-      onSelectModule={(module) => router.push(module === "reports" ? "/analytics/" : "/")}
+      onSelectModule={(module) => router.push(module === "reports" ? "/analytics/" : module === "chat" ? "/chat/" : "/")}
       drawerOpen={drawerOpen}
       onDrawerOpenChange={setDrawerOpen}
     >
