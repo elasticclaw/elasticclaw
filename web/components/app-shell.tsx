@@ -2,6 +2,7 @@
 
 import { createContext, useContext, useState } from "react"
 import { createPortal } from "react-dom"
+import { useRouter } from "next/navigation"
 import { LogOut, Menu, Settings } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
@@ -72,10 +73,6 @@ interface AppShellProps {
   children: React.ReactNode
 }
 
-function openSettings() {
-  window.location.href = "/settings"
-}
-
 /**
  * The app frame: a module rail, the active module's sidebar and the page.
  * Below 768px the rail and sidebar give way to a slide-over drawer (opened
@@ -142,6 +139,8 @@ function AppRail({
   isAdmin,
   onSelectModule,
 }: Pick<AppShellProps, "location" | "isAdmin" | "onSelectModule">) {
+  const router = useRouter()
+  const openSettings = () => router.push("/settings")
   const { appName, logoUrl } = useBranding()
   const [menuOpen, setMenuOpen] = useState(false)
   const accountLit = menuOpen || location === "settings"
@@ -326,6 +325,8 @@ function MobileTabBar({
   isAdmin,
   onSelectModule,
 }: Pick<AppShellProps, "location" | "isAdmin" | "onSelectModule">) {
+  const router = useRouter()
+  const openSettings = () => router.push("/settings")
   const tabs = [
     { label: "Factory", active: location === "factory", onClick: () => onSelectModule("factory"), icon: <FactoryIcon /> },
     { label: "Reports", active: location === "reports", onClick: () => onSelectModule("reports"), icon: <ReportsIcon /> },

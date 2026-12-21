@@ -1,6 +1,6 @@
 "use client"
 
-import { useParams, usePathname } from "next/navigation"
+import { useParams, usePathname, useRouter } from "next/navigation"
 import React, { useEffect, useState, useCallback, useRef } from "react"
 import { getHubUrl } from "@/lib/hub-url"
 import { getAuthToken } from "@/lib/auth-storage"
@@ -306,6 +306,7 @@ function navigateSettings(path: string, mode: "push" | "replace" = "push") {
 export default function SettingsSectionPage() {
   const params = useParams()
   const pathname = usePathname()
+  const router = useRouter()
   const paramParts = Array.isArray(params.parts) ? params.parts : []
   const pathnameParts = pathname
     .split("/")
@@ -588,7 +589,7 @@ export default function SettingsSectionPage() {
       // Settings is admin-only: reaching this page means the account menu
       // and the tab bar may link back to it.
       isAdmin
-      onSelectModule={(module) => { window.location.href = module === "reports" ? "/analytics/" : "/" }}
+      onSelectModule={(module) => router.push(module === "reports" ? "/analytics/" : "/")}
       drawerOpen={drawerOpen}
       onDrawerOpenChange={setDrawerOpen}
     >
