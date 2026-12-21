@@ -867,6 +867,16 @@ func migrate(db *sql.DB) error {
 		PRIMARY KEY(tenant_id,run_id,session_key,day,model),
 		FOREIGN KEY(tenant_id,run_id,session_key) REFERENCES task_run_usage(tenant_id,run_id,session_key) ON DELETE CASCADE
 	);
+	-- Per-model usage of one session: the same token and cost deltas that feed
+	-- usage_daily, keyed by provider and model, so a session that switched
+	-- models keeps each model's share (the session row holds only the last).
+	CREATE TABLE IF NOT EXISTS task_run_usage_models (
+		tenant_id TEXT NOT NULL, run_id TEXT NOT NULL, session_key TEXT NOT NULL, model_provider TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+		input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0,
+		cost_usd REAL NOT NULL DEFAULT 0, approx_cost_usd REAL NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+		PRIMARY KEY(tenant_id,run_id,session_key,model_provider,model),
+		FOREIGN KEY(tenant_id,run_id,session_key) REFERENCES task_run_usage(tenant_id,run_id,session_key) ON DELETE CASCADE
+	);
 	CREATE TABLE IF NOT EXISTS usage_daily (
 		tenant_id TEXT NOT NULL, day TEXT NOT NULL, workspace_name TEXT NOT NULL DEFAULT '', factory_name TEXT NOT NULL DEFAULT '', workflow_name TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
 		input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL NOT NULL DEFAULT 0, approx_cost_usd REAL NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
@@ -1386,7 +1396,11 @@ func migrate(db *sql.DB) error {
 	if err := recalibrateSonnet55CacheEstimateV2(db); err != nil {
 		return err
 	}
-	return backfillFallbackCostBreakdownV1(db)
+	if err := backfillFallbackCostBreakdownV1(db); err != nil {
+		return err
+	}
+	// Last, so it copies the counters every earlier usage backfill settled.
+	return backfillTaskRunUsageModelsV1(db)
 }
 
 func migrateTicketMetadataKey(db *sql.DB) error {

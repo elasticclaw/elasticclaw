@@ -290,11 +290,11 @@ func TestLLMLimitKeyIdentity(t *testing.T) {
 	retry := lpRegainAt(time.Hour)
 	anthropicLimit := llmUsageLimitRecord{KeyID: lpAnthropicKey, Provider: "anthropic", Reason: types.LLMLimitUsage, RetryAt: retry}
 	openaiLimit := llmUsageLimitRecord{KeyID: lpOpenAIKey, Provider: "openai", Reason: types.LLMLimitCredit, RetryAt: retry}
-	if got := s.clawLimitedProviders(withDefault, []llmUsageLimitRecord{anthropicLimit}, lpAnthropicKey, []string{"openai"}); got != nil {
+	if got := s.clawLimitedProviders(withDefault, []llmUsageLimitRecord{anthropicLimit}, lpAnthropicKey, lpAnthropicKey, []string{"openai"}); got != nil {
 		t.Errorf("anthropic-key limit surfaced on a drifted openai claw: %s", lpJSON(got))
 	}
 	lpAssertEntries(t, "drifted openai claw, openai key limited",
-		s.clawLimitedProviders(withDefault, []llmUsageLimitRecord{openaiLimit}, lpAnthropicKey, []string{"openai"}),
+		s.clawLimitedProviders(withDefault, []llmUsageLimitRecord{openaiLimit}, lpAnthropicKey, lpAnthropicKey, []string{"openai"}),
 		[]types.ClawLimitedProvider{lpEntry("openai", retry, types.LLMLimitCredit, false)})
 }
 
@@ -445,7 +445,7 @@ func TestClawLimitedProvidersTable(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := (&Server{}).clawLimitedProviders(tc.cfg, tc.records, tc.llmKey, tc.providers)
+			got := (&Server{}).clawLimitedProviders(tc.cfg, tc.records, tc.llmKey, tc.llmKey, tc.providers)
 			if tc.want == nil && got != nil {
 				t.Fatalf("limited_providers = %s, want none", lpJSON(got))
 			}
@@ -1013,5 +1013,91 @@ func TestClawLimitedProvidersConcurrentLatchAndReads(t *testing.T) {
 	}
 	if limitedUntil(t, s, multi) != 0 {
 		t.Fatal("extra-only claw ended parked")
+	}
+}
+
+// lpAssertEverySurface checks the list, detail and llm-limit views of one
+// claw against the same limited_providers entries and park state.
+func lpAssertEverySurface(t *testing.T, s *Server, clawID, label string, want []types.ClawLimitedProvider, parkedUntil time.Time, parkReason string) {
+	t.Helper()
+	list := lpListByID(t, s, "")
+	lpAssertEntries(t, label+" list", list[clawID].LimitedProviders, want)
+	detail := lpDetail(t, s, clawID)
+	lpAssertEntries(t, label+" detail", detail.LimitedProviders, want)
+	for view, until := range map[string]*time.Time{"list": list[clawID].LLMLimitedUntil, "detail": detail.LLMLimitedUntil} {
+		if parkedUntil.IsZero() != (until == nil) || (until != nil && !until.Equal(parkedUntil)) {
+			t.Fatalf("%s %s llm_limited_until = %v, want %v", label, view, until, parkedUntil)
+		}
+	}
+	payload := lpLimitEndpoint(t, s, clawID)
+	if payload["limited"] != !parkedUntil.IsZero() || (parkReason != "" && payload["reason"] != parkReason) {
+		t.Fatalf("%s llm-limit limited=%v reason=%v, want limited=%v reason=%q", label, payload["limited"], payload["reason"], !parkedUntil.IsZero(), parkReason)
+	}
+	if parkReason == "" {
+		if _, ok := payload["reason"]; ok {
+			t.Fatalf("%s llm-limit carries reason %v for an unparked claw", label, payload["reason"])
+		}
+	}
+	var entries []types.ClawLimitedProvider
+	if raw, ok := payload["limited_providers"]; ok {
+		b, _ := json.Marshal(raw)
+		if err := json.Unmarshal(b, &entries); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lpAssertEntries(t, label+" llm-limit", entries, want)
+}
+
+// T-B5.5: Active is the record the claw's effective limit key (limit_key,
+// else llm_key) parks it on, while llm_key stays the identity source. The
+// same answer on list, detail and the llm-limit endpoint.
+func TestClawLimitedProviderActiveIsEffectiveKey(t *testing.T) {
+	s := lpServer(t, nil)
+	const multi, openaiOwner, anthropicOwner = "lp-claw-multi", "lp-claw-openai-owner", "lp-claw-anthropic-owner"
+	lpInsertClaw(t, s, multi, lpAnthropicKey, `["anthropic","openai"]`, "anthropic/claude-sonnet-4-6", "")
+	lpInsertClaw(t, s, openaiOwner, lpOpenAIKey, `["openai"]`, "openai/gpt-5.5", "")
+	lpInsertClaw(t, s, anthropicOwner, lpAnthropicKey, `["anthropic"]`, "anthropic/claude-sonnet-4-6", "")
+	cc := lpBusyConn(s, multi)
+
+	openaiAt := lpRegainAt(time.Hour)
+	lpLatch(s, openaiOwner, types.LLMLimitUsage, openaiAt)
+	lpAssertEverySurface(t, s, multi, "on default anthropic",
+		[]types.ClawLimitedProvider{lpEntry("openai", openaiAt, types.LLMLimitUsage, false)}, time.Time{}, "")
+	if lpGateBlocked(cc) {
+		t.Fatal("openai limit paused the claw running on its default anthropic model")
+	}
+
+	// The session switches to openai/gpt-5.5.
+	if !s.setClawLimitProvider(cc, multi, "openai") {
+		t.Fatal("setClawLimitProvider(openai) rejected a provider in the claw's set")
+	}
+	if !lpGateBlocked(cc) {
+		t.Fatal("claw running on the limited openai key accepts delivery")
+	}
+	lpAssertEverySurface(t, s, multi, "on openai",
+		[]types.ClawLimitedProvider{lpEntry("openai", openaiAt, types.LLMLimitUsage, true)}, openaiAt, types.LLMLimitUsage)
+
+	// A limit on the claw's own llm_key is not the active one while it runs on openai.
+	anthropicAt := lpRegainAt(3 * time.Hour)
+	lpLatch(s, anthropicOwner, types.LLMLimitCredit, anthropicAt)
+	lpAssertEverySurface(t, s, multi, "on openai, both limited", []types.ClawLimitedProvider{
+		lpEntry("anthropic", anthropicAt, types.LLMLimitCredit, false),
+		lpEntry("openai", openaiAt, types.LLMLimitUsage, true),
+	}, openaiAt, types.LLMLimitUsage)
+
+	// Back on the default model: the anthropic record parks it and is active.
+	if !s.setClawLimitProvider(cc, multi, "anthropic") {
+		t.Fatal("setClawLimitProvider(anthropic) rejected the claw's initial provider")
+	}
+	lpAssertEverySurface(t, s, multi, "back on anthropic", []types.ClawLimitedProvider{
+		lpEntry("anthropic", anthropicAt, types.LLMLimitCredit, true),
+		lpEntry("openai", openaiAt, types.LLMLimitUsage, false),
+	}, anthropicAt, types.LLMLimitCredit)
+
+	s.releaseLLMUsageLimit(lpAnthropicKey, "test release", false)
+	lpAssertEverySurface(t, s, multi, "anthropic released",
+		[]types.ClawLimitedProvider{lpEntry("openai", openaiAt, types.LLMLimitUsage, false)}, time.Time{}, "")
+	if lpGateBlocked(cc) {
+		t.Fatal("releasing the anthropic key left the claw on anthropic parked")
 	}
 }

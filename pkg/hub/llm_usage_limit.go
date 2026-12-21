@@ -251,7 +251,7 @@ func (s *Server) releaseLLMUsageLimit(keyID, reason string, announce bool) {
 		return
 	}
 	if _, err := s.db.Exec(
-		`UPDATE claws SET llm_limited_until=0 WHERE COALESCE(llm_key,'')=? AND COALESCE(llm_limited_until,0)<>0 AND status<>'deleted'`,
+		`UPDATE claws SET llm_limited_until=0 WHERE `+clawLimitKeySQL+`=? AND COALESCE(llm_limited_until,0)<>0 AND status<>'deleted'`,
 		keyID); err != nil {
 		s.llmLimitMu.Unlock()
 		log.Printf("[llm-limit] release claws for key %q: %v", keyID, err)
@@ -479,7 +479,7 @@ func (s *Server) reconcileLLMUsageLimitLatches() {
 			active[record.KeyID] = true
 		}
 	}
-	rows, err := s.db.Query(`SELECT id, COALESCE(llm_key,'') FROM claws WHERE COALESCE(llm_limited_until,0)<>0 AND status<>'deleted'`)
+	rows, err := s.db.Query(`SELECT id, ` + clawLimitKeySQL + ` FROM claws WHERE COALESCE(llm_limited_until,0)<>0 AND status<>'deleted'`)
 	if err != nil {
 		log.Printf("[llm-limit] reconcile query: %v", err)
 		return
@@ -549,6 +549,95 @@ func (s *Server) seedLLMLimitForConnection(cc *clawConn, clawID string) {
 		cc.mu.Unlock()
 	}
 	s.llmLimitMu.Unlock()
+}
+
+// observeHeartbeatModelProvider moves the claw's limit key onto the provider
+// a heartbeat reports the session running on. The provider is VM-supplied:
+// it is lowercased, compared with the last provider seen (so a steady
+// session costs no query), and accepted by setClawLimitProvider only when it
+// is in the claw's provider set. A rejected provider is remembered too, so it
+// is ignored once rather than on every heartbeat; the limit key stays as is.
+func (s *Server) observeHeartbeatModelProvider(cc *clawConn, clawID, reported string) {
+	provider := strings.ToLower(strings.TrimSpace(reported))
+	if provider == "" || len(provider) > taskRunUsageProviderMaxLength {
+		return
+	}
+	cc.mu.RLock()
+	known := cc.limitProvider
+	cc.mu.RUnlock()
+	if provider == known {
+		return
+	}
+	if !s.setClawLimitProvider(cc, clawID, provider) {
+		cc.mu.Lock()
+		cc.limitProvider = provider
+		cc.mu.Unlock()
+	}
+}
+
+// setClawLimitProvider points the claw's limit key (claws.limit_key) at the
+// key identity of provider, the provider its session runs on now, and settles
+// the park from that key's record: moving onto a limited key parks the claw,
+// moving off one unparks it and drains its queue. It returns false and
+// changes nothing when provider is not in the claw's provider set or has no
+// usable key. The identity is stored as NULL when it names the claw's own
+// llm_key, so a claw on its initial key reads exactly as before limit_key.
+//
+// Callers must not hold s.mu or s.llmLimitMu (seedLLMLimitForConnection takes
+// both).
+func (s *Server) setClawLimitProvider(cc *clawConn, clawID, provider string) bool {
+	var rawProviders, stored sql.NullString
+	var llmKey, defaultModel string
+	if err := s.db.QueryRow(`SELECT llm_providers, COALESCE(llm_key,''), COALESCE(default_model,''), limit_key FROM claws WHERE id=?`, clawID).Scan(&rawProviders, &llmKey, &defaultModel, &stored); err != nil {
+		if err != sql.ErrNoRows {
+			log.Printf("[llm-limit] read limit key of claw %s: %v", shortID(clawID), err)
+		}
+		return false
+	}
+	s.mu.RLock()
+	cfg := s.hubCfg
+	s.mu.RUnlock()
+	providers := clawLLMProvidersFromRow(cfg, clawID, rawProviders, llmKey, defaultModel)
+	if !slices.Contains(providers, provider) {
+		return false
+	}
+	identity, ok := clawProviderKeyIdentity(cfg, llmKey, providers, provider)
+	if !ok {
+		log.Printf("[llm-limit] claw %s runs on %s, which has no usable key; limit key unchanged", shortID(clawID), provider)
+		return false
+	}
+	value := sql.NullString{String: identity, Valid: canonicalLLMKeyName(cfg, identity) != canonicalLLMKeyName(cfg, llmKey)}
+	changed := value.Valid != stored.Valid || (value.Valid && value.String != stored.String)
+	if changed {
+		if _, err := s.db.Exec(`UPDATE claws SET limit_key=? WHERE id=?`, value, clawID); err != nil {
+			log.Printf("[llm-limit] set limit key of claw %s: %v", shortID(clawID), err)
+			return false
+		}
+	}
+	if cc != nil {
+		cc.mu.Lock()
+		cc.limitProvider = provider
+		cc.mu.Unlock()
+	}
+	if !changed {
+		return true
+	}
+	wasParked := false
+	if cc != nil {
+		cc.mu.RLock()
+		wasParked = !cc.llmLimitedUntil.IsZero()
+		cc.mu.RUnlock()
+	}
+	s.seedLLMLimitForConnection(cc, clawID)
+	if wasParked {
+		cc.mu.RLock()
+		unparked := cc.llmLimitedUntil.IsZero()
+		cc.mu.RUnlock()
+		if unparked {
+			s.sendNextQueuedMessage(cc)
+		}
+	}
+	return true
 }
 
 // clawLLMLimitBlock reports the deadline a claw is parked until, if it is.
@@ -660,6 +749,13 @@ func timeFromEpochMillis(ms int64) time.Time {
 	return time.UnixMilli(ms).UTC()
 }
 
+// clawLimitKeySQL is a claw's effective limit key: the key of the provider
+// its session runs on now (limit_key), or its own llm_key when that column is
+// NULL. Every key-based latch path (park, release, reconcile, register seed,
+// delivery gate) reads a claw's key through it, so a session that moved onto
+// another provider is parked by that provider's limits only.
+const clawLimitKeySQL = `COALESCE(limit_key, llm_key, '')`
+
 // clawsForLLMKey lists the claws that would hit the same wall.
 //
 // Only deleted claws are excluded. An errored claw is deliberately included:
@@ -667,7 +763,7 @@ func timeFromEpochMillis(ms int64) time.Time {
 // revived claw parked against a deadline that had already passed, with nothing
 // left to clear it.
 func (s *Server) clawsForLLMKey(keyID string) []string {
-	rows, err := s.db.Query(`SELECT id FROM claws WHERE COALESCE(llm_key,'')=? AND status<>'deleted'`, keyID)
+	rows, err := s.db.Query(`SELECT id FROM claws WHERE `+clawLimitKeySQL+`=? AND status<>'deleted'`, keyID)
 	if err != nil {
 		log.Printf("[llm-limit] list claws for key %q: %v", keyID, err)
 		return nil
@@ -684,14 +780,15 @@ func (s *Server) clawsForLLMKey(keyID string) []string {
 	return out
 }
 
-// resolveClawLLMKey maps a claw to the key it spends and that key's provider.
+// resolveClawLLMKey maps a claw to the key it spends now (its effective limit
+// key, clawLimitKeySQL) and that key's provider.
 //
 // The key name is the identity — the empty name is the hub's default key and
 // is a perfectly good identity too, which is why it is stored as-is rather
 // than folded into a placeholder that a real key could collide with.
 func (s *Server) resolveClawLLMKey(clawID string) (keyID, provider string) {
 	var defaultModel string
-	_ = s.db.QueryRow(`SELECT COALESCE(llm_key,''), COALESCE(default_model,'') FROM claws WHERE id=?`, clawID).Scan(&keyID, &defaultModel)
+	_ = s.db.QueryRow(`SELECT `+clawLimitKeySQL+`, COALESCE(default_model,'') FROM claws WHERE id=?`, clawID).Scan(&keyID, &defaultModel)
 
 	s.mu.RLock()
 	cfg := s.hubCfg
@@ -728,39 +825,29 @@ func canonicalLLMKeyName(cfg *types.HubConfig, name string) string {
 // providers from clawLLMProvidersFromRow / clawLLMProviders; it reads no
 // state of its own, so it is safe while a rows cursor is open.
 //
-// The key of the stored initial provider (first element) is the claw's own
-// llm_key, but only when that key's provider (as resolveClawLLMKey reads it)
-// is that provider: a claw whose initial model drifted onto another
-// provider's key would otherwise show the key's limit under the model's
-// provider. Every other provider uses providerKey and is skipped without a
-// usable key. An entry is Active when the matching record is the one the
-// latch parks the claw on: recorded under the claw's own llm_key.
-func (s *Server) clawLimitedProviders(cfg *types.HubConfig, records []llmUsageLimitRecord, llmKey string, providers []string) []types.ClawLimitedProvider {
+// Each provider's key comes from clawProviderKeyIdentity, which reads the
+// claw's own llm_key; a provider without a usable key is skipped. limitKey is
+// the claw's effective limit key (clawLimitKeySQL). An entry is Active when
+// the matching record is the one the latch parks the claw on: recorded under
+// limitKey.
+func (s *Server) clawLimitedProviders(cfg *types.HubConfig, records []llmUsageLimitRecord, llmKey, limitKey string, providers []string) []types.ClawLimitedProvider {
 	if len(providers) == 0 || !slices.ContainsFunc(records, llmUsageLimitRecord.Active) {
 		return nil
 	}
-	var keys []*types.LLMKeyConfig
-	if cfg != nil {
-		keys = cfg.LLMKeys
-	}
 	var out []types.ClawLimitedProvider
-	for i, provider := range providers {
-		identity := llmKey
-		if i > 0 || !llmKeyServesProvider(cfg, llmKey, provider) {
-			key, status := providerKey(keys, llmKey, provider)
-			if status != providerKeyOK {
-				continue
-			}
-			identity = key.Name
+	for _, provider := range providers {
+		identity, ok := clawProviderKeyIdentity(cfg, llmKey, providers, provider)
+		if !ok {
+			continue
 		}
-		record, ok := activeLLMLimitFor(cfg, records, identity, llmKey)
+		record, ok := activeLLMLimitFor(cfg, records, identity, limitKey)
 		if !ok {
 			continue
 		}
 		entry := types.ClawLimitedProvider{
 			Provider: provider,
 			Reason:   publicLLMLimitReason(record.Reason),
-			Active:   record.KeyID == llmKey,
+			Active:   record.KeyID == limitKey,
 		}
 		if !record.RetryAt.IsZero() {
 			at := record.RetryAt.UTC()
@@ -769,6 +856,34 @@ func (s *Server) clawLimitedProviders(cfg *types.HubConfig, records []llmUsageLi
 		out = append(out, entry)
 	}
 	return out
+}
+
+// clawProviderKeyIdentity returns the name of the key a claw spends when its
+// session runs on provider, the identity usage limits are recorded under.
+//
+// The stored initial provider (first element of providers) uses the claw's
+// own llm_key, but only when that key's provider (as resolveClawLLMKey reads
+// it) is that provider: a claw whose initial model drifted onto another
+// provider's key would otherwise attribute that key's limit to the model's
+// provider. Every other provider uses the key providerKey resolves for the
+// claw's llm_key, the one whose value is exported to the VM. ok is false when
+// the provider has no usable key.
+func clawProviderKeyIdentity(cfg *types.HubConfig, llmKey string, providers []string, provider string) (string, bool) {
+	if provider == "" {
+		return "", false
+	}
+	if len(providers) > 0 && provider == providers[0] && llmKeyServesProvider(cfg, llmKey, provider) {
+		return llmKey, true
+	}
+	var keys []*types.LLMKeyConfig
+	if cfg != nil {
+		keys = cfg.LLMKeys
+	}
+	key, status := providerKey(keys, llmKey, provider)
+	if status != providerKeyOK {
+		return "", false
+	}
+	return key.Name, true
 }
 
 // llmKeyServesProvider reports whether the claw's key belongs to provider as
@@ -781,15 +896,16 @@ func llmKeyServesProvider(cfg *types.HubConfig, llmKey, provider string) bool {
 
 // activeLLMLimitFor returns the active record on the key identity. When
 // several records match (the empty name and the default key's name), the one
-// recorded under the claw's own llm_key wins, as it is the one that parks.
-func activeLLMLimitFor(cfg *types.HubConfig, records []llmUsageLimitRecord, identity, llmKey string) (llmUsageLimitRecord, bool) {
+// recorded under the claw's effective limit key wins, as it is the one that
+// parks.
+func activeLLMLimitFor(cfg *types.HubConfig, records []llmUsageLimitRecord, identity, limitKey string) (llmUsageLimitRecord, bool) {
 	var found llmUsageLimitRecord
 	ok := false
 	for _, record := range records {
 		if !record.Active() || !llmLimitKeyMatches(cfg, record.KeyID, identity) {
 			continue
 		}
-		if record.KeyID == llmKey {
+		if record.KeyID == limitKey {
 			return record, true
 		}
 		if !ok || record.RetryAt.After(found.RetryAt) {
@@ -906,7 +1022,16 @@ func (s *Server) handleClawLLMLimit(w http.ResponseWriter, r *http.Request, claw
 		if limited {
 			payload["retry_at"] = until.Format(time.RFC3339)
 		}
-		keyID, _ := s.resolveClawLLMKey(clawID)
+		// One read for the effective key (the record that parks the claw),
+		// the claw's own llm_key (identity of its initial provider) and its
+		// provider set.
+		var rawProviders sql.NullString
+		var llmKey, defaultModel, keyID string
+		if err := s.db.QueryRow(`SELECT llm_providers, COALESCE(llm_key,''), COALESCE(default_model,''), `+clawLimitKeySQL+` FROM claws WHERE id=?`, clawID).Scan(&rawProviders, &llmKey, &defaultModel, &keyID); err != nil {
+			log.Printf("[llm-limit] read limit key of claw %s: %v", shortID(clawID), err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
 		if record, ok := s.loadLLMUsageLimit(keyID); ok && record.Active() {
 			payload["reason"] = record.Reason
 			payload["message"] = record.Message
@@ -919,7 +1044,7 @@ func (s *Server) handleClawLLMLimit(w http.ResponseWriter, r *http.Request, claw
 		s.mu.RLock()
 		cfg := s.hubCfg
 		s.mu.RUnlock()
-		if limitedProviders := s.clawLimitedProviders(cfg, s.llmUsageLimitRecords(), keyID, s.clawLLMProviders(clawID)); len(limitedProviders) > 0 {
+		if limitedProviders := s.clawLimitedProviders(cfg, s.llmUsageLimitRecords(), llmKey, keyID, clawLLMProvidersFromRow(cfg, clawID, rawProviders, llmKey, defaultModel)); len(limitedProviders) > 0 {
 			payload["limited_providers"] = limitedProviders
 		}
 		jsonOK(w, payload)

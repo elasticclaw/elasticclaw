@@ -403,6 +403,24 @@ func seedTaskRunAnalyticsProviderUsage(t *testing.T, db *sql.DB, tenant, runID, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The provider breakdown reads the per-model rows recordTaskRunUsage
+	// writes beside the session row.
+	_, err = db.Exec(`INSERT INTO task_run_usage_models(tenant_id, run_id, session_key, model_provider, model, total_tokens, cost_usd, updated_at) VALUES(?,?,?,?,?,?,?,?)`, tenant, runID, sessionKey, provider, model, tokens, cost, day.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// markTaskRunAnalyticsUsageApproximate flags a seeded session's cost as
+// approximate on the session row and its per-model rows.
+func markTaskRunAnalyticsUsageApproximate(t *testing.T, db *sql.DB, sessionKey string) {
+	t.Helper()
+	if _, err := db.Exec(`UPDATE task_run_usage SET cost_approximate=1 WHERE session_key=?`, sessionKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE task_run_usage_models SET approx_cost_usd=cost_usd WHERE session_key=?`, sessionKey); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func decodeTaskRunAnalyticsCostsFields(t *testing.T, s *Server, path, token string) map[string]json.RawMessage {
@@ -509,9 +527,7 @@ func TestTaskRunAnalyticsCostsByProviderApproximate(t *testing.T) {
 	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "anthropic-run", "approx", "anthropic", "claude-sonnet-4-6", now, 4, 40)
 	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "anthropic-run", "exact", "anthropic", "claude-opus-4-6", now, 6, 60)
 	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "openai-run", "exact", "openai", "gpt-5.5", now, 5, 50)
-	if _, err := db.Exec(`UPDATE task_run_usage SET cost_approximate=1 WHERE session_key='approx'`); err != nil {
-		t.Fatal(err)
-	}
+	markTaskRunAnalyticsUsageApproximate(t, db, "approx")
 
 	response, err := s.readTaskRunAnalyticsCostsWithOptions(taskRunAnalyticsFilters{TenantID: "test-tenant-id"}, now, 30, "model", "")
 	if err != nil {
@@ -560,9 +576,7 @@ func TestTaskRunAnalyticsCostsBreakdownFoldsTailIntoOther(t *testing.T) {
 	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "tail-1", "s21", provider(21), model(21), now, 9, 1)
 	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "tail-1", "s22", provider(22), model(22), now, 4, 1)
 	seedTaskRunAnalyticsProviderUsage(t, db, "test-tenant-id", "tail-2", "s22", provider(22), model(22), now, 4, 1)
-	if _, err := db.Exec(`UPDATE task_run_usage SET cost_approximate=1 WHERE session_key='s21'`); err != nil {
-		t.Fatal(err)
-	}
+	markTaskRunAnalyticsUsageApproximate(t, db, "s21")
 
 	response, err := s.readTaskRunAnalyticsCostsWithOptions(taskRunAnalyticsFilters{TenantID: "test-tenant-id"}, now, 30, "model", "")
 	if err != nil {
@@ -636,5 +650,86 @@ func TestTaskRunAnalyticsCostsBreakdownTenantIsolation(t *testing.T) {
 		if !reflect.DeepEqual(response.ByProvider, tc.wantProviders) || !reflect.DeepEqual(response.ByModel, tc.wantModels) {
 			t.Fatalf("%s breakdown = %+v / %+v, want %+v / %+v", tc.token, response.ByProvider, response.ByModel, tc.wantProviders, tc.wantModels)
 		}
+	}
+}
+
+// T-B5.10: the costs breakdown reads the per-model usage the heartbeats
+// recorded, so a run whose session switched models shows under each provider
+// and model it ran on with that model's own tokens and cost.
+func TestTaskRunAnalyticsCostsByModelReadsUsageModels(t *testing.T) {
+	s, db := newTaskRunAnalyticsAPITestServer(t)
+	now := time.Now().UTC()
+	record := func(runID string, snaps ...taskRunUsageSnapshot) {
+		t.Helper()
+		insertTaskRunAnalyticsCostRun(t, db, "test-tenant-id", runID, "eng", "", now)
+		clawID := runID + "-claw"
+		if _, err := db.Exec(`INSERT INTO claws(id,tenant_id,name,template,status,task_run_id,created_at) VALUES(?,?,?,?,?,?,?)`, clawID, "test-tenant-id", clawID, "base", "connected", runID, now); err != nil {
+			t.Fatal(err)
+		}
+		for _, snap := range snaps {
+			if err := s.recordTaskRunUsage(clawID, snap); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	record("mixed-run",
+		providerSnapshot("s1", 1000, 400, "anthropic", "claude-sonnet-4-6", ptr(0.05)),
+		providerSnapshot("s1", 2000, 500, "openai", "gpt-5.5", ptr(0.03)),
+		providerSnapshot("s1", 3000, 600, "anthropic", "claude-haiku-4-5", ptr(0.02)),
+	)
+	record("openai-run", providerSnapshot("s1", 100, 50, "openai", "gpt-5.5", ptr(0.01)))
+
+	response, err := s.readTaskRunAnalyticsCostsWithOptions(taskRunAnalyticsFilters{TenantID: "test-tenant-id"}, now, 30, "model", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantProviders := []taskRunAnalyticsProviderCost{
+		{Provider: "anthropic", CostUsd: 0.07, TotalTokens: 1400 + 3600, RunCount: 1},
+		{Provider: "openai", CostUsd: 0.04, TotalTokens: 2500 + 150, RunCount: 2},
+	}
+	if len(response.ByProvider) != len(wantProviders) {
+		t.Fatalf("byProvider = %+v, want %+v", response.ByProvider, wantProviders)
+	}
+	for i, want := range wantProviders {
+		got := response.ByProvider[i]
+		if got.Provider != want.Provider || got.TotalTokens != want.TotalTokens || got.RunCount != want.RunCount || math.Abs(got.CostUsd-want.CostUsd) > 1e-9 || got.ApproximateCostUsd != 0 {
+			t.Fatalf("byProvider = %+v, want %+v", response.ByProvider, wantProviders)
+		}
+	}
+	wantModels := []taskRunAnalyticsProviderModelCost{
+		{Provider: "anthropic", Model: "claude-sonnet-4-6", CostUsd: 0.05, TotalTokens: 1400, RunCount: 1},
+		{Provider: "openai", Model: "gpt-5.5", CostUsd: 0.04, TotalTokens: 2650, RunCount: 2},
+		{Provider: "anthropic", Model: "claude-haiku-4-5", CostUsd: 0.02, TotalTokens: 3600, RunCount: 1},
+	}
+	if len(response.ByModel) != len(wantModels) {
+		t.Fatalf("byModel = %+v, want %+v", response.ByModel, wantModels)
+	}
+	for i, want := range wantModels {
+		got := response.ByModel[i]
+		if got.Provider != want.Provider || got.Model != want.Model || got.TotalTokens != want.TotalTokens || got.RunCount != want.RunCount || math.Abs(got.CostUsd-want.CostUsd) > 1e-9 {
+			t.Fatalf("byModel = %+v, want %+v", response.ByModel, wantModels)
+		}
+	}
+
+	// Same shape on the wire as before the source moved.
+	fields := decodeTaskRunAnalyticsCostsFields(t, s, "/api/analytics/costs?groupBy=model", "test-token")
+	var byModel []map[string]json.RawMessage
+	if err := json.Unmarshal(fields["byModel"], &byModel); err != nil {
+		t.Fatalf("decode byModel %s: %v", fields["byModel"], err)
+	}
+	if len(byModel) != len(wantModels) {
+		t.Fatalf("API byModel = %s, want %d rows", fields["byModel"], len(wantModels))
+	}
+	for _, row := range byModel {
+		for key := range row {
+			switch key {
+			case "provider", "model", "costUsd", "approximateCostUsd", "totalTokens", "runCount":
+			default:
+				t.Fatalf("API byModel row has unexpected field %q: %s", key, fields["byModel"])
+			}
+		}
+	}
+	if _, ok := fields["byProvider"]; !ok {
+		t.Fatalf("API response lost byProvider: %v", fields)
 	}
 }

@@ -306,11 +306,29 @@ func (s *Server) recordTaskRunUsage(clawID string, snapshot taskRunUsageSnapshot
 	if err := ledger.add(tx, usageDay, effectiveModel, din, dout, dtotal, dRead, dWrite, dcost, dapprox, ts); err != nil {
 		return err
 	}
+	// The same deltas per provider and model, so per-model sums equal the
+	// ledger's whichever model the session ran each turn on. Cost-only
+	// corrections stay on the originally charged model, as in the ledger.
+	if err := addTaskRunUsageModelDelta(tx, tenant, runID, snapshot.SessionKey, effectiveProvider, effectiveModel, din, dout, dtotal, dcost, dapprox, ts); err != nil {
+		return err
+	}
 	_, err = tx.Exec(`UPDATE task_run_summaries SET input_tokens=(SELECT COALESCE(SUM(committed_input_tokens),0) FROM task_run_usage WHERE tenant_id=? AND run_id=?),output_tokens=(SELECT COALESCE(SUM(committed_output_tokens),0) FROM task_run_usage WHERE tenant_id=? AND run_id=?),total_tokens=(SELECT COALESCE(SUM(committed_total_tokens),0) FROM task_run_usage WHERE tenant_id=? AND run_id=?),estimated_cost_usd=(SELECT COALESCE(SUM(committed_cost_usd),0) FROM task_run_usage WHERE tenant_id=? AND run_id=?),cost_approximate=EXISTS(SELECT 1 FROM task_run_usage u WHERE u.tenant_id=task_run_summaries.tenant_id AND u.run_id=task_run_summaries.run_id AND u.cost_approximate=1),usage_updated_at=? WHERE tenant_id=? AND run_id=?`, tenant, runID, tenant, runID, tenant, runID, tenant, runID, ts, tenant, runID)
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// addTaskRunUsageModelDelta adds one heartbeat's usage deltas to the
+// session's row for provider and model. All-zero deltas write nothing.
+func addTaskRunUsageModelDelta(tx *sql.Tx, tenant, runID, session, provider, model string, in, out, total int, cost, approximate float64, ts int64) error {
+	if in == 0 && out == 0 && total == 0 && cost == 0 && approximate == 0 {
+		return nil
+	}
+	_, err := tx.Exec(`INSERT INTO task_run_usage_models(tenant_id,run_id,session_key,model_provider,model,input_tokens,output_tokens,total_tokens,cost_usd,approx_cost_usd,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(tenant_id,run_id,session_key,model_provider,model) DO UPDATE SET input_tokens=input_tokens+excluded.input_tokens,output_tokens=output_tokens+excluded.output_tokens,total_tokens=total_tokens+excluded.total_tokens,cost_usd=cost_usd+excluded.cost_usd,approx_cost_usd=approx_cost_usd+excluded.approx_cost_usd,updated_at=excluded.updated_at`,
+		tenant, runID, session, provider, model, in, out, total, cost, approximate, ts)
+	return err
 }
 
 func nullFloat(v sql.NullFloat64) interface{} {
@@ -585,6 +603,39 @@ func recalibrateSonnet55CacheEstimateV2(db *sql.DB) error {
 		log.Printf("[usage] sonnet-5-5 cache estimate recalibrated: %d run(s) from %.1fx to %.1fx", len(runs), sonnet55CacheMultiplier, sonnet55CacheMultiplierV2)
 	}
 	if _, err := tx.Exec(`INSERT INTO hub_migrations(name, applied_at) VALUES(?, ?) ON CONFLICT(name) DO NOTHING`, migration, now().UnixMilli()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// backfillTaskRunUsageModelsV1 gives every session recorded before
+// task_run_usage_models one per-model row holding its committed counters.
+// Exact: before per-stage model switching a session ran on one model. The
+// approximate share follows the session flag the costs breakdown read before.
+func backfillTaskRunUsageModelsV1(db *sql.DB) error {
+	const migration = "task_run_usage_models_v1"
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS hub_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
+		return fmt.Errorf("create hub migrations: %w", err)
+	}
+	var applied int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM hub_migrations WHERE name=?`, migration).Scan(&applied); err != nil {
+		return fmt.Errorf("check task run usage models backfill: %w", err)
+	}
+	if applied > 0 {
+		return nil
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO task_run_usage_models(tenant_id,run_id,session_key,model_provider,model,input_tokens,output_tokens,total_tokens,cost_usd,approx_cost_usd,updated_at)
+		SELECT tenant_id,run_id,session_key,model_provider,model,committed_input_tokens,committed_output_tokens,committed_total_tokens,committed_cost_usd,CASE WHEN cost_approximate=1 THEN committed_cost_usd ELSE 0 END,updated_at
+		FROM task_run_usage WHERE true
+		ON CONFLICT(tenant_id,run_id,session_key,model_provider,model) DO NOTHING`); err != nil {
+		return fmt.Errorf("backfill task run usage models: %w", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO hub_migrations(name,applied_at) VALUES(?,?) ON CONFLICT(name) DO NOTHING`, migration, now().UnixMilli()); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -565,10 +565,14 @@ func TestRecordTaskRunUsageForgedCardinalityKeepsCostsBreakdownBounded(t *testin
 		t.Fatal(err)
 	}
 	for i := range forged {
+		session := fmt.Sprintf("s-%04d", i)
+		model, provider := normalizeTaskRunUsageModel(fmt.Sprintf("Model-%04d", i)), normalizeTaskRunUsageProvider(fmt.Sprintf("Forged-%04d", i))
 		if _, err := tx.Exec(`INSERT INTO task_run_usage(id,tenant_id,run_id,session_key,model,model_provider,committed_total_tokens,committed_cost_usd,usage_day,first_seen_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
-			uuid.NewString(), "tenant", "run-usage", fmt.Sprintf("s-%04d", i),
-			normalizeTaskRunUsageModel(fmt.Sprintf("Model-%04d", i)), normalizeTaskRunUsageProvider(fmt.Sprintf("Forged-%04d", i)),
+			uuid.NewString(), "tenant", "run-usage", session, model, provider,
 			2, float64(i+1)/1000, now.Format("2006-01-02"), now.UnixMilli(), now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if err := addTaskRunUsageModelDelta(tx, "tenant", "run-usage", session, provider, model, 0, 0, 2, float64(i+1)/1000, 0, now.UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
 	}
