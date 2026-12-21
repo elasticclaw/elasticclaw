@@ -42,6 +42,22 @@ type Claw struct {
 	// LimitedProviders lists every provider of the claw whose key is out of
 	// allowance. Only an Active entry pauses the claw (LLMLimitedUntil).
 	LimitedProviders []ClawLimitedProvider `json:"limited_providers,omitempty"`
+	// CurrentModel is the model the claw's session runs on: the last
+	// heartbeat model while connected, else the confirmed stage model, with
+	// the default resolved to the claw's default model.
+	CurrentModel string `json:"current_model,omitempty"`
+	// ModelFallback is set while the session is on the default because a
+	// stage model could not be used; the next successful switch clears it.
+	ModelFallback *ClawModelFallback `json:"model_fallback,omitempty"`
+}
+
+// ClawModelFallback is the last stage model fallback of a claw
+// (claws.model_fallback). It carries model ids and a reason only.
+type ClawModelFallback struct {
+	Requested string    `json:"requested"`
+	Reason    string    `json:"reason"`
+	StageID   string    `json:"stage_id,omitempty"` // the stage that requested the model, when known
+	At        time.Time `json:"at"`
 }
 
 // ClawLimitedProvider is one provider of a claw with an active usage limit.

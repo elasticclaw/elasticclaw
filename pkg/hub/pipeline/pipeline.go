@@ -19,6 +19,21 @@ func (p *Pipeline) InitialPlanEnabled() bool {
 	return p.InitialPlan == nil || *p.InitialPlan
 }
 
+// UsesStageModels reports whether any non-terminal stage sets a model. Only
+// such pipelines switch the session model on stage entry; every other
+// pipeline behaves as before per-stage models existed.
+func (p *Pipeline) UsesStageModels() bool {
+	if p == nil {
+		return false
+	}
+	for _, stage := range p.Stages {
+		if !stage.Terminal && strings.TrimSpace(stage.Model) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // Stage represents a single stage in the pipeline.
 type Stage struct {
 	ID         string     `yaml:"id"`

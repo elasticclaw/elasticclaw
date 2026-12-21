@@ -128,6 +128,15 @@ type Server struct {
 	fileReadWaiters     map[string]chan types.FileReadResp // request_id -> waiter
 	volumeAttachWaiters map[string]chan types.VolumeAttachAck
 	volumeSyncWaiters   map[string]chan types.VolumeSyncAck
+	sessionModelWaiters map[string]chan types.SessionModelAck // request_id -> waiter (stage_model.go)
+
+	// Per-claw session model state (stage_model.go). stageModelLocks holds a
+	// capacity-1 chan struct{} per claw id, a context-aware lock that is never
+	// pruned; stageModelReportsInFlight marks claws with a bridge report being
+	// handled; stageModelDropLogAt rate-limits the log of dropped reports.
+	stageModelLocks           sync.Map
+	stageModelReportsInFlight sync.Map
+	stageModelDropLogAt       sync.Map
 
 	checkpointMu      sync.Mutex
 	checkpointWaiters map[string]chan error // checkpoint_id -> waiter
@@ -425,6 +434,15 @@ type clawConn struct {
 	subagentsLastSeenAt    time.Time       // last heartbeat that reported active subagents; unlike subagentsActiveAt it survives a zero report, so the idle clock restarts when spawned work ends
 	subagentsEndedAt       time.Time       // when a heartbeat explicitly reported zero active subagents after some were seen; only this, not a stale report, proves they finished
 
+	// capabilities are the bridge capabilities this registration advertised;
+	// closed is closed when this connection's read loop exits. Both are set
+	// at registration and never change, so they are read without cc.mu.
+	capabilities map[string]bool
+	closed       chan struct{}
+
+	sessionModelResendPending bool // the register re-send of the stored session model is not written yet
+	modelFallbackPending      bool // a model fallback is persisted but its reset frame is not written yet
+
 	deliveryInFlight bool // serializes DB-backed delivery writes
 
 	pendingCheckpointReason string // coalesced checkpoint request to run after current turn
@@ -469,6 +487,29 @@ func (s *Server) workflowV2OwnsExecution(cc *clawConn) bool {
 		cc.mu.Lock()
 		cc.workflowV2Controlled = true
 		cc.mu.Unlock()
+	}
+	return owned
+}
+
+// workflowV2OwnsClaw is workflowV2OwnsExecution for a claw id: the live
+// connection when there is one, else the durable store. Lookup failures fail
+// closed (owned), so a v1 stage model switch never reaches a v2 claw.
+func (s *Server) workflowV2OwnsClaw(clawID string) bool {
+	s.mu.RLock()
+	cc := s.claws[clawID]
+	s.mu.RUnlock()
+	if cc != nil {
+		return s.workflowV2OwnsExecution(cc)
+	}
+	var tenantID string
+	if err := s.db.QueryRow(`SELECT tenant_id FROM claws WHERE id=?`, clawID).Scan(&tenantID); err != nil {
+		log.Printf("[workflow-v2] ownership lookup for %s failed; treating it as owned: %v", shortID(clawID), err)
+		return true
+	}
+	owned, err := s.workflowV2Store().OwnsClawExecution(context.Background(), tenantID, clawID)
+	if err != nil {
+		log.Printf("[workflow-v2] ownership lookup for %s failed; treating it as owned: %v", shortID(clawID), err)
+		return true
 	}
 	return owned
 }
@@ -3122,7 +3163,11 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 	if !noProgressPaused {
 		bridgeErrorPauseKind = ""
 	}
-	cc := &clawConn{registrationSettled: make(chan struct{}), id: clawID, tenantID: tenantID, conn: conn, gatewayReady: gatewayReadyBool(rp.GatewayReady), tags: registrationTags, lastUserMessageAt: time.Now(), lastStatusAt: time.Now(), connectedAt: time.Now(), noProgressPaused: noProgressPaused, bridgeErrorPauseKind: bridgeErrorPauseKind, workflowV2Controlled: workflowV2Controlled}
+	// A stored session model is re-sent after "registered"; until then no
+	// queued message may reach the bridge (resendSessionModelOnRegister).
+	storedModel, _ := s.storedSessionModel(clawID)
+	cc := &clawConn{registrationSettled: make(chan struct{}), id: clawID, tenantID: tenantID, conn: conn, gatewayReady: gatewayReadyBool(rp.GatewayReady), tags: registrationTags, lastUserMessageAt: time.Now(), lastStatusAt: time.Now(), connectedAt: time.Now(), noProgressPaused: noProgressPaused, bridgeErrorPauseKind: bridgeErrorPauseKind, workflowV2Controlled: workflowV2Controlled,
+		capabilities: bridgeCapabilities(rp.Capabilities), closed: make(chan struct{}), sessionModelResendPending: storedModel != ""}
 	var old *clawConn
 	s.mu.Lock()
 	if s.gatewayRestartCounts != nil {
@@ -3189,6 +3234,10 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 		s.recordClawAgentStarted(clawID)
 	}
 
+	// The stored session model goes out before any queued message; this
+	// writes the frame without waiting for its ack.
+	s.resendSessionModelOnRegister(cc, clawID)
+
 	// This is synchronous so reconnect delivery is ordered with new user messages.
 	s.sendNextQueuedMessage(cc)
 
@@ -3205,6 +3254,8 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 
 	// Read loop — claw sends messages back to users
 	defer func() {
+		// Wakes session_model waiters on this connection (dispatchSessionModel).
+		close(cc.closed)
 		s.mu.Lock()
 		var partialContent string
 		var partialMsgID string
@@ -3295,7 +3346,14 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 		}
 		var msg types.WSMessage
 		conn.SetReadLimit(32 << 20) // 32MB (file uploads ride this channel)
-		if err := wsjson.Read(ctx, conn, &msg); err != nil {
+		// The frame bytes are kept: Payload decodes numbers as float64, which
+		// rounds the nanosecond generations of session_model_ack.
+		_, frame, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		if err := json.Unmarshal(frame, &msg); err != nil {
+			_ = conn.Close(websocket.StatusInvalidFramePayloadData, "failed to unmarshal JSON")
 			return
 		}
 		if msg.Type == "heartbeat" {
@@ -3914,6 +3972,17 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 					default:
 					}
 				}
+			}
+		} else if msg.Type == "session_model_ack" {
+			// Routed without blocking: a switch waiting on this ack runs on
+			// another goroutine, and bridge reports are handled off this loop.
+			// Decoded from the frame bytes, not msg.Payload, so the int64
+			// generation survives exactly.
+			var frameAck struct {
+				Payload types.SessionModelAck `json:"payload"`
+			}
+			if err := json.Unmarshal(frame, &frameAck); err == nil {
+				s.routeSessionModelAck(cc, frameAck.Payload)
 			}
 		} else if msg.Type == "session_rotated" || msg.Type == "session_preserved" {
 			var edge types.SessionRecoveryEdge
@@ -7318,14 +7387,34 @@ func planGateAcceptedMarker(stageID string) string {
 // deliveryBlockedLocked reports whether the hub must not start a turn on this
 // claw right now, for a reason other than it already being busy.
 //
-// The two reasons are deliberately answered in one place. They arrive from
+// The reasons are deliberately answered in one place. They arrive from
 // different subsystems and hold for different lengths of time, but every
 // caller wants the same answer, and the previous shape — each delivery path
 // reading cc.noProgressPaused for itself — meant a second reason had to be
 // taught to four call sites that are easy to miss and impossible to test for
-// absence. Callers must hold cc.mu.
+// absence. The two session-model reasons hold only until a session_model
+// frame is written, so the bridge reads it before the next turn's message.
+// Callers must hold cc.mu.
 func (cc *clawConn) deliveryBlockedLocked() bool {
-	return cc.noProgressPaused || !cc.llmLimitedUntil.IsZero()
+	return cc.noProgressPaused || !cc.llmLimitedUntil.IsZero() || cc.sessionModelResendPending || cc.modelFallbackPending
+}
+
+// hasCapability reports whether the bridge advertised capability at this
+// registration.
+func (cc *clawConn) hasCapability(capability string) bool {
+	return cc != nil && cc.capabilities[capability]
+}
+
+// bridgeCapabilities indexes a registration's capability list.
+func bridgeCapabilities(list []string) map[string]bool {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(list))
+	for _, capability := range list {
+		out[capability] = true
+	}
+	return out
 }
 
 // sendWakeMessage sends a silent system message to wake the agent.

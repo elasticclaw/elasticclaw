@@ -1333,3 +1333,30 @@ stages:
 		t.Fatalf("Validate must not check stage models, got: %v", err)
 	}
 }
+
+func TestUsesStageModels(t *testing.T) {
+	var nilPipeline *pipeline.Pipeline
+	if nilPipeline.UsesStageModels() {
+		t.Fatal("nil pipeline uses stage models")
+	}
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{"no models", "stages:\n  - id: a\n    entry: true\n  - id: done\n    terminal: true\n", false},
+		{"blank model", "stages:\n  - id: a\n    entry: true\n    model: \"  \"\n", false},
+		{"model only on a terminal stage", "stages:\n  - id: a\n    entry: true\n  - id: done\n    terminal: true\n    model: openai/gpt-5.5\n", false},
+		{"one stage model", "stages:\n  - id: a\n    entry: true\n  - id: b\n    model: openai/gpt-5.5\n  - id: done\n    terminal: true\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := pipeline.Parse([]byte(tc.yaml))
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if got := p.UsesStageModels(); got != tc.want {
+				t.Fatalf("UsesStageModels() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
