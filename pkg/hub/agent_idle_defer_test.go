@@ -3,6 +3,8 @@ package hub
 import (
 	"testing"
 	"time"
+
+	"github.com/elasticclaw/elasticclaw/pkg/hub/pipeline"
 )
 
 // deferTestConn is an idle connection whose turns the hub has watched end, so
@@ -106,5 +108,30 @@ func TestAgentIdleSkipsClawRunningStageCommand(t *testing.T) {
 	s.lifecycleClawPass(testLifecycleDelivery(t, s))
 	if fake.count() != 1 {
 		t.Fatalf("after the command ended sent %d messages, want 1", fake.count())
+	}
+}
+
+func TestStageCommandMarkClearedAfterErrorAndPanic(t *testing.T) {
+	const clawID = "claw-stage-command-mark"
+	s := &Server{}
+
+	if _, err := s.executePipelineRunActionTracked(clawID, pipeline.RunAction{Command: "true", Timeout: "not-a-duration"}); err == nil {
+		t.Fatal("want an invalid-timeout error")
+	}
+	if s.stageCommandRunning(clawID) {
+		t.Fatal("stage command mark left set after an error")
+	}
+
+	// A Server with no database panics once the command runs.
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("want a panic from the unconfigured server")
+			}
+		}()
+		_, _ = s.executePipelineRunActionTracked(clawID, pipeline.RunAction{Command: "true"})
+	}()
+	if s.stageCommandRunning(clawID) {
+		t.Fatal("stage command mark left set after a panic")
 	}
 }
