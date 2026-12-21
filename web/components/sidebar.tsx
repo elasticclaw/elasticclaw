@@ -50,6 +50,8 @@ interface SidebarProps {
   searchQuery: string
   onSearchChange: (query: string) => void
   allTags: string[]
+  /** First load in flight: the agent sections would only show their empty hints. */
+  loading?: boolean
   activeTagFilters: TagFilter[]
   onAddTagFilter: (filter: TagFilter) => void
   onRemoveTagFilter: (filter: TagFilter) => void
@@ -138,6 +140,7 @@ export const FactorySidebar = memo(function FactorySidebar({
   searchQuery,
   onSearchChange,
   allTags,
+  loading = false,
   activeTagFilters,
   onAddTagFilter,
   onRemoveTagFilter,
@@ -307,7 +310,7 @@ export const FactorySidebar = memo(function FactorySidebar({
             <SidebarSection label="Overview">
               <SidebarNavItem active={boardActive} onClick={onSelectBoard}>Board</SidebarNavItem>
             </SidebarSection>
-            {sections.map(({ key, meta, items, ids }) => (
+            {!loading && sections.map(({ key, meta, items, ids }) => (
               <SidebarSection key={key} label={meta.label} count={items.length}>
                 {items.length === 0 ? <p className="px-2 py-1 text-xs text-muted-foreground">{meta.empty}</p> :
                   <SortableContext items={ids} strategy={verticalListSortingStrategy}>

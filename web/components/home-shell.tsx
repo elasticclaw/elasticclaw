@@ -415,6 +415,7 @@ export function HomeShell() {
       searchQuery={searchQuery}
       onSearchChange={setSearchQuery}
       allTags={allTags}
+      loading={loading}
       activeTagFilters={activeTagFilters}
       onAddTagFilter={handleAddTagFilter}
       onRemoveTagFilter={handleRemoveTagFilter}

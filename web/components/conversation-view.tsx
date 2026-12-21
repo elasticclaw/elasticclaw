@@ -118,6 +118,7 @@ const FOLLOW_LATEST_THRESHOLD_PX = 24
 /** Last N durable conversation turns on board cards (activities do not count). */
 const BOARD_CARD_DURABLE_MESSAGE_WINDOW = 50
 const EMPTY_MESSAGES: Message[] = []
+const EAGER_BOARD_CARDS = 4
 const noopClawAction = (_clawId: string) => {}
 const noopClawMessageAction = (_clawId: string, _content: string) => {}
 const clawPRCache = new Map<string, ClawPR[]>()
@@ -605,6 +606,7 @@ const ClawBoardCard = memo(function ClawBoardCard({
   dragHandleProps,
   currentUserLogin,
   currentUserResolved,
+  deferTranscript = false,
 }: { 
   claw: Claw
   messages: Message[]
@@ -615,10 +617,14 @@ const ClawBoardCard = memo(function ClawBoardCard({
   dragHandleProps?: React.HTMLAttributes<HTMLElement>
   currentUserLogin?: string | null
   currentUserResolved: boolean
+  /** Render the transcript at low priority; for cards that start off screen. */
+  deferTranscript?: boolean
 }) {
-  // Transcripts render at low priority: a board mounts every card at once, and
-  // rendering them all in one blocking pass freezes the page.
-  const messages = useDeferredValue(liveMessages, EMPTY_MESSAGES)
+  // A board mounts every card at once, and rendering all the transcripts in one
+  // blocking pass freezes the page, so the cards past the first screen render
+  // theirs at low priority.
+  const deferredMessages = useDeferredValue(liveMessages, EMPTY_MESSAGES)
+  const messages = deferTranscript ? deferredMessages : liveMessages
   const [input, setInput] = useState("")
   const cardTextareaRef = useRef<HTMLTextAreaElement>(null)
   const cardFileInputRef = useRef<HTMLInputElement>(null)
@@ -1157,6 +1163,7 @@ const SortableClawBoardCard = memo(function SortableClawBoardCard({
   onKill,
   currentUserLogin,
   currentUserResolved,
+  deferTranscript,
 }: {
   claw: Claw
   messages: Message[]
@@ -1166,6 +1173,7 @@ const SortableClawBoardCard = memo(function SortableClawBoardCard({
   onKill: (clawId: string) => void
   currentUserLogin?: string | null
   currentUserResolved: boolean
+  deferTranscript?: boolean
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } =
     useSortable({ id: claw.id })
@@ -1193,6 +1201,7 @@ const SortableClawBoardCard = memo(function SortableClawBoardCard({
         currentUserLogin={currentUserLogin}
         currentUserResolved={currentUserResolved}
         dragHandleProps={dragHandleProps}
+        deferTranscript={deferTranscript}
       />
     </div>
   )
@@ -2021,6 +2030,11 @@ export function ConversationView({
       return { key, meta: AGENT_SECTION[key], items, ids }
     })
   }, [allClaws, boardSectionIds])
+  // The cards a board opens on; the rest start off screen.
+  const eagerCardIds = useMemo(
+    () => new Set(boardSections.flatMap((section) => section.ids).slice(0, EAGER_BOARD_CARDS)),
+    [boardSections]
+  )
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -2172,7 +2186,7 @@ export function ConversationView({
             /* Single-column vertical list: full-width cards, no reordering,
                no scroll arrows — one-finger vertical scrolling only. */
             <div className="h-full overflow-y-auto overflow-x-hidden p-3 space-y-5">
-              {boardSections.filter((section) => section.items.length).map((section) => <BoardSection key={section.key} section={section} isMobile><div className="flex flex-col gap-3">{section.items.map((c) => <ClawBoardCard key={c.id} claw={c} messages={allMessages[c.id] ?? EMPTY_MESSAGES} streamingBuffer={streamingBuffers[c.id]} onClick={handleCardClick} onSendMessage={handleCardSendMessage} onKill={handleCardKill} currentUserLogin={currentUserLogin} currentUserResolved={currentUserResolved} />)}</div></BoardSection>)}
+              {boardSections.filter((section) => section.items.length).map((section) => <BoardSection key={section.key} section={section} isMobile><div className="flex flex-col gap-3">{section.items.map((c) => <ClawBoardCard key={c.id} claw={c} messages={allMessages[c.id] ?? EMPTY_MESSAGES} streamingBuffer={streamingBuffers[c.id]} onClick={handleCardClick} onSendMessage={handleCardSendMessage} onKill={handleCardKill} currentUserLogin={currentUserLogin} currentUserResolved={currentUserResolved} deferTranscript={!eagerCardIds.has(c.id)} />)}</div></BoardSection>)}
             </div>
           ) : (
           <DndContext
@@ -2186,7 +2200,7 @@ export function ConversationView({
                 className="flex gap-4 h-full overflow-x-auto overflow-y-hidden px-6 pt-3 pb-6 items-stretch"
                 style={{ scrollbarWidth: "none", msOverflowStyle: "none" }}
               >
-                {boardSections.filter((section) => section.items.length).map((section) => <BoardSection key={section.key} section={section} className="h-full shrink-0"><SortableContext items={section.ids} strategy={horizontalListSortingStrategy}><div className="flex flex-1 min-h-0 gap-3">{section.items.map((c) => <SortableClawBoardCard key={c.id} claw={c} messages={allMessages[c.id] ?? EMPTY_MESSAGES} streamingBuffer={streamingBuffers[c.id]} onClick={handleCardClick} onSendMessage={handleCardSendMessage} onKill={handleCardKill} currentUserLogin={currentUserLogin} currentUserResolved={currentUserResolved} />)}</div></SortableContext></BoardSection>)}
+                {boardSections.filter((section) => section.items.length).map((section) => <BoardSection key={section.key} section={section} className="h-full shrink-0"><SortableContext items={section.ids} strategy={horizontalListSortingStrategy}><div className="flex flex-1 min-h-0 gap-3">{section.items.map((c) => <SortableClawBoardCard key={c.id} claw={c} messages={allMessages[c.id] ?? EMPTY_MESSAGES} streamingBuffer={streamingBuffers[c.id]} onClick={handleCardClick} onSendMessage={handleCardSendMessage} onKill={handleCardKill} currentUserLogin={currentUserLogin} currentUserResolved={currentUserResolved} deferTranscript={!eagerCardIds.has(c.id)} />)}</div></SortableContext></BoardSection>)}
               </div>
 
             {/* Ghost card following cursor during drag */}
