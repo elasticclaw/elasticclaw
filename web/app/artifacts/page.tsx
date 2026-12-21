@@ -2,7 +2,7 @@
 
 import Link from "next/link"
 import { useEffect, useRef, useState } from "react"
-import { Download, FileCode2, Loader2 } from "lucide-react"
+import { Download, Loader2 } from "lucide-react"
 import { ApiError, fetchAIChatArtifact, type AIChatArtifact } from "@/lib/api"
 import { requestAuthToken } from "@/lib/auth-storage"
 import { getHubUrl } from "@/lib/hub-url"
@@ -63,10 +63,14 @@ export default function ArtifactPage() {
   const share = artifactShareURL(artifact.slug, artifact.shareUrl)
   const pinned = artifactLocation(window.location.pathname)?.version !== undefined
   return <main className="flex h-full flex-col">
-    <header className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b bg-card px-5 py-3 text-xs">
-      <div className="flex min-w-0 items-center gap-3"><Link className="shrink-0 text-sm font-semibold" href="/">{appName || "ElasticClaw"}</Link><span className="text-muted-foreground">/</span><FileCode2 className="size-3.5 shrink-0 text-muted-foreground" /><h1 className="truncate text-sm font-semibold">{artifact.title}</h1></div>
-      <div className="text-muted-foreground">v{artifact.version}{pinned && ` of ${artifact.currentVersion}`} · by {artifact.ownerLogin} · from AI Chat · {new Date(artifact.createdAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}{pinned && <a className="ml-2 underline" href={share}>Latest version</a>}</div>
-      <div className="ml-auto flex flex-wrap items-center gap-2"><span className="hidden min-w-0 max-w-96 truncate font-mono text-muted-foreground sm:block">{displayURL(share)}</span><CopyArtifactLink url={share} className="h-7 text-xs font-semibold" /><Button variant="outline" size="sm" className="h-7 text-xs font-semibold" disabled={downloading} onClick={() => void download()}><Download className="size-3.5" />Download .html</Button></div>
+    <header className="flex min-h-[52px] shrink-0 flex-wrap items-center gap-3 border-b border-border px-4 py-2 text-[13px] md:px-6">
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <div className="flex min-w-0 items-center gap-2"><Link className="shrink-0 text-muted-foreground hover:text-foreground" href="/">{appName || "ElasticClaw"}</Link><span aria-hidden="true" className="text-muted-foreground">/</span><h1 className="truncate text-[15px] font-semibold">{artifact.title}</h1></div>
+        <div className="text-xs text-muted-foreground">v{artifact.version}{pinned && ` of ${artifact.currentVersion}`} · by {artifact.ownerLogin} · from AI Chat · {new Date(artifact.createdAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}{pinned && <a className="ml-2 underline" href={share}>Latest version</a>}</div>
+      </div>
+      <span className="hidden min-w-0 max-w-96 truncate font-mono text-xs text-muted-foreground sm:block">{displayURL(share)}</span>
+      <CopyArtifactLink url={share} className="h-[30px] rounded-lg px-3 text-xs font-normal" />
+      <Button variant="outline" className="h-[30px] rounded-lg px-3 text-xs font-normal" disabled={downloading} onClick={() => void download()}><Download className="size-3.5" />Download .html</Button>
     </header>
     <iframe className="min-h-0 w-full flex-1 border-0 bg-white" src={`${getHubUrl()}${artifact.rawUrl}`} sandbox="allow-scripts" referrerPolicy="no-referrer" title={artifact.title} />
   </main>
