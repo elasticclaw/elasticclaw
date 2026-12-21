@@ -7,7 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/elasticclaw/elasticclaw/pkg/cliversion"
@@ -1641,11 +1644,27 @@ func TestBootstrapScript_Shellcheck(t *testing.T) {
 			p.BridgeURL = "ttl.sh/marc/claw-bridge:1w"
 			return p
 		}()},
+		{"multi_provider_extras", func() BootstrapParams {
+			p := baseParams()
+			b := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", p.DefaultModel, []string{"anthropic", "openai"})
+			p.LLMProvider = b.Provider
+			p.ProviderConfig = b.ProviderConfig
+			p.APIKeyAuthSync = b.APIKeyAuthSync
+			p.OAuthAuthSync = b.OAuthAuthSync
+			p.OnboardFlags = b.OnboardFlags
+			return p
+		}()},
+		// The bridge runs the joined snippets with bash -c; check them as scripts too.
+		{"multi_provider_snippets", BootstrapParams{}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			script := GenerateReplicatedBootstrapScript(tc.params)
+			if tc.name == "multi_provider_snippets" {
+				b := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", "", []string{"anthropic", "openai"})
+				script = "#!/bin/bash\n" + b.APIKeyAuthSync + "\n" + b.ProviderConfig + "\n"
+			}
 			f, err := os.CreateTemp("", "bootstrap-*.sh")
 			if err != nil {
 				t.Fatalf("create temp file: %v", err)
@@ -1877,6 +1896,608 @@ bash /bootstrap.sh 2>&1
 
 	if err != nil {
 		t.Errorf("container bootstrap failed: %v", err)
+	}
+}
+
+// ── Single-provider golden files ─────────────────────────────────────────────
+
+// bootstrapGoldenFixture is a single-provider claw whose OpenClaw bootstrap
+// output was captured in testdata/bootstrap_golden.json at the anchor sha, before
+// multi-provider support existed. providers lists the stored provider sets
+// that must keep producing exactly that output.
+type bootstrapGoldenFixture struct {
+	name         string
+	keys         types.LLMKeysList
+	keyName      string
+	defaultModel string
+	providers    [][]string
+}
+
+func bootstrapGoldenFixtures() []bootstrapGoldenFixture {
+	return []bootstrapGoldenFixture{
+		{
+			name:         "anthropic",
+			keys:         types.LLMKeysList{{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true}},
+			keyName:      "anthropic-main",
+			defaultModel: "anthropic/claude-sonnet-4-6",
+			providers:    [][]string{nil, {"anthropic"}, {"anthropic", "anthropic"}},
+		},
+		{
+			name: "anthropic_with_openai_key",
+			keys: types.LLMKeysList{
+				{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+				{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true},
+			},
+			keyName:      "",
+			defaultModel: "anthropic/claude-sonnet-4-6",
+			providers:    [][]string{nil, {"anthropic"}, {"anthropic", "anthropic"}},
+		},
+		{
+			name:         "openai",
+			keys:         types.LLMKeysList{{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true}},
+			keyName:      "openai-main",
+			defaultModel: "openai/gpt-5.5",
+			providers:    [][]string{nil, {"openai"}, {"openai", "openai"}},
+		},
+		{
+			name: "codex_oauth",
+			keys: types.LLMKeysList{
+				{Name: "codex-main", Provider: "codex", AuthProfile: "codex-oauth", Default: true},
+				{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai"},
+			},
+			keyName:      "codex-main",
+			defaultModel: defaultCodexModel,
+			providers:    [][]string{nil, {"codex"}, {"codex", "codex"}, {"codex", "openai"}},
+		},
+		{
+			name:         "grok",
+			keys:         types.LLMKeysList{{Name: "grok-main", Provider: "grok", APIKey: "sk-test-grok", Default: true}},
+			keyName:      "grok-main",
+			defaultModel: "grok/grok-4",
+			providers:    [][]string{nil, {"grok"}, {"grok", "grok"}},
+		},
+		{
+			name:         "grok_oauth",
+			keys:         types.LLMKeysList{{Name: "grok-oauth", Provider: "grok", AuthProfile: "grok-oauth", Default: true}},
+			keyName:      "grok-oauth",
+			defaultModel: "grok/grok-4",
+			providers:    [][]string{nil, {"grok"}, {"grok", "grok"}},
+		},
+		{
+			name:         "fireworks",
+			keys:         types.LLMKeysList{{Name: "fireworks-main", Provider: "fireworks", APIKey: "sk-test-fireworks", Default: true}},
+			keyName:      "fireworks-main",
+			defaultModel: "fireworks/accounts/fireworks/models/kimi-k2p7-code",
+			providers:    [][]string{nil, {"fireworks"}, {"fireworks", "fireworks"}},
+		},
+		{
+			name:         "ollama",
+			keys:         types.LLMKeysList{{Name: "ollama-local", Provider: "ollama", Default: true, DefaultModel: "ollama/qwen2.5-coder:1.5b"}},
+			keyName:      "ollama-local",
+			defaultModel: "ollama/qwen2.5-coder:1.5b",
+			providers:    [][]string{nil, {"ollama"}, {"ollama", "ollama"}},
+		},
+		{
+			// A template openai/... model on an Anthropic default key stores
+			// ["openai"]; a one-element set never changes bootstrap.
+			name: "mismatch_openai_model_on_anthropic_key",
+			keys: types.LLMKeysList{
+				{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+				{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true},
+			},
+			keyName:      "anthropic-main",
+			defaultModel: "openai/gpt-5.5",
+			providers:    [][]string{{"openai"}},
+		},
+	}
+}
+
+// bootstrapGoldenScript renders the replicated bootstrap script for the
+// golden files from baseParams and the OpenClaw LLM fields.
+func bootstrapGoldenScript(defaultModel, provider, providerConfig, apiKeyAuthSync, oauthAuthSync, onboardFlags string) string {
+	p := baseParams()
+	p.DefaultModel = defaultModel
+	p.LLMProvider = provider
+	p.ProviderConfig = providerConfig
+	p.APIKeyAuthSync = apiKeyAuthSync
+	p.OAuthAuthSync = oauthAuthSync
+	p.OnboardFlags = onboardFlags
+	return GenerateReplicatedBootstrapScript(p)
+}
+
+var (
+	bootstrapGoldenOnce sync.Once
+	bootstrapGoldenData map[string]map[string]string
+	bootstrapGoldenErr  error
+)
+
+// readBootstrapGolden returns one captured field of one fixture from
+// testdata/bootstrap_golden.json ({fixture: {field: output}}).
+func readBootstrapGolden(t *testing.T, fixture, field string) string {
+	t.Helper()
+	bootstrapGoldenOnce.Do(func() {
+		data, err := os.ReadFile(filepath.Join("testdata", "bootstrap_golden.json"))
+		if err != nil {
+			bootstrapGoldenErr = err
+			return
+		}
+		bootstrapGoldenErr = json.Unmarshal(data, &bootstrapGoldenData)
+	})
+	if bootstrapGoldenErr != nil {
+		t.Fatalf("load bootstrap golden: %v", bootstrapGoldenErr)
+	}
+	value, ok := bootstrapGoldenData[fixture][field]
+	if !ok {
+		t.Fatalf("golden %s.%s missing from testdata/bootstrap_golden.json", fixture, field)
+	}
+	return value
+}
+
+// bootstrapGoldenFields maps the golden file field names to the bundle fields
+// and the replicated bootstrap script rendered from them.
+func bootstrapGoldenFields(defaultModel string, b openClawLLMBootstrap) map[string]string {
+	return map[string]string{
+		"provider":          b.Provider,
+		"provider_config":   b.ProviderConfig,
+		"api_key_auth_sync": b.APIKeyAuthSync,
+		"oauth_auth_sync":   b.OAuthAuthSync,
+		"onboard_flags":     b.OnboardFlags,
+		"script":            bootstrapGoldenScript(defaultModel, b.Provider, b.ProviderConfig, b.APIKeyAuthSync, b.OAuthAuthSync, b.OnboardFlags),
+	}
+}
+
+// todayOpenClawLLMBootstrap is what the provisioning paths built before the
+// bundle existed: the four unchanged builders, called directly.
+func todayOpenClawLLMBootstrap(keys []*types.LLMKeyConfig, keyName, defaultModel string) openClawLLMBootstrap {
+	return openClawLLMBootstrap{
+		Provider:       resolveActiveProvider(keys, keyName),
+		ProviderConfig: buildOpenClawProviderConfig(keys, keyName),
+		APIKeyAuthSync: buildOpenClawAPIKeyAuthSyncShell(keys, keyName),
+		OAuthAuthSync:  buildOpenClawOAuthAuthSyncShell(keys, keyName),
+		OnboardFlags:   buildOnboardFlags(keys, keyName, defaultModel),
+	}
+}
+
+// TestBootstrapScriptGoldenSingleProvider pins today's OpenClaw LLM builders,
+// the bundle for every single-provider stored set, and the replicated
+// bootstrap script to the output captured at the anchor sha, so an accidental
+// edit of an existing builder is caught too (FR5, AC3).
+func TestBootstrapScriptGoldenSingleProvider(t *testing.T) {
+	for _, fx := range bootstrapGoldenFixtures() {
+		t.Run(fx.name, func(t *testing.T) {
+			want := map[string]string{}
+			for field := range bootstrapGoldenFields("", openClawLLMBootstrap{}) {
+				want[field] = readBootstrapGolden(t, fx.name, field)
+			}
+			for field, value := range bootstrapGoldenFields(fx.defaultModel, todayOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel)) {
+				if value != want[field] {
+					t.Errorf("builders: %s differs from golden file %s.%s.golden", field, fx.name, field)
+				}
+			}
+			for _, providers := range fx.providers {
+				b := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, providers)
+				for field, value := range bootstrapGoldenFields(fx.defaultModel, b) {
+					if value != want[field] {
+						t.Errorf("bundle with providers %q: %s differs from golden file %s.%s.golden", providers, field, fx.name, field)
+					}
+				}
+			}
+		})
+	}
+}
+
+// ── Multi-provider bootstrap ─────────────────────────────────────────────────
+
+func multiProviderKeys() types.LLMKeysList {
+	return types.LLMKeysList{
+		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+		{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true},
+	}
+}
+
+func TestExtraLLMProviders(t *testing.T) {
+	keys := multiProviderKeys()
+	codexKeys := types.LLMKeysList{
+		{Name: "codex-main", Provider: "codex", AuthProfile: "codex-oauth", Default: true},
+		{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true},
+	}
+	allKeys := append(multiProviderKeys(),
+		&types.LLMKeyConfig{Name: "fireworks-main", Provider: "fireworks", APIKey: "sk-test-fireworks"},
+		&types.LLMKeyConfig{Name: "ollama-local", Provider: "ollama"},
+		&types.LLMKeyConfig{Name: "grok-main", Provider: "grok", APIKey: "sk-test-grok"},
+	)
+	ambiguousOpenAI := types.LLMKeysList{
+		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+		{Name: "openai-a", Provider: "openai", APIKey: "sk-test-a"},
+		{Name: "openai-b", Provider: "openai", APIKey: "sk-test-b"},
+	}
+	noAPIKeyOpenAI := types.LLMKeysList{
+		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+		{Name: "openai-profile", Provider: "openai", AuthProfile: "openai-oauth"},
+	}
+	anthropicOnly := types.LLMKeysList{
+		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+	}
+
+	cases := []struct {
+		name       string
+		keys       types.LLMKeysList
+		providers  []string
+		active     string
+		wantExtras []string
+		wantSeed   bool
+	}{
+		{name: "nil set", keys: keys, active: "anthropic"},
+		{name: "single provider", keys: keys, providers: []string{"anthropic"}, active: "anthropic"},
+		{name: "repeated single provider", keys: keys, providers: []string{"anthropic", "anthropic"}, active: "anthropic"},
+		{name: "single openai set on anthropic key", keys: keys, providers: []string{"openai"}, active: "anthropic"},
+		{name: "single openai set on openai key", keys: keys, providers: []string{"openai"}, active: "openai"},
+		{name: "anthropic active with openai", keys: keys, providers: []string{"anthropic", "openai"}, active: "anthropic", wantExtras: []string{"openai"}, wantSeed: true},
+		{name: "openai active with anthropic", keys: keys, providers: []string{"openai", "anthropic"}, active: "openai", wantExtras: []string{"anthropic"}, wantSeed: true},
+		{name: "codex active with openai shares the runtime", keys: codexKeys, providers: []string{"codex", "openai"}, active: "codex"},
+		{name: "unsupported providers dropped", keys: allKeys, providers: []string{"anthropic", "fireworks", "ollama", "grok"}, active: "anthropic", wantExtras: nil},
+		{name: "order stable and deduplicated", keys: allKeys, providers: []string{"fireworks", "openai", "anthropic", "openai", "anthropic"}, active: "fireworks", wantExtras: []string{"openai", "anthropic"}, wantSeed: true},
+		{name: "openai without key", keys: anthropicOnly, providers: []string{"anthropic", "openai"}, active: "anthropic"},
+		{name: "several openai entries use the exported first", keys: ambiguousOpenAI, providers: []string{"anthropic", "openai"}, active: "anthropic", wantExtras: []string{"openai"}, wantSeed: true},
+		{name: "openai without api key", keys: noAPIKeyOpenAI, providers: []string{"anthropic", "openai"}, active: "anthropic"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			extras := extraLLMProviders(tc.keys, "", tc.providers, tc.active)
+			if !slices.Equal(extras, tc.wantExtras) {
+				t.Fatalf("extraLLMProviders = %q, want %q", extras, tc.wantExtras)
+			}
+			if distinctProviderCount(tc.providers) <= 1 && extras != nil {
+				t.Fatalf("extraLLMProviders = %#v, want nil for a single-provider set", extras)
+			}
+			if seed := seedOpenAIWildcard(tc.providers, tc.active, extras); seed != tc.wantSeed {
+				t.Fatalf("seedOpenAIWildcard = %v, want %v", seed, tc.wantSeed)
+			}
+		})
+	}
+}
+
+func TestBuildOpenClawExtraProviderConfigRegistersOpenAIWildcard(t *testing.T) {
+	if got := buildOpenClawExtraProviderConfig(false); got != "" {
+		t.Fatalf("expected no snippet without openai, got %q", got)
+	}
+	snippet := buildOpenClawExtraProviderConfig(true)
+	for _, secret := range []string{"sk-test", "anthropic-main", "openai-main", "gpt-", "claude-"} {
+		assertNotContains(t, snippet, secret, "no model id, key name or key value")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not in PATH")
+	}
+
+	wildcard := map[string]any{"agentRuntime": map[string]any{"id": "openclaw"}}
+	run := func(t *testing.T, home string) []byte {
+		t.Helper()
+		cmd := exec.Command("bash", "-c", snippet)
+		cmd.Env = append(os.Environ(), "HOME="+home)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("run extra provider config: %v\n%s", err, out)
+		}
+		data, err := os.ReadFile(filepath.Join(home, ".openclaw", "openclaw.json"))
+		if err != nil {
+			t.Fatalf("read openclaw.json: %v", err)
+		}
+		return data
+	}
+	runWith := func(t *testing.T, initial map[string]any) map[string]any {
+		t.Helper()
+		home := t.TempDir()
+		if initial != nil {
+			if err := os.MkdirAll(filepath.Join(home, ".openclaw"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			data, _ := json.Marshal(initial)
+			if err := os.WriteFile(filepath.Join(home, ".openclaw", "openclaw.json"), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var got map[string]any
+		if err := json.Unmarshal(run(t, home), &got); err != nil {
+			t.Fatalf("parse openclaw.json: %v", err)
+		}
+		return got
+	}
+	defaultsOf := func(config map[string]any) map[string]any {
+		return config["agents"].(map[string]any)["defaults"].(map[string]any)
+	}
+
+	t.Run("anthropic initial keeps other entries", func(t *testing.T) {
+		got := runWith(t, map[string]any{"agents": map[string]any{"defaults": map[string]any{
+			"model":  "anthropic/claude-sonnet-4-6",
+			"models": map[string]any{"anthropic/claude-opus-5": map[string]any{}},
+		}}})
+		defaults := defaultsOf(got)
+		want := map[string]any{"anthropic/claude-opus-5": map[string]any{}, "openai/*": wildcard}
+		if !reflect.DeepEqual(defaults["models"], want) {
+			t.Fatalf("models = %#v, want %#v", defaults["models"], want)
+		}
+		if defaults["model"] != "anthropic/claude-sonnet-4-6" {
+			t.Fatalf("default model changed: %v", defaults["model"])
+		}
+	})
+	t.Run("openai initial keeps its default entry", func(t *testing.T) {
+		own := map[string]any{"agentRuntime": map[string]any{"id": "openclaw"}}
+		got := runWith(t, map[string]any{"agents": map[string]any{"defaults": map[string]any{
+			"model":  "openai/gpt-5.5",
+			"models": map[string]any{"openai/gpt-5.5": own},
+		}}})
+		want := map[string]any{"openai/gpt-5.5": own, "openai/*": wildcard}
+		if models := defaultsOf(got)["models"]; !reflect.DeepEqual(models, want) {
+			t.Fatalf("models = %#v, want %#v", models, want)
+		}
+	})
+	t.Run("no file creates only the wildcard", func(t *testing.T) {
+		got := runWith(t, nil)
+		want := map[string]any{"agents": map[string]any{"defaults": map[string]any{"models": map[string]any{"openai/*": wildcard}}}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("config = %#v, want %#v", got, want)
+		}
+	})
+	t.Run("models not a dict is replaced", func(t *testing.T) {
+		got := runWith(t, map[string]any{"agents": map[string]any{"defaults": map[string]any{"models": []any{"x"}}}})
+		want := map[string]any{"openai/*": wildcard}
+		if models := defaultsOf(got)["models"]; !reflect.DeepEqual(models, want) {
+			t.Fatalf("models = %#v, want %#v", models, want)
+		}
+	})
+	t.Run("rerun is idempotent", func(t *testing.T) {
+		home := t.TempDir()
+		first := run(t, home)
+		if second := run(t, home); string(second) != string(first) {
+			t.Fatalf("second run changed openclaw.json:\n%s\n---\n%s", first, second)
+		}
+	})
+}
+
+func TestBuildOpenClawExtraAPIKeyAuthSyncShell(t *testing.T) {
+	keys := multiProviderKeys()
+	for _, tc := range []struct{ provider, profile, envVar, keyName, keyValue string }{
+		{"openai", "openai:default", "OPENAI_API_KEY", "openai-main", "sk-test-openai"},
+		{"anthropic", "anthropic:default", "ANTHROPIC_API_KEY", "anthropic-main", "sk-test-anthropic"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{tc.provider})
+			assertContains(t, shell, "openclaw models auth paste-api-key", "uses OpenClaw to persist the auth store")
+			assertContains(t, shell, "--provider "+tc.provider, "writes the provider's auth")
+			assertContains(t, shell, "--profile-id "+tc.profile, "uses the provider's default profile id")
+			assertContains(t, shell, tc.envVar, "reads the provider's env var")
+			assertContains(t, shell, "[auth-sync] "+tc.provider+": paste failed", "logs a greppable failure marker")
+			assertNotContains(t, shell, tc.keyValue, "the key value")
+			assertNotContains(t, shell, tc.keyName, "the key name")
+		})
+	}
+	t.Run("both extras in order", func(t *testing.T) {
+		shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{"openai", "anthropic"})
+		if i, j := strings.Index(shell, "--provider openai"), strings.Index(shell, "--provider anthropic"); i < 0 || j < 0 || i > j {
+			t.Fatalf("expected openai block before anthropic block:\n%s", shell)
+		}
+	})
+	t.Run("provider without P2 key gets no block", func(t *testing.T) {
+		anthropicOnly := types.LLMKeysList{{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true}}
+		if shell := buildOpenClawExtraAPIKeyAuthSyncShell(anthropicOnly, "", []string{"openai"}); shell != "" {
+			t.Fatalf("expected no block, got %q", shell)
+		}
+	})
+	t.Run("provider outside the closed table gets no block", func(t *testing.T) {
+		grok := types.LLMKeysList{{Name: "grok-main", Provider: "grok", APIKey: "sk-test-grok"}}
+		if shell := buildOpenClawExtraAPIKeyAuthSyncShell(grok, "", []string{"grok"}); shell != "" {
+			t.Fatalf("expected no block, got %q", shell)
+		}
+	})
+}
+
+// fakeOpenClawHome returns a temp HOME whose bin/openclaw is the given shell
+// script, plus the PATH that puts it first.
+func fakeOpenClawHome(t *testing.T, fake string) (home, path string) {
+	t.Helper()
+	home = t.TempDir()
+	bin := filepath.Join(home, "bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "openclaw"), []byte(fake), 0o755); err != nil {
+		t.Fatalf("write fake openclaw: %v", err)
+	}
+	return home, bin + ":" + os.Getenv("PATH")
+}
+
+func requireBashAndPython(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash not in PATH")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not in PATH")
+	}
+}
+
+func TestExtraAPIKeyAuthSyncPassesKeyOnStdinOnly(t *testing.T) {
+	requireBashAndPython(t)
+	const sentinel = "sk-test-SENTINEL-1234"
+	keys := types.LLMKeysList{
+		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
+		{Name: "openai-main", Provider: "openai", APIKey: sentinel, Default: true},
+	}
+	shell := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{"openai"})
+	assertNotContains(t, shell, sentinel, "the key value")
+
+	home, path := fakeOpenClawHome(t, "#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$HOME/argv\"\ncat > \"$HOME/stdin\"\n")
+	cmd := exec.Command("bash", "-c", shell)
+	cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+path, "OPENAI_API_KEY="+sentinel)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("run extra auth sync: %v\n%s", err, out)
+	}
+	if strings.Contains(string(out), sentinel) {
+		t.Fatalf("key leaked to stdout/stderr: %s", out)
+	}
+	argv, err := os.ReadFile(filepath.Join(home, "argv"))
+	if err != nil {
+		t.Fatalf("openclaw was not called: %v", err)
+	}
+	if strings.Contains(string(argv), sentinel) {
+		t.Fatalf("key leaked into argv: %s", argv)
+	}
+	assertContains(t, string(argv), "--provider openai --profile-id openai:default", "pastes the openai profile")
+	stdinPath := filepath.Join(home, "stdin")
+	if stdin, _ := os.ReadFile(stdinPath); strings.TrimSpace(string(stdin)) != sentinel {
+		t.Fatalf("key not passed on stdin: %q", stdin)
+	}
+	err = filepath.WalkDir(home, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || p == stdinPath {
+			return err
+		}
+		if data, _ := os.ReadFile(p); strings.Contains(string(data), sentinel) {
+			t.Errorf("key written to %s", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk home: %v", err)
+	}
+}
+
+// failingPasteOpenClaw fails the paste for $FAIL_PROVIDER and records the
+// other pastes as $HOME/pasted-<provider>.
+const failingPasteOpenClaw = `#!/bin/sh
+provider=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--provider" ]; then provider="$arg"; fi
+  prev="$arg"
+done
+if [ "$provider" = "${FAIL_PROVIDER:-}" ]; then
+  cat >/dev/null
+  exit 1
+fi
+cat > "$HOME/pasted-$provider"
+`
+
+func TestExtraAPIKeyAuthSyncFailureIsNonFatal(t *testing.T) {
+	requireBashAndPython(t)
+	keys := multiProviderKeys()
+	run := func(t *testing.T, keyName string, providers []string, failProvider string) (home string, stderr string, err error) {
+		t.Helper()
+		shell := buildOpenClawLLMBootstrap(keys, keyName, "", providers).APIKeyAuthSync
+		home, path := fakeOpenClawHome(t, failingPasteOpenClaw)
+		cmd := exec.Command("bash", "-c", shell)
+		cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+path, "FAIL_PROVIDER="+failProvider,
+			"ANTHROPIC_API_KEY=sk-test-anthropic", "OPENAI_API_KEY=sk-test-openai")
+		var errBuf strings.Builder
+		cmd.Stderr = &errBuf
+		err = cmd.Run()
+		return home, errBuf.String(), err
+	}
+
+	t.Run("failing extra paste is non-fatal", func(t *testing.T) {
+		home, stderr, err := run(t, "anthropic-main", []string{"anthropic", "openai"}, "openai")
+		if err != nil {
+			t.Fatalf("joined auth sync failed: %v\n%s", err, stderr)
+		}
+		if pasted, _ := os.ReadFile(filepath.Join(home, "pasted-anthropic")); strings.TrimSpace(string(pasted)) != "sk-test-anthropic" {
+			t.Fatalf("initial anthropic key not pasted: %q", pasted)
+		}
+		assertContains(t, stderr, "[auth-sync] openai: paste failed", "logs the extra failure")
+	})
+	t.Run("failing extra paste alone is non-fatal", func(t *testing.T) {
+		_, stderr, err := run(t, "openai-main", []string{"openai", "anthropic"}, "anthropic")
+		if err != nil {
+			t.Fatalf("extras-only auth sync failed: %v\n%s", err, stderr)
+		}
+		assertContains(t, stderr, "[auth-sync] anthropic: paste failed", "logs the extra failure")
+	})
+	t.Run("failing initial paste is still fatal", func(t *testing.T) {
+		home, stderr, err := run(t, "anthropic-main", []string{"anthropic", "openai"}, "anthropic")
+		if err == nil {
+			t.Fatalf("expected the initial paste failure to fail the joined script\n%s", stderr)
+		}
+		if pasted, _ := os.ReadFile(filepath.Join(home, "pasted-openai")); strings.TrimSpace(string(pasted)) != "sk-test-openai" {
+			t.Fatalf("extra openai key not pasted first: %q", pasted)
+		}
+	})
+}
+
+func TestBuildOpenClawLLMBootstrapOrder(t *testing.T) {
+	keys := multiProviderKeys()
+	extraConfig := buildOpenClawExtraProviderConfig(true)
+
+	t.Run("anthropic initial with openai extra", func(t *testing.T) {
+		today := todayOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6")
+		b := buildOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"})
+		if b.ProviderConfig != extraConfig+"\n"+today.ProviderConfig {
+			t.Fatalf("ProviderConfig is not extra snippet + today's snippet:\n%s", b.ProviderConfig)
+		}
+		extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{"openai"})
+		if extraAuth == "" || b.APIKeyAuthSync != extraAuth+"\n"+today.APIKeyAuthSync {
+			t.Fatalf("APIKeyAuthSync is not extra block + today's block:\n%s", b.APIKeyAuthSync)
+		}
+		if b.OAuthAuthSync != today.OAuthAuthSync || b.OnboardFlags != today.OnboardFlags || b.Provider != today.Provider {
+			t.Fatalf("OAuthAuthSync, OnboardFlags or Provider changed: %+v", b)
+		}
+	})
+	t.Run("openai initial with anthropic extra", func(t *testing.T) {
+		today := todayOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5")
+		b := buildOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5", []string{"openai", "anthropic"})
+		if b.ProviderConfig != extraConfig+"\n"+today.ProviderConfig {
+			t.Fatalf("ProviderConfig is not extra snippet + today's snippet:\n%s", b.ProviderConfig)
+		}
+		if today.APIKeyAuthSync != "" {
+			t.Fatalf("today's openai auth sync is expected to be empty, got %q", today.APIKeyAuthSync)
+		}
+		if want := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{"anthropic"}); b.APIKeyAuthSync != want {
+			t.Fatalf("APIKeyAuthSync = %q, want the anthropic extra block only", b.APIKeyAuthSync)
+		}
+		if b.OAuthAuthSync != today.OAuthAuthSync || b.OnboardFlags != today.OnboardFlags || b.Provider != "openai" {
+			t.Fatalf("OAuthAuthSync, OnboardFlags or Provider changed: %+v", b)
+		}
+	})
+}
+
+func TestOpenClawLLMBootstrapSingleProviderIdentical(t *testing.T) {
+	for _, fx := range bootstrapGoldenFixtures() {
+		today := todayOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel)
+		for _, providers := range fx.providers {
+			if got := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, providers); got != today {
+				t.Errorf("%s with providers %q: bundle differs from today's builders", fx.name, providers)
+			}
+		}
+	}
+}
+
+func TestOpenClawProviderConfigExtraFailureIsNonFatal(t *testing.T) {
+	requireBashAndPython(t)
+	realPython, _ := exec.LookPath("python3")
+	snippet := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}).ProviderConfig
+	// python3 shim that fails for the snippet containing $FAIL_MARKER and runs
+	// the real interpreter otherwise.
+	shim := "#!/bin/bash\nscript=$(cat)\ncase \"$script\" in *\"$FAIL_MARKER\"*) exit 1 ;; esac\nprintf '%s\\n' \"$script\" | " + shellQuote(realPython) + " \"$@\"\n"
+	run := func(t *testing.T, failMarker string) error {
+		t.Helper()
+		home := t.TempDir()
+		bin := filepath.Join(home, "bin")
+		if err := os.MkdirAll(bin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bin, "python3"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", "-c", snippet)
+		cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+bin+":"+os.Getenv("PATH"), "FAIL_MARKER="+failMarker)
+		out, err := cmd.CombinedOutput()
+		if err == nil && !strings.Contains(string(out), "OpenClaw config patched") {
+			t.Fatalf("base snippet did not run:\n%s", out)
+		}
+		return err
+	}
+	if err := run(t, "OpenClaw extra providers registered"); err != nil {
+		t.Fatalf("failing extra provider config aborted the snippet: %v", err)
+	}
+	if err := run(t, "OpenClaw config patched"); err == nil {
+		t.Fatal("failing base provider config must still fail the snippet")
 	}
 }
 

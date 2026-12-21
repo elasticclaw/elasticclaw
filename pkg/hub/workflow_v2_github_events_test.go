@@ -147,8 +147,9 @@ func TestWorkflowV2GitHubCIAndReviewUseTypedRuntimeOnly(t *testing.T) {
 	t.Cleanup(gh.Close)
 
 	cfg := &types.HubConfig{
-		ClawToken:  "claw-token",
-		GitHubApps: []*types.GitHubAppConfig{{AppID: 1, PrivateKeyPEM: testGitHubAppPEM(t)}},
+		ClawToken:         "claw-token",
+		TrustedReviewBots: []string{"doomer-ai"},
+		GitHubApps:        []*types.GitHubAppConfig{{AppID: 1, PrivateKeyPEM: testGitHubAppPEM(t)}},
 		Factories: []*types.FactoryConfig{{Name: "token-scope", Integration: "github", Template: "elasticclaw",
 			Provider: "noop", Repos: []string{"org/api"}, WebhookSecret: "secret",
 			Trigger: &types.GitHubTrigger{On: "pull_request"}}},
@@ -261,6 +262,62 @@ func TestWorkflowV2GitHubCIAndReviewUseTypedRuntimeOnly(t *testing.T) {
 	}
 	if evidence != 3 || outbox != 1 || messages != 0 {
 		t.Fatalf("evidence/outbox/messages = %d/%d/%d", evidence, outbox, messages)
+	}
+	botInline := githubPRReviewCommentPayload{Action: "created"}
+	botInline.Comment.ID = 501
+	botInline.Comment.Body = "Bot finding"
+	botInline.Comment.CommitID = "head-1"
+	botInline.Comment.UpdatedAt = "2026-08-09T12:02:00Z"
+	botInline.Comment.User.Login = "doomer-ai[bot]"
+	botInline.Comment.User.Type = "Bot"
+	botInline.PullRequest.Number = 10
+	botInline.Repository.FullName = "org/api"
+	var feedbackBeforeBot int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workflow_v2_events WHERE run_id=? AND kind='review.feedback.received'`, run.ID).Scan(&feedbackBeforeBot); err != nil {
+		t.Fatal(err)
+	}
+	s.processWorkflowV2GitHubReviewCommentEvent(botInline)
+	var botFeedback int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workflow_v2_events WHERE run_id=? AND kind='review.feedback.received'`, run.ID).Scan(&botFeedback); err != nil {
+		t.Fatal(err)
+	}
+	if botFeedback != feedbackBeforeBot+1 {
+		t.Fatalf("configured bot inline feedback events = %d, want %d", botFeedback, feedbackBeforeBot+1)
+	}
+	s.hubCfg.TrustedReviewBots = nil
+	botInline.Comment.ID = 504
+	s.processWorkflowV2GitHubReviewCommentEvent(botInline)
+	var feedbackWithoutTrust int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workflow_v2_events WHERE run_id=? AND kind='review.feedback.received'`, run.ID).Scan(&feedbackWithoutTrust); err != nil {
+		t.Fatal(err)
+	}
+	if feedbackWithoutTrust != botFeedback {
+		t.Fatalf("unconfigured bot inline feedback events = %d, want unchanged at %d", feedbackWithoutTrust, botFeedback)
+	}
+	s.hubCfg.TrustedReviewBots = []string{"doomer-ai"}
+	issueComment := githubIssueCommentPayload{Action: "created"}
+	issueComment.Comment.ID = 502
+	issueComment.Comment.Body = "Issue comment must remain ignored"
+	issueComment.Comment.User.Login = "doomer-ai[bot]"
+	issueComment.Comment.User.Type = "Bot"
+	issueComment.Issue.Number = 10
+	issueComment.Repository.FullName = "org/api"
+	s.processWorkflowV2GitHubIssueCommentEvent(issueComment)
+	botApproval := review
+	botApproval.Review.ID = 503
+	botApproval.Review.State = "approved"
+	botApproval.Review.User.Login = "doomer-ai[bot]"
+	botApproval.Review.User.Type = "Bot"
+	s.processWorkflowV2GitHubReviewEvent(botApproval)
+	var botReviewEvidence, botFeedbackAfterDisallowed int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workflow_v2_evidence WHERE run_id=? AND domain='review' AND external_id='doomer-ai[bot]'`, run.ID).Scan(&botReviewEvidence); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM workflow_v2_events WHERE run_id=? AND kind='review.feedback.received'`, run.ID).Scan(&botFeedbackAfterDisallowed); err != nil {
+		t.Fatal(err)
+	}
+	if botReviewEvidence != 0 || botFeedbackAfterDisallowed != botFeedback {
+		t.Fatalf("bot review evidence/feedback after issue comment and approval = %d/%d", botReviewEvidence, botFeedbackAfterDisallowed)
 	}
 }
 
