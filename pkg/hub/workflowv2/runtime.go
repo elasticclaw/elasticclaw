@@ -252,6 +252,9 @@ func (s *Store) CreateRun(ctx context.Context, req CreateRunRequest) (Run, error
 			return Run{}, err
 		}
 	}
+	if err := scheduleSessionModelSwitch(ctx, tx, rwf.Workflow, runID, "initial", transitionID, rwf.Workflow.InitialState, now); err != nil {
+		return Run{}, err
+	}
 	if err := insertEventReceipt(ctx, tx, runID, eventID, "", typesv2.DispositionAccepted, 1, "", now); err != nil {
 		return Run{}, err
 	}
@@ -787,6 +790,11 @@ func (s *Store) applyTransition(ctx context.Context, tx *sql.Tx, runID string, s
 	if err := writeFacts(ctx, tx, runID, input.ID, ProducerEngine, input.Provenance, writes, now); err != nil {
 		return EventResult{}, err
 	}
+	// Leaving the state supersedes the session model switches of earlier
+	// entries that have not run yet; the destination plans its own.
+	if err := supersedeSessionModelSwitches(ctx, tx, runID, transitionID, now); err != nil {
+		return EventResult{}, err
+	}
 	// Terminal states end the run; do not schedule additional effects that would
 	// need to be materialized against a non-active run.
 	if !destination.Terminal {
@@ -797,6 +805,9 @@ func (s *Store) applyTransition(ctx context.Context, tx *sql.Tx, runID string, s
 			}
 		}
 		if err := scheduleEffects(ctx, tx, runID, "transition", transitionID, "transitions."+name+".effects", transitionDef.Effects, now); err != nil {
+			return EventResult{}, err
+		}
+		if err := scheduleSessionModelSwitch(ctx, tx, workflow, runID, "transition", transitionID, transitionDef.To, now); err != nil {
 			return EventResult{}, err
 		}
 		if destination.OnEnter != nil {
@@ -1177,20 +1188,74 @@ func matchingEventClause(workflow *typesv2.Workflow, kind, state string, facts m
 func scheduleEffects(ctx context.Context, tx *sql.Tx, runID, originType, originID, basePath string, effects []map[string]interface{}, now time.Time) error {
 	for index, effect := range effects {
 		for kind, payload := range effect {
-			definitionPath := fmt.Sprintf("%s[%d]", basePath, index)
-			key := effectKey(runID, originID, definitionPath)
-			payloadJSON, err := json.Marshal(payload)
-			if err != nil {
+			if err := insertPlannedEffect(ctx, tx, runID, originType, originID,
+				fmt.Sprintf("%s[%d]", basePath, index), kind, payload, now); err != nil {
 				return err
 			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO workflow_v2_effects(
-				id,run_id,origin_type,origin_id,definition_path,effect_key,kind,payload_json,status,created_at,updated_at
-			) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(effect_key) DO NOTHING`,
-				uuid.NewString(), runID, originType, originID, definitionPath, key, kind, string(payloadJSON), "planned", now.UnixMilli(), now.UnixMilli())
-			if err != nil {
-				return fmt.Errorf("schedule effect %s: %w", definitionPath, err)
-			}
 		}
+	}
+	return nil
+}
+
+// scheduleSessionModelSwitch plans the runtime session.model_switch effect of
+// one entry into state, when the workflow sets a model on any non-terminal
+// state. It is inserted on its own (not into the authored slice), so the
+// definition paths and keys of authored effects never shift. An empty model
+// resets the session to the default model.
+func scheduleSessionModelSwitch(ctx context.Context, tx *sql.Tx, workflow *typesv2.Workflow, runID, originType, originID, state string, now time.Time) error {
+	if !workflowUsesStageModels(workflow) {
+		return nil
+	}
+	st, ok := workflow.States[state]
+	if !ok || st.Terminal {
+		return nil
+	}
+	model := ""
+	if st.Model != nil {
+		model = *st.Model
+	}
+	return insertPlannedEffect(ctx, tx, runID, originType, originID, "states."+state+".model",
+		typesv2.EffectSessionModelSwitch, map[string]string{"state": state, "model": model}, now)
+}
+
+// workflowUsesStageModels reports whether any non-terminal state sets a model;
+// only such workflows switch the session model on state entry.
+func workflowUsesStageModels(workflow *typesv2.Workflow) bool {
+	if workflow == nil {
+		return false
+	}
+	for _, st := range workflow.States {
+		if !st.Terminal && st.Model != nil && *st.Model != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// supersedeSessionModelSwitches completes the not yet finished switch effects
+// of the run's earlier entries as succeeded/superseded, so the gate opens for
+// their siblings and a stale switch never runs after the transition. A running
+// switch is left to its worker, whose superseded check re-reads the run state.
+func supersedeSessionModelSwitches(ctx context.Context, tx *sql.Tx, runID, originID string, now time.Time) error {
+	_, err := tx.ExecContext(ctx, `UPDATE workflow_v2_effects SET status='succeeded',receipt_json=?,last_error='',
+		next_attempt_at=0,lease_owner='',lease_expires_at=0,updated_at=?
+		WHERE run_id=? AND kind=? AND origin_id<>? AND status IN ('planned','retryable_failed','unknown')`,
+		`{"status":"superseded"}`, now.UnixMilli(), runID, typesv2.EffectSessionModelSwitch, originID)
+	return err
+}
+
+func insertPlannedEffect(ctx context.Context, tx *sql.Tx, runID, originType, originID, definitionPath, kind string, payload interface{}, now time.Time) error {
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO workflow_v2_effects(
+		id,run_id,origin_type,origin_id,definition_path,effect_key,kind,payload_json,status,created_at,updated_at
+	) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(effect_key) DO NOTHING`,
+		uuid.NewString(), runID, originType, originID, definitionPath, effectKey(runID, originID, definitionPath),
+		kind, string(payloadJSON), "planned", now.UnixMilli(), now.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("schedule effect %s: %w", definitionPath, err)
 	}
 	return nil
 }

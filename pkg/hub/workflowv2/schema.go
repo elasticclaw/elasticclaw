@@ -323,6 +323,12 @@ func Migrate(db *sql.DB) error {
 	if err := addColumnIfMissing(db, "workflow_v2_effects", "postponed_subject", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return fmt.Errorf("workflow v2 migrate: %w", err)
 	}
+	// switch_attempts counts the session.model_switch attempts dispatched to a
+	// claw that had registered at least once; the hub's switch worker alone
+	// writes it, and at the cap the switch falls back to the default model.
+	if err := addColumnIfMissing(db, "workflow_v2_effects", "switch_attempts", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("workflow v2 migrate: %w", err)
+	}
 	if err := addColumnIfMissing(db, "workflow_v2_delivery_prs", "registered_only", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("workflow v2 migrate: %w", err)
 	}

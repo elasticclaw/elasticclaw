@@ -373,6 +373,64 @@ func TestContextTransitionDuringActivationKeepsInitialEffects(t *testing.T) {
 	}
 }
 
+const contextTransitionInitialEffectStageModelsYAML = `
+schema_version: 2
+name: context-initial-effect-models
+enabled: true
+initial_state: working
+states:
+  working:
+    phase: build
+    model: openai/gpt-5.5
+    on_enter:
+      effects:
+        - agent.task:
+            prompt: Update dependencies.
+  awaiting:
+    phase: review
+    model: anthropic/claude-haiku-4-5
+transitions:
+  context_ready:
+    from: working
+    on: context.bundle.ready
+    to: awaiting
+`
+
+// The context step carries the initial agent.task into the destination; with
+// stage models it must run on the destination's model, so it waits for the
+// destination entry's switch, not only for its own (superseded) one.
+func TestContextTransitionDuringActivationGatesCarriedEffectsOnDestinationSwitch(t *testing.T) {
+	ctx := context.Background()
+	db := openRuntimeDB(t)
+	store := workflowv2.NewStore(db)
+	run, err := store.CreateRun(ctx, workflowv2.CreateRunRequest{ID: "ctx-models", TenantID: "tenant-1", InitialClawID: "ctx-claw", ActivationPending: true,
+		WorkspaceYAML: []byte(deliveryWorkspaceYAML), WorkflowYAML: []byte(contextTransitionInitialEffectStageModelsYAML)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AssembleOrganizationContext(ctx, run.ID, workflowv2.KnowledgeResolverFunc(func(_ context.Context, _ workflowv2.Run, _ string, _ typesv2.KnowledgeSource) (typesv2.ContextBundleSource, error) {
+		return typesv2.ContextBundleSource{}, fmt.Errorf("unexpected knowledge resolution")
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteActivation(ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.GetRun(ctx, run.ID)
+	if err != nil || current.State != "awaiting" || current.Status != workflowv2.RunActive {
+		t.Fatalf("run=%+v err=%v", current, err)
+	}
+	sw := mustClaim(t, store, "worker-1")
+	if sw.Effect.Kind != typesv2.EffectSessionModelSwitch || sw.Effect.Payload["state"] != "awaiting" {
+		t.Fatalf("first claim = %s %v, want the awaiting switch ahead of the carried agent.task", sw.Effect.Kind, sw.Effect.Payload)
+	}
+	mustClaimNothing(t, store, "worker-2")
+	complete(t, store, sw, "worker-1", workflowv2.EffectSucceeded)
+	if task := mustClaim(t, store, "worker-2"); task.Effect.Kind != "agent.task" {
+		t.Fatalf("claim after the destination switch = %+v, want the carried agent.task", task.Effect)
+	}
+}
+
 const contextThenAdoptionWorkflowYAML = `
 schema_version: 2
 name: context-then-adoption
