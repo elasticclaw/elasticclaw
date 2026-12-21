@@ -1,6 +1,6 @@
 "use client"
 
-import { useParams, usePathname, useRouter } from "next/navigation"
+import { useParams, usePathname } from "next/navigation"
 import React, { useEffect, useState, useCallback, useRef } from "react"
 import { getHubUrl } from "@/lib/hub-url"
 import { getAuthToken } from "@/lib/auth-storage"
@@ -294,10 +294,18 @@ async function fetchModelAuthLogin(id: string): Promise<ModelAuthLoginJob> {
 // Sentinel value used in static-export paths to represent "select first workspace"
 const WORKSPACE_PLACEHOLDER = "_workspace"
 
+// Settings sections share one shell, so moving between them goes through the
+// history API, which keeps it mounted (Next still syncs usePathname). A router
+// navigation remounts the page, and for workspace paths, which the static
+// export cannot prerender, it reloads the whole document.
+function navigateSettings(path: string, mode: "push" | "replace" = "push") {
+  if (mode === "replace") window.history.replaceState(null, "", path)
+  else window.history.pushState(null, "", path)
+}
+
 export default function SettingsSectionPage() {
   const params = useParams()
   const pathname = usePathname()
-  const router = useRouter()
   const paramParts = Array.isArray(params.parts) ? params.parts : []
   const pathnameParts = pathname
     .split("/")
@@ -321,13 +329,13 @@ export default function SettingsSectionPage() {
   //   - Placeholder without workspace loaded yet → handled by workspace selection effect
   useEffect(() => {
     if (parts.length > 2) {
-      router.replace("/settings/workspaces")
+      navigateSettings("/settings/workspaces", "replace")
       return
     }
     if (!isValidSection(rawSection)) {
-      router.replace("/settings/workspaces")
+      navigateSettings("/settings/workspaces", "replace")
     }
-  }, [parts.length, rawSection, router])
+  }, [parts.length, rawSection])
 
   const [settings, setSettings] = useState<SettingsData | null>(null)
   const [saving, setSaving] = useState(false)
@@ -391,9 +399,9 @@ export default function SettingsSectionPage() {
     const target = section === "workspaces" ? workspaceBase : `${workspaceBase}/${section}`
     const needsRedirect = (!routeWorkspace && selectedWorkspace) || routeHasOverviewSlug || firstPartIsPlaceholder
     if (needsRedirect) {
-      router.replace(target)
+      navigateSettings(target, "replace")
     }
-  }, [firstPartIsPlaceholder, routeHasOverviewSlug, routeWorkspace, router, section, selectedWorkspace, workspaces])
+  }, [firstPartIsPlaceholder, routeHasOverviewSlug, routeWorkspace, section, selectedWorkspace, workspaces])
 
   // runSave patches the settings and re-fetches them, returning null on success
   // or the message to show. The re-fetch is not optional bookkeeping: every
@@ -508,11 +516,18 @@ export default function SettingsSectionPage() {
     }
     return `/settings/${id}`
   }
+  // Banners belong to the section that raised them.
+  const openSettingsPath = (path: string) => {
+    setError("")
+    setSuccess("")
+    setDrawerOpen(false)
+    navigateSettings(path)
+  }
   const selectWorkspace = (workspace: string) => {
     setSelectedWorkspace(workspace)
     const targetSection = WORKSPACE_SECTIONS.has(section) ? section : "workspaces"
     const workspaceBase = `/settings/${encodeURIComponent(workspace)}`
-    router.push(targetSection === "workspaces" ? workspaceBase : `${workspaceBase}/${targetSection}`)
+    openSettingsPath(targetSection === "workspaces" ? workspaceBase : `${workspaceBase}/${targetSection}`)
   }
 
   const sidebar = (
@@ -543,7 +558,12 @@ export default function SettingsSectionPage() {
                 key={id}
                 href={settingsHref(id)}
                 aria-current={section === id ? "page" : undefined}
-                onClick={() => setDrawerOpen(false)}
+                onClick={(event) => {
+                  // Modified clicks keep the browser's behaviour (new tab, download).
+                  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+                  event.preventDefault()
+                  openSettingsPath(settingsHref(id))
+                }}
                 className={sidebarItemClass(section === id)}
               >
                 {label}
