@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/elasticclaw/elasticclaw/pkg/types"
 	typesv2 "github.com/elasticclaw/elasticclaw/pkg/types/v2"
 )
 
@@ -442,4 +444,159 @@ func TestAgentTaskForwardsActivityToHub(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+func TestBridgeRegistrationAdvertisesSessionModel(t *testing.T) {
+	legacy := bridgeRegistration(false)
+	control := bridgeRegistration(true)
+	for name, registration := range map[string]typesv2.BridgeRegistration{"legacy": legacy, "control": control} {
+		if !slices.Contains(registration.Capabilities, types.CapabilitySessionModel) {
+			t.Fatalf("%s registration capabilities = %v, want %q", name, registration.Capabilities, types.CapabilitySessionModel)
+		}
+	}
+	if !slices.Equal(legacy.Protocols, []string{typesv2.ProtocolConversationV1}) ||
+		!slices.Equal(control.Protocols, []string{typesv2.ProtocolConversationV1, typesv2.ProtocolControlV2}) {
+		t.Fatalf("protocols changed: legacy=%v control=%v", legacy.Protocols, control.Protocols)
+	}
+	for _, capability := range []string{"workflow.snapshot", "agent.task", "delivery.manifest", "local.control"} {
+		if !slices.Contains(control.Capabilities, capability) {
+			t.Fatalf("control registration lost %q: %v", capability, control.Capabilities)
+		}
+		if slices.Contains(legacy.Capabilities, capability) {
+			t.Fatalf("legacy registration advertises control capability %q", capability)
+		}
+	}
+	if err := typesv2.ValidateBridgeForWorkflow("2", legacy); err == nil {
+		t.Fatal("legacy registration accepted for a v2 workflow")
+	}
+	if err := typesv2.ValidateBridgeForWorkflow("2", control); err != nil {
+		t.Fatalf("control registration rejected for a v2 workflow: %v", err)
+	}
+}
+
+// startControlTask assigns one agent task to a supervisor driving gs and
+// returns the store holding its lifecycle events.
+func startControlTask(t *testing.T, gs *gatewaySession, taskID string) (*bridgeControlStore, workflowControlBinding) {
+	t.Helper()
+	store := openTestBridgeControlStore(t)
+	binding := workflowControlBinding{RunID: "run-" + taskID, AttemptID: "attempt-" + taskID}
+	supervisor := newControlSupervisor(context.Background(), "ws://invalid", "claw", "token", bridgeRegistration(true), store)
+	supervisor.binding = &binding
+	supervisor.snapshot = &typesv2.WorkflowSnapshot{RunID: binding.RunID, AttemptID: binding.AttemptID, StateVersion: 4}
+	supervisor.setGatewaySession(gs)
+	task := typesv2.AgentTask{ID: taskID, RunID: binding.RunID, AttemptID: binding.AttemptID,
+		State: "research", StateVersion: 4, Status: typesv2.AgentTaskAssigned, Instructions: "Research it.",
+		Deadline: time.Now().Add(time.Minute)}
+	payload, _ := json.Marshal(task)
+	version := task.StateVersion
+	envelope := typesv2.ControlEnvelope{ProtocolVersion: typesv2.ControlProtocolVersion,
+		MessageID: "assign-" + taskID, Kind: typesv2.MessageAgentTaskAssign, RunID: binding.RunID,
+		AttemptID: binding.AttemptID, TaskID: task.ID, ExpectedStateVersion: &version, Payload: payload}
+	if _, accepted, err := supervisor.acceptHubEnvelope(context.Background(), binding, envelope); err != nil || accepted == nil {
+		t.Fatalf("accept assignment: task=%#v err=%v", accepted, err)
+	}
+	supervisor.startTask(context.Background(), binding, envelope.MessageID, task)
+	return store, binding
+}
+
+// awaitTaskEvents polls the outbox until an event of kind is present and
+// returns every event kind so far.
+func awaitTaskEvents(t *testing.T, store *bridgeControlStore, binding workflowControlBinding, kinds ...typesv2.ControlMessageKind) []typesv2.ControlMessageKind {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		ready, err := store.ready(binding, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var seen []typesv2.ControlMessageKind
+		found := false
+		for _, event := range ready {
+			seen = append(seen, event.Kind)
+			found = found || slices.Contains(kinds, event.Kind)
+		}
+		if found {
+			return seen
+		}
+	}
+	t.Fatalf("task never emitted %v", kinds)
+	return nil
+}
+
+func countKind(kinds []typesv2.ControlMessageKind, kind typesv2.ControlMessageKind) int {
+	n := 0
+	for _, k := range kinds {
+		if k == kind {
+			n++
+		}
+	}
+	return n
+}
+
+// T-B1.24
+func TestExecuteTaskUsesTurnFallback(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	fg := newFakeGateway(t)
+	fg.on("sessions.send", gwStep{turnError: unknownGPT4}, gwStep{reply: "task done"})
+	gs, acks, gen := armedSession(t, fg)
+	store, binding := startControlTask(t, gs, "task-fallback")
+
+	kinds := awaitTaskEvents(t, store, binding, typesv2.MessageAgentTaskCompleted, typesv2.MessageAgentTaskFailed)
+	if countKind(kinds, typesv2.MessageAgentTaskCompleted) != 1 || countKind(kinds, typesv2.MessageAgentTaskFailed) != 0 {
+		t.Fatalf("task events = %v, want exactly one agent.task.completed and no failure", kinds)
+	}
+	fg.assertMethods(t, "sessions.patch", "sessions.send", "sessions.patch", "sessions.send")
+	if got := acks.all(); len(got) != 1 || got[0].Source != types.SessionModelSourceTurn || !got[0].FellBack || got[0].Generation != gen {
+		t.Fatalf("acks = %+v, want one turn fallback", got)
+	}
+}
+
+// T-B1.26
+func TestExecuteTaskWaitsForSessionModelBarrier(t *testing.T) {
+	t.Run("pending switch", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		fg := newFakeGateway(t)
+		release := make(chan struct{})
+		fg.on("sessions.patch", gwStep{release: release})
+		gs := fg.dial(t, "session-1")
+		hub := startHubLoop(t, gs, &msgQueue{})
+		gen := testGeneration()
+
+		// The reset queues behind a slow switch without holding a session
+		// lock, so only the barrier holds the task back.
+		hub.send(t, "session_model", hubModelPayload(modelGPT55, gen))
+		hub.send(t, "session_model", hubModelPayload("", gen+1))
+		fg.waitFor(t, "sessions.patch", 1)
+		// The pong proves the bridge read loop handled both frames.
+		pingCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := hub.conn.Ping(pingCtx); err != nil {
+			t.Fatal(err)
+		}
+
+		store, binding := startControlTask(t, gs, "task-barrier")
+		awaitTaskEvents(t, store, binding, typesv2.MessageAgentTaskStarted)
+		// Give a task that ignored the barrier time to reach the gateway.
+		time.Sleep(100 * time.Millisecond)
+		fg.assertMethods(t, "sessions.patch")
+		close(release)
+
+		kinds := awaitTaskEvents(t, store, binding, typesv2.MessageAgentTaskCompleted, typesv2.MessageAgentTaskFailed)
+		if countKind(kinds, typesv2.MessageAgentTaskCompleted) != 1 {
+			t.Fatalf("task events = %v, want completed", kinds)
+		}
+		fg.assertMethods(t, "sessions.patch", "sessions.patch", "sessions.send")
+		assertPatch(t, fg.recorded()[1], "session-1", "")
+	})
+
+	t.Run("no pending switch", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		fg := newFakeGateway(t)
+		gs := fg.dial(t, "session-1")
+		store, binding := startControlTask(t, gs, "task-immediate")
+		kinds := awaitTaskEvents(t, store, binding, typesv2.MessageAgentTaskCompleted, typesv2.MessageAgentTaskFailed)
+		if countKind(kinds, typesv2.MessageAgentTaskCompleted) != 1 {
+			t.Fatalf("task events = %v, want completed", kinds)
+		}
+		fg.assertMethods(t, "sessions.send")
+	})
 }

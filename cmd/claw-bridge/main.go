@@ -359,7 +359,27 @@ type deviceIdentity struct {
 
 type bridgeSessionFile struct {
 	SessionKey string `json:"sessionKey"`
+	bridgeModelState
 }
+
+// bridgeModelState is the persisted session model intent. Generation 0 means
+// the bridge never received a session_model, so nothing is re-applied.
+type bridgeModelState struct {
+	Model              string `json:"model,omitempty"`
+	Generation         int64  `json:"generation,omitempty"`
+	AppliedModel       string `json:"applied_model,omitempty"`
+	AppliedGeneration  int64  `json:"applied_generation,omitempty"`
+	FellBackGeneration int64  `json:"fell_back_generation,omitempty"`
+	FellBackClass      string `json:"fell_back_class,omitempty"`
+}
+
+// maxModelGenerationSkew bounds a persisted generation: hub generations are
+// wall-clock nanoseconds, so anything further ahead is treated as corrupt.
+const maxModelGenerationSkew = 24 * time.Hour
+
+// sessionFileMu serializes every reader and writer of bridge-session.json so
+// a session-key save and a model save never lose each other's fields.
+var sessionFileMu sync.Mutex
 
 type cliAuthBundle struct {
 	Files map[string]string `json:"files"`
@@ -378,31 +398,73 @@ func bridgeSessionPath() (string, error) {
 }
 
 func loadBridgeSession() string {
+	sessionFileMu.Lock()
+	defer sessionFileMu.Unlock()
+	return readBridgeSessionFileLocked().SessionKey
+}
+
+// loadBridgeModel returns the persisted model intent, clearing it when a
+// generation lies implausibly far in the future.
+func loadBridgeModel() bridgeModelState {
+	sessionFileMu.Lock()
+	defer sessionFileMu.Unlock()
+	state := readBridgeSessionFileLocked().bridgeModelState
+	limit := time.Now().Add(maxModelGenerationSkew).UnixNano()
+	if state.Generation > limit || state.AppliedGeneration > limit || state.FellBackGeneration > limit {
+		log.Printf("[session] persisted model generation is in the future; clearing model intent")
+		return bridgeModelState{}
+	}
+	return state
+}
+
+// readBridgeSessionFileLocked returns zero values for a missing or invalid
+// file. Caller holds sessionFileMu.
+func readBridgeSessionFileLocked() bridgeSessionFile {
 	path, err := bridgeSessionPath()
 	if err != nil {
-		return ""
+		return bridgeSessionFile{}
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return ""
+		return bridgeSessionFile{}
 	}
 	var f bridgeSessionFile
 	if err := json.Unmarshal(data, &f); err != nil {
-		return ""
+		return bridgeSessionFile{}
 	}
-	return f.SessionKey
+	return f
 }
 
-func saveBridgeSession(key string) {
+// updateBridgeSessionFile read-modify-writes bridge-session.json under
+// sessionFileMu.
+func updateBridgeSessionFile(update func(*bridgeSessionFile)) {
+	sessionFileMu.Lock()
+	defer sessionFileMu.Unlock()
 	path, err := bridgeSessionPath()
 	if err != nil {
 		log.Printf("[session] failed to resolve session path: %v", err)
 		return
 	}
-	data, _ := json.Marshal(bridgeSessionFile{SessionKey: key})
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	f := readBridgeSessionFileLocked()
+	update(&f)
+	data, _ := json.Marshal(f)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		log.Printf("[session] failed to save session: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
 		log.Printf("[session] failed to save session: %v", err)
 	}
+}
+
+func saveBridgeSession(key string) {
+	updateBridgeSessionFile(func(f *bridgeSessionFile) { f.SessionKey = key })
+}
+
+// saveBridgeModel persists the model intent, preserving the session key.
+func saveBridgeModel(state bridgeModelState) {
+	updateBridgeSessionFile(func(f *bridgeSessionFile) { f.bridgeModelState = state })
 }
 
 // ─── openclaw gateway client ─────────────────────────────────────────────────
@@ -413,6 +475,11 @@ type gatewayClient struct {
 	password string // gateway auth password (may be empty for token auth)
 	device   *deviceIdentity
 	home     string
+
+	// onModelAck reports bridge-initiated session_model_ack frames (reapply
+	// and turn). Copied into each gatewaySession; runHubLoop swaps in the live
+	// hub writer.
+	onModelAck func(types.SessionModelAck)
 }
 
 func loadGatewayClient(ctx context.Context, addr string) (*gatewayClient, error) {
@@ -1319,6 +1386,28 @@ type gatewaySession struct {
 	// ready is true once the gateway session is established and ready for messages
 	readyMu sync.RWMutex
 	ready   bool
+
+	// Session model intent (desired), what the gateway last accepted (applied)
+	// and the generation of the last bridge-side fallback. Lock order:
+	// reconnectMu → modelMu and sendMu → modelMu; never the reverse.
+	modelMu       sync.Mutex
+	desiredModel  string
+	desiredGen    int64
+	appliedModel  string
+	appliedGen    int64
+	fellBackGen   int64
+	fellBackClass string
+	// probe marks the first turn after a non-null patch; probeSeq numbers arms.
+	probe    *modelProbe
+	probeSeq uint64
+
+	// lastSwitchDone closes when the latest session_model read from the hub has
+	// been handled; turns read after it wait on it (conversation and control).
+	switchMu       sync.Mutex
+	lastSwitchDone chan struct{}
+
+	onModelAckMu sync.Mutex
+	onModelAck   func(types.SessionModelAck)
 }
 
 type gatewayUsage struct {
@@ -1340,6 +1429,8 @@ func newGatewaySession(ctx context.Context, client *gatewayClient, attemptTimeou
 		client:  client,
 		pending: make(map[string]chan gwFrame),
 	}
+	gs.restoreModelState(loadBridgeModel())
+	gs.onModelAck = client.onModelAck
 
 	// The startup handshake must be bounded, but the read loop is permanent.
 	// Keep their contexts separate: readLoop exits permanently when its context
@@ -1383,6 +1474,324 @@ func (gs *gatewaySession) connect(ctx context.Context) error {
 	gs.conn = conn
 	gs.connMu.Unlock()
 	return nil
+}
+
+func (gs *gatewaySession) setOnModelAck(fn func(types.SessionModelAck)) {
+	gs.onModelAckMu.Lock()
+	gs.onModelAck = fn
+	gs.onModelAckMu.Unlock()
+}
+
+// reportModelAck delivers a bridge-initiated session_model_ack. Never call it
+// while holding modelMu: the writer may block on the hub socket.
+func (gs *gatewaySession) reportModelAck(ack types.SessionModelAck) {
+	gs.onModelAckMu.Lock()
+	fn := gs.onModelAck
+	gs.onModelAckMu.Unlock()
+	if fn != nil {
+		fn(ack)
+	}
+}
+
+// sessionModelAckWriter writes an ack through write, queueing it for replay
+// on the next hub connection when the write fails.
+func sessionModelAckWriter(queue *msgQueue, write func(hubMsg) error) func(types.SessionModelAck) {
+	return func(ack types.SessionModelAck) {
+		msg := hubMsg{Type: "session_model_ack", Payload: mustJSON(ack)}
+		if write != nil {
+			if err := write(msg); err == nil {
+				return
+			}
+		}
+		log.Printf("[session-model] hub unavailable, queuing %s ack for replay", ack.Source)
+		queue.pushControl(msg)
+	}
+}
+
+// restoreModelState loads persisted intent into memory before the first
+// session is created or restored.
+func (gs *gatewaySession) restoreModelState(state bridgeModelState) {
+	gs.modelMu.Lock()
+	defer gs.modelMu.Unlock()
+	gs.desiredModel, gs.desiredGen = state.Model, state.Generation
+	gs.appliedModel, gs.appliedGen = state.AppliedModel, state.AppliedGeneration
+	gs.fellBackGen, gs.fellBackClass = state.FellBackGeneration, state.FellBackClass
+}
+
+var closedSwitchBarrier = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
+// switchBarrier returns the channel that closes once every session_model read
+// so far has been handled.
+func (gs *gatewaySession) switchBarrier() <-chan struct{} {
+	gs.switchMu.Lock()
+	defer gs.switchMu.Unlock()
+	if gs.lastSwitchDone == nil {
+		return closedSwitchBarrier
+	}
+	return gs.lastSwitchDone
+}
+
+// installSwitchBarrier chains a new switch after the previous one: the caller
+// waits on prev before switching and closes done afterwards.
+func (gs *gatewaySession) installSwitchBarrier() (prev <-chan struct{}, done chan struct{}) {
+	gs.switchMu.Lock()
+	defer gs.switchMu.Unlock()
+	prev = gs.lastSwitchDone
+	if prev == nil {
+		prev = closedSwitchBarrier
+	}
+	done = make(chan struct{})
+	gs.lastSwitchDone = done
+	return prev, done
+}
+
+// sessionModelDeadline bounds handleSessionModel, below the hub's 30 s wait.
+var sessionModelDeadline = 25 * time.Second
+
+// sessionModelErrorMaxRunes caps gateway text carried in a session_model_ack.
+const sessionModelErrorMaxRunes = 300
+
+// modelProbe is armed by a successful non-null patch: a classified model error
+// on the first turn that starts afterwards makes the bridge fall back.
+type modelProbe struct {
+	gen      int64
+	model    string
+	armedSeq uint64
+}
+
+// armProbeLocked arms the probe for gen/model. Caller holds modelMu.
+func (gs *gatewaySession) armProbeLocked(gen int64, model string) {
+	gs.probeSeq++
+	gs.probe = &modelProbe{gen: gen, model: model, armedSeq: gs.probeSeq}
+}
+
+// turnInFlight reports whether a turn is running, so a patch applies from the
+// next turn only.
+func (gs *gatewaySession) turnInFlight() bool {
+	gs.infMu.RLock()
+	defer gs.infMu.RUnlock()
+	return gs.inFlight != nil || gs.turnMessageID != ""
+}
+
+// waitReady polls IsReady until it is true or ctx ends.
+func (gs *gatewaySession) waitReady(ctx context.Context) bool {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for !gs.IsReady() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+	return true
+}
+
+// sessionModelPatchParams builds sessions.patch params; an empty model resets
+// the session to the configured default (model:null).
+func sessionModelPatchParams(key, model string) map[string]interface{} {
+	params := map[string]interface{}{"key": key, "model": nil}
+	if model != "" {
+		params["model"] = model
+	}
+	return params
+}
+
+// isGatewayTransportError reports whether a failed gateway request never got a
+// gateway answer: a write or read failure, the caller's deadline, or the
+// gateway_disconnected frame synthesized by failPendingRequests.
+func isGatewayTransportError(resp gwFrame, err error) bool {
+	if err == nil {
+		return false
+	}
+	return resp.Type == "" || (resp.Error != nil && resp.Error.Code == "gateway_disconnected")
+}
+
+// gatewayErrorText prefers the gateway's own message over the wrapped error.
+func gatewayErrorText(resp gwFrame, err error) string {
+	text := err.Error()
+	if resp.Error != nil && resp.Error.Message != "" {
+		text = resp.Error.Message
+	}
+	return truncateRunes(text, sessionModelErrorMaxRunes)
+}
+
+func truncateRunes(s string, n int) string {
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+// resolvedSessionModel extracts the model the gateway resolved from a
+// sessions.patch response (display only).
+func resolvedSessionModel(payload json.RawMessage) string {
+	var res struct {
+		Resolved struct {
+			Model         string `json:"model"`
+			ModelProvider string `json:"modelProvider"`
+		} `json:"resolved"`
+	}
+	if json.Unmarshal(payload, &res) != nil {
+		return ""
+	}
+	if res.Resolved.ModelProvider != "" && res.Resolved.Model != "" && !strings.Contains(res.Resolved.Model, "/") {
+		return res.Resolved.ModelProvider + "/" + res.Resolved.Model
+	}
+	return res.Resolved.Model
+}
+
+// handleSessionModel applies a hub session_model request to the current
+// session and returns the ack to write back. It persists the intent before
+// patching so a session created later re-applies it. It holds reconnectMu so
+// a reconnect cannot install a connection while the request is handled.
+func (gs *gatewaySession) handleSessionModel(ctx context.Context, p types.SessionModelPayload) types.SessionModelAck {
+	ctx, cancel := context.WithTimeout(ctx, sessionModelDeadline)
+	defer cancel()
+	ack := types.SessionModelAck{RequestID: p.RequestID, Source: types.SessionModelSourceRequest, Generation: p.Generation}
+	model := ""
+	if p.Model != nil {
+		model = *p.Model
+	}
+
+	gs.waitReady(ctx)
+
+	// A reconnect re-applies the intent on its new connection and only then
+	// installs it; patching the old one meanwhile could fail and leave the
+	// installed session on the older intent. Wait for the install instead.
+	gs.reconnectMu.Lock()
+	defer gs.reconnectMu.Unlock()
+	gs.modelMu.Lock()
+	if p.Model != nil && p.Generation <= gs.fellBackGen {
+		// A re-send of an intent the bridge already fell back from must not
+		// resurrect it; report the fallback so the hub can reconcile.
+		ack.OK, ack.Status, ack.Generation = true, types.SessionModelStatusStale, gs.desiredGen
+		ack.FellBack, ack.ErrorClass = true, gs.fellBackClass
+		gs.modelMu.Unlock()
+		return ack
+	}
+	if p.Generation < gs.desiredGen {
+		ack.OK, ack.Status, ack.Generation = true, types.SessionModelStatusStale, gs.desiredGen
+		gs.modelMu.Unlock()
+		return ack
+	}
+	gs.desiredModel, gs.desiredGen = model, p.Generation
+	gs.probe = nil
+	gs.persistModelLocked()
+	if !gs.IsReady() {
+		gs.modelMu.Unlock()
+		ack.Transient = true
+		ack.Error = "gateway session not ready"
+		return ack
+	}
+	pending := gs.turnInFlight()
+	resp, err := gs.sendReq(ctx, "sessions.patch", sessionModelPatchParams(gs.getSessionKey(), model))
+	if err != nil {
+		ack.Error = gatewayErrorText(resp, err)
+		if isGatewayTransportError(resp, err) {
+			gs.modelMu.Unlock()
+			ack.Transient = true
+			return ack
+		}
+		gs.desiredModel, gs.desiredGen = gs.appliedModel, gs.appliedGen
+		gs.persistModelLocked()
+		gs.modelMu.Unlock()
+		ack.ErrorClass = types.SessionModelErrorPatchRejected
+		log.Printf("[session-model] gateway rejected model for generation %d", p.Generation)
+		return ack
+	}
+	gs.appliedModel, gs.appliedGen = model, p.Generation
+	if model != "" {
+		gs.armProbeLocked(p.Generation, model)
+	}
+	gs.persistModelLocked()
+	gs.modelMu.Unlock()
+
+	go gs.refreshContextUsage(context.Background())
+	ack.OK, ack.Status = true, types.SessionModelStatusApplied
+	if pending {
+		ack.Status = types.SessionModelStatusPending
+	}
+	ack.Model = resolvedSessionModel(resp.Payload)
+	log.Printf("[session-model] %s generation %d (stage %q)", ack.Status, p.Generation, p.StageID)
+	return ack
+}
+
+// reapplyModel patches the persisted intent onto a new or restored session
+// before it serves a turn; send issues the request on the connection the
+// session will use. Nothing is sent before the first session_model
+// (generation 0). A failed re-apply never blocks the session.
+func (gs *gatewaySession) reapplyModel(ctx context.Context, key string, send func(context.Context, string, interface{}) (gwFrame, error)) {
+	gs.modelMu.Lock()
+	if gs.desiredGen == 0 {
+		gs.modelMu.Unlock()
+		return
+	}
+	model, gen := gs.desiredModel, gs.desiredGen
+	resp, err := send(ctx, "sessions.patch", sessionModelPatchParams(key, model))
+	if err != nil {
+		if isGatewayTransportError(resp, err) || model == "" {
+			gs.modelMu.Unlock()
+			log.Printf("[session-model] re-apply of generation %d not applied; kept for the next session event: %v", gen, err)
+			return
+		}
+		// The gateway rejected the stage model: run this session on the
+		// default and never resurrect the model at this generation.
+		errText := gatewayErrorText(resp, err)
+		if _, nullErr := send(ctx, "sessions.patch", sessionModelPatchParams(key, "")); nullErr != nil {
+			log.Printf("[session-model] reset after rejected re-apply failed: %v", nullErr)
+		}
+		gs.desiredModel, gs.desiredGen = "", gen
+		gs.appliedModel, gs.appliedGen = "", gen
+		gs.fellBackGen, gs.fellBackClass = gen, types.SessionModelErrorPatchRejected
+		gs.probe = nil
+		gs.persistModelLocked()
+		gs.modelMu.Unlock()
+		log.Printf("[session-model] gateway rejected re-apply of generation %d; fell back to the default model", gen)
+		gs.reportModelAck(types.SessionModelAck{
+			Source:     types.SessionModelSourceReapply,
+			Generation: gen,
+			Status:     types.SessionModelStatusFellBack,
+			FellBack:   true,
+			ErrorClass: types.SessionModelErrorPatchRejected,
+			Model:      model,
+			Error:      errText,
+		})
+		return
+	}
+	gs.appliedModel, gs.appliedGen = model, gen
+	if model != "" {
+		gs.armProbeLocked(gen, model)
+	}
+	gs.persistModelLocked()
+	gs.modelMu.Unlock()
+	log.Printf("[session-model] re-applied generation %d", gen)
+	gs.reportModelAck(types.SessionModelAck{
+		Source:     types.SessionModelSourceReapply,
+		Generation: gen,
+		OK:         true,
+		Status:     types.SessionModelStatusReapplied,
+	})
+}
+
+// persistModelLocked writes the in-memory model state. Caller holds modelMu.
+func (gs *gatewaySession) persistModelLocked() {
+	saveBridgeModel(bridgeModelState{
+		Model:              gs.desiredModel,
+		Generation:         gs.desiredGen,
+		AppliedModel:       gs.appliedModel,
+		AppliedGeneration:  gs.appliedGen,
+		FellBackGeneration: gs.fellBackGen,
+		FellBackClass:      gs.fellBackClass,
+	})
 }
 
 func (gs *gatewaySession) getSessionKey() string {
@@ -1561,6 +1970,7 @@ func (gs *gatewaySession) initSession(ctx context.Context) error {
 		if err == nil {
 			log.Printf("[session] restored existing session: %s", key)
 			gs.setSessionKey(key)
+			gs.reapplyModel(ctx, key, gs.sendReq)
 			if err := gs.subscribe(ctx); err != nil {
 				return err
 			}
@@ -1585,6 +1995,7 @@ func (gs *gatewaySession) initSession(ctx context.Context) error {
 	gs.setSessionKey(payload.Key)
 	saveBridgeSession(payload.Key)
 	log.Printf("[session] created new session: %s", gs.getSessionKey())
+	gs.reapplyModel(ctx, payload.Key, gs.sendReq)
 
 	if err := gs.subscribe(ctx); err != nil {
 		return err
@@ -1639,6 +2050,9 @@ func (gs *gatewaySession) createFreshSessionOnConn(ctx context.Context, conn *we
 	}
 	gs.setSessionKey(payload.Key)
 	saveBridgeSession(payload.Key)
+	gs.reapplyModel(ctx, payload.Key, func(callCtx context.Context, method string, params interface{}) (gwFrame, error) {
+		return sendReqOnConn(callCtx, conn, method, params)
+	})
 	if err := gs.subscribeOnConn(ctx, conn); err != nil {
 		return err
 	}
@@ -1673,6 +2087,11 @@ func (gs *gatewaySession) reconnectGateway(ctx context.Context, expectedOld *web
 	if gs.getSessionKey() != "" {
 		if err := gs.subscribeOnConn(ctx, conn); err == nil {
 			createdFresh = false
+			// Same key on a new connection: re-assert the intent before the
+			// connection is installed and serves a turn.
+			gs.reapplyModel(ctx, previousKey, func(callCtx context.Context, method string, params interface{}) (gwFrame, error) {
+				return sendReqOnConn(callCtx, conn, method, params)
+			})
 		} else {
 			log.Printf("[gateway] re-subscribe failed after reconnect: %v", err)
 			if !isMissingGatewaySessionError(err) {
@@ -2811,6 +3230,7 @@ func (gs *gatewaySession) createFreshSession(ctx context.Context, reason string)
 	}
 	gs.setSessionKey(payload.Key)
 	saveBridgeSession(payload.Key)
+	gs.reapplyModel(ctx, payload.Key, gs.sendReq)
 	if err := gs.subscribe(ctx); err != nil {
 		return err
 	}
@@ -3177,12 +3597,154 @@ func sessionLockConflictProbeBudget() time.Duration {
 }
 
 // SendMessage sends a user message to the persistent session, streams chunks
-// via onChunk, and returns the full response text.
+// via onChunk, and returns the full response text. The first turn after a
+// stage model was patched is probed: a model error on it resets the session to
+// the default model and re-runs the same message once.
 func (gs *gatewaySession) SendMessage(ctx context.Context, message, messageID string, onChunk func(string), onActivity func(agentActivity)) (string, error) {
-	// Serialise: only one message in flight at a time
+	// Serialise: only one message in flight at a time, across both attempts.
 	gs.sendMu.Lock()
 	defer gs.sendMu.Unlock()
 	defer gs.branches.trigger()
+	probe := gs.takeProbeAtTurnStart()
+	if probe == nil {
+		return gs.sendMessageLocked(ctx, message, messageID, onChunk, onActivity)
+	}
+	out := &turnEmissions{}
+	reply, err := gs.sendMessageLocked(ctx, message, messageID, out.wrapChunk(onChunk), out.wrapActivity(onActivity))
+	if err == nil {
+		gs.clearProbe(probe)
+		return reply, err
+	}
+	class, ok := types.ClassifySessionModelError(err.Error())
+	if !ok || isSessionRecoveryError(err) {
+		// Limits, 429/5xx, timeouts, transport and session recovery are never
+		// fallback triggers.
+		gs.clearProbe(probe)
+		return reply, err
+	}
+	if !gs.fallBackToDefault(probe, class, err) {
+		return reply, err
+	}
+	if out.any.Load() {
+		// The failed attempt already streamed output or ran tools: never replay.
+		return reply, err
+	}
+	log.Printf("[session-model] re-running turn on the default model after %s", class)
+	return gs.sendMessageLocked(ctx, message, messageID, onChunk, onActivity)
+}
+
+// turnEmissions records whether a turn produced visible output or tool side
+// effects, which forbids replaying it.
+type turnEmissions struct {
+	any atomic.Bool
+}
+
+func (e *turnEmissions) wrapChunk(onChunk func(string)) func(string) {
+	return func(chunk string) {
+		e.any.Store(true)
+		if onChunk != nil {
+			onChunk(chunk)
+		}
+	}
+}
+
+func (e *turnEmissions) wrapActivity(onActivity func(agentActivity)) func(agentActivity) {
+	return func(activity agentActivity) {
+		if activity.Kind == "tool" {
+			e.any.Store(true)
+		}
+		if onActivity != nil {
+			onActivity(activity)
+		}
+	}
+}
+
+func isSessionRecoveryError(err error) bool {
+	var rotated *sessionRotatedError
+	var preserved *sessionPreservedError
+	return errors.As(err, &rotated) || errors.As(err, &preserved)
+}
+
+// takeProbeAtTurnStart returns the probe armed before this turn started, if
+// any. The probe stays armed until clearProbe or a fallback consumes it; a
+// probe is never mutated after arming, so sharing the pointer is safe.
+func (gs *gatewaySession) takeProbeAtTurnStart() *modelProbe {
+	gs.modelMu.Lock()
+	defer gs.modelMu.Unlock()
+	return gs.probe
+}
+
+// clearProbe disarms probe unless a newer arm replaced it meanwhile.
+func (gs *gatewaySession) clearProbe(probe *modelProbe) {
+	gs.modelMu.Lock()
+	defer gs.modelMu.Unlock()
+	if gs.probe != nil && gs.probe.armedSeq == probe.armedSeq {
+		gs.probe = nil
+	}
+}
+
+// turnFallbackPatchTimeout bounds the model:null patch after a probed turn failed.
+const turnFallbackPatchTimeout = 10 * time.Second
+
+// fallBackToDefault resets the session to the default model after the probed
+// turn failed with a model error and reports it. It reports false when the
+// turn must not be retried: a newer session_model landed (its intent is kept
+// and nothing is reported) or the reset patch failed. Caller holds sendMu and
+// neither reconnectMu nor modelMu (order sendMu → reconnectMu → modelMu).
+func (gs *gatewaySession) fallBackToDefault(probe *modelProbe, class string, turnErr error) bool {
+	errText := truncateRunes(turnErr.Error(), sessionModelErrorMaxRunes)
+	// A reconnect re-applies the stage model on its new connection before
+	// installing it; resetting the dropped connection meanwhile would fail and
+	// leave the new session on the stage model. Wait for the install instead.
+	gs.reconnectMu.Lock()
+	defer gs.reconnectMu.Unlock()
+	gs.modelMu.Lock()
+	if gs.desiredGen != probe.gen {
+		gs.modelMu.Unlock()
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), turnFallbackPatchTimeout)
+	resp, err := gs.sendReq(ctx, "sessions.patch", sessionModelPatchParams(gs.getSessionKey(), ""))
+	cancel()
+	if err != nil {
+		if gs.probe != nil && gs.probe.armedSeq == probe.armedSeq {
+			gs.probe = nil
+		}
+		gs.modelMu.Unlock()
+		log.Printf("[session-model] reset after %s on generation %d failed: %v", class, probe.gen, err)
+		gs.reportModelAck(types.SessionModelAck{
+			Source:     types.SessionModelSourceTurn,
+			Generation: probe.gen,
+			Transient:  isGatewayTransportError(resp, err),
+			ErrorClass: class,
+			Model:      probe.model,
+			Error:      errText,
+		})
+		return false
+	}
+	gs.desiredModel, gs.desiredGen = "", probe.gen
+	gs.appliedModel, gs.appliedGen = "", probe.gen
+	gs.fellBackGen, gs.fellBackClass = probe.gen, class
+	gs.probe = nil
+	gs.persistModelLocked()
+	gs.modelMu.Unlock()
+	log.Printf("[session-model] %s on generation %d; fell back to the default model", class, probe.gen)
+	gs.reportModelAck(types.SessionModelAck{
+		Source:     types.SessionModelSourceTurn,
+		Generation: probe.gen,
+		OK:         true,
+		Status:     types.SessionModelStatusFellBack,
+		FellBack:   true,
+		ErrorClass: class,
+		Model:      probe.model,
+		Error:      errText,
+	})
+	return true
+}
+
+// sendMessageLocked runs one turn with today's send, retry and session
+// recovery rules. Caller holds sendMu.
+func (gs *gatewaySession) sendMessageLocked(ctx context.Context, message, messageID string, onChunk func(string), onActivity func(agentActivity)) (string, error) {
 	gs.infMu.Lock()
 	gs.turnMessageID = messageID
 	gs.infMu.Unlock()
@@ -5522,6 +6084,9 @@ func main() {
 	proxy := newHTTPProxy(nil) // send func wired up in runHubLoop
 	queue := &msgQueue{}
 	deduper := newMessageDeduper()
+	// Acks produced before the first hub connection (startup re-apply) are
+	// queued and replayed by runHubLoop.
+	gwClient.onModelAck = sessionModelAckWriter(queue, nil)
 	var control *controlSupervisor
 	var controlHandler http.Handler = unavailableControlHandler{reason: "workflow v2 control is unavailable"}
 	if controlPath, pathErr := defaultBridgeControlStorePath(); pathErr != nil {
@@ -5863,6 +6428,9 @@ func runHubLoop(ctx context.Context, wsURL, clawID, clawName, templateName, toke
 			}
 		}(content)
 	}
+	// Install the live ack writer before replaying, so an ack produced during
+	// the replay is not parked in the queue until the next reconnect.
+	gwSession.setOnModelAck(sessionModelAckWriter(queue, writeHub))
 	replayQueued(queue, deliver, writeHub, runTurn)
 
 	// Wire up the HTTP proxy send function for this connection
@@ -5985,9 +6553,17 @@ func runHubLoop(ctx context.Context, wsURL, clawID, clawName, templateName, toke
 				log.Printf("[bridge] skipping duplicate message id=%s", id)
 				continue
 			}
+			// Captured on the read loop: switches read before this message
+			// apply first, later ones do not delay it.
+			switchBarrier := gwSession.switchBarrier()
 			queue.activeTurns.Add(1)
 			go func() {
 				defer queue.activeTurns.Add(-1)
+				select {
+				case <-switchBarrier:
+				case <-ctx.Done():
+					return
+				}
 				if !gwSession.IsReady() {
 					log.Printf("[bridge] gateway not ready, queuing message for later")
 					queue.pushInput(id, content)
@@ -6024,6 +6600,32 @@ func runHubLoop(ctx context.Context, wsURL, clawID, clawName, templateName, toke
 					// not the input, so the turn is not re-run on reconnect.
 					log.Printf("[bridge] hub write failed, queuing completed reply for redelivery: %v", writeErr)
 					queue.pushReply(reply)
+				}
+			}()
+
+		case "session_model":
+			var p types.SessionModelPayload
+			if err := json.Unmarshal(msg.Payload, &p); err != nil {
+				log.Printf("[session-model] invalid payload: %v", err)
+				continue
+			}
+			// The read loop only chains channels; the switch runs after the
+			// previous one so the gateway sees patches in arrival order.
+			prev, done := gwSession.installSwitchBarrier()
+			// The deadline starts at read time so a switch queued behind a slow
+			// one still answers before the hub stops waiting.
+			switchCtx, switchCancel := context.WithTimeout(ctx, sessionModelDeadline)
+			go func() {
+				defer switchCancel()
+				defer close(done)
+				select {
+				case <-prev:
+				case <-ctx.Done():
+					return
+				}
+				ack := gwSession.handleSessionModel(switchCtx, p)
+				if err := writeHub(hubMsg{Type: "session_model_ack", Payload: mustJSON(ack)}); err != nil {
+					log.Printf("[session-model] ack write failed: %v", err)
 				}
 			}()
 

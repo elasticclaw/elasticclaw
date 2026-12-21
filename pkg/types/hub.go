@@ -126,6 +126,10 @@ func ParseWorkflowEffectFormat(format string) (WorkflowEffectEvent, bool) {
 //   - "file_read"     hub → claw     {request_id, path}
 //   - "file_read_resp" claw → hub    FileReadResp
 //   - "nudge"         hub → claw     {claw_id, content} — mid-turn watchdog nudge
+//
+// Session model switching:
+//   - "session_model"     hub → claw  SessionModelPayload
+//   - "session_model_ack" claw → hub  SessionModelAck
 type WSMessage struct {
 	Type    string      `json:"type"`
 	Payload interface{} `json:"payload,omitempty"`
@@ -265,6 +269,46 @@ type VolumeAttachAck struct {
 	OK        bool   `json:"ok"`
 	Error     string `json:"error,omitempty"`
 }
+
+// SessionModelPayload asks the bridge to switch the OpenClaw session model.
+// Model nil = reset to agents.defaults.model (sessions.patch {model:null}).
+type SessionModelPayload struct {
+	RequestID  string  `json:"request_id"`
+	Model      *string `json:"model"`
+	Generation int64   `json:"generation"`         // claws.desired_model_generation; bridge ignores lower values
+	StageID    string  `json:"stage_id,omitempty"` // logging only
+}
+
+// SessionModelAck answers a session_model (Source "request"), or reports a
+// bridge-side re-apply (Source "reapply") or a first-turn fallback (Source "turn").
+type SessionModelAck struct {
+	RequestID  string `json:"request_id,omitempty"` // empty unless Source == "request"
+	Source     string `json:"source"`               // "request" | "reapply" | "turn"
+	Generation int64  `json:"generation"`           // the request's generation; for "stale": the bridge's persisted generation
+	OK         bool   `json:"ok"`
+	Status     string `json:"status,omitempty"`      // "applied" | "pending" | "stale" | "fell_back" | "reapplied"
+	Transient  bool   `json:"transient,omitempty"`   // !OK: gateway unreachable; intent kept
+	FellBack   bool   `json:"fell_back,omitempty"`   // bridge already patched model:null
+	ErrorClass string `json:"error_class,omitempty"` // "patch_rejected" or a ClassifySessionModelError class
+	Model      string `json:"model,omitempty"`       // request: model the gateway resolved (display only); reapply/turn: the stage model that failed
+	Error      string `json:"error,omitempty"`       // gateway text, truncated by the bridge to 300 runes
+}
+
+// SessionModelAck.Source values.
+const (
+	SessionModelSourceRequest = "request"
+	SessionModelSourceReapply = "reapply"
+	SessionModelSourceTurn    = "turn"
+)
+
+// SessionModelAck.Status values.
+const (
+	SessionModelStatusApplied   = "applied"
+	SessionModelStatusPending   = "pending"
+	SessionModelStatusStale     = "stale"
+	SessionModelStatusFellBack  = "fell_back"
+	SessionModelStatusReapplied = "reapplied"
+)
 
 type VolumeSyncPayload struct {
 	RequestID  string `json:"request_id"`
