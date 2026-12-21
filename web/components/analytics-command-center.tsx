@@ -545,9 +545,6 @@ function AnalyticsCommandCenterInner({ canViewCosts = false }: { canViewCosts?: 
   return (
     <main className="h-full overflow-auto bg-background">
       <div className="mx-auto max-w-[1400px] space-y-5 p-5 lg:p-6">
-        <header>
-          <h1 className="text-2xl font-semibold tracking-tight">Analytics</h1>
-        </header>
         <FilterBar filters={filters} options={options} workspaces={workspaceNames} onChange={setFilters} />
         {error && <p className="text-sm text-destructive">{error}</p>}
 

@@ -1,7 +1,9 @@
 "use client"
 
 import { useState, useRef, useEffect, useCallback, useMemo, memo } from "react"
-import { Send, Terminal, TerminalSquare, ChevronLeft, ChevronRight, ChevronDown, Loader2, LayoutGrid, Info, Trash2, AlertCircle, Wrench, GripVertical, Settings2, Paperclip, File as FileIcon, X, Menu, MoreVertical, LogOut, ClipboardCopy, CheckCircle2, GitPullRequest, Bot } from "lucide-react"
+import { Send, Terminal, TerminalSquare, ChevronLeft, ChevronDown, Loader2, ArrowLeft, ArrowRight, Info, Trash2, AlertCircle, Wrench, GripVertical, Settings2, Paperclip, File as FileIcon, X, MoreVertical, LogOut, ClipboardCopy, CheckCircle2, GitPullRequest, Bot } from "lucide-react"
+import { CtaButton, PageHeader } from "@/components/app-shell"
+import type { CreateAgent } from "@/components/create-agent"
 import {
   compactActivityRuns,
   demoteStaleRunning,
@@ -109,7 +111,7 @@ interface ConversationViewProps {
   currentUserLogin?: string | null
   currentUserResolved: boolean
   /** Mobile only: opens the sidebar drawer from the board header hamburger. */
-  onOpenMenu?: () => void
+  createAgent: CreateAgent
 }
 
 const FOLLOW_LATEST_THRESHOLD_PX = 24
@@ -1660,12 +1662,21 @@ function ClawChatView({
           <div className="text-sm text-foreground font-medium">Drop files to attach</div>
         </div>
       )}
+      {/* Kill is the page's one main action; phones keep it in the ⋯ menu. */}
+      {!isMobile && (
+        <PageHeader
+          module="Factory"
+          page={<ClawTitle name={claw.name} githubIssueId={claw.githubIssueId} githubIssueUrl={claw.githubIssueUrl} />}
+          cta={<CtaButton variant="destructive" onClick={() => setConfirmKill(true)}>Kill</CtaButton>}
+        />
+      )}
       <header className="border-b border-border">
-        <div className="px-4 md:px-6 pt-2">
-          <ContextProgressBar usage={claw.contextUsage} size="lg" />
-        </div>
         {isMobile ? (
           /* Full-screen detail: back chevron, truncated name, actions in ⋯ */
+          <>
+          <div className="px-4 pt-2">
+            <ContextProgressBar usage={claw.contextUsage} size="lg" />
+          </div>
           <div className="flex items-center gap-1 px-2 py-1.5">
             <Button variant="ghost" size="icon" onClick={onDeselectClaw} title="Back to dashboard" className="size-11 shrink-0">
               <ChevronLeft className="size-5" />
@@ -1714,42 +1725,33 @@ function ClawChatView({
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
+          </>
         ) : (
-          <div className="flex items-center justify-between px-6 py-3">
-            <div className="flex min-w-0 items-center gap-4">
-              <Button variant="ghost" size="icon" onClick={onDeselectClaw} title="Back to dashboard" className="size-8">
-                <LayoutGrid className="size-4" />
+          <div className="flex flex-wrap items-center gap-2 px-6 py-3">
+            <Button variant="outline" size="sm" className="h-[30px] rounded-lg px-3 text-xs" onClick={onDeselectClaw}>Back to dashboard</Button>
+            <StatusBadge status={claw.status} paused={Boolean(claw.llm_limited_until)} />
+            <LLMLimitChip limitedUntil={claw.llm_limited_until} compact />
+            <span className="font-mono text-xs text-muted-foreground">{formatUptime(claw.uptime)}</span>
+            <span className="font-mono text-xs text-muted-foreground">ctx {claw.contextUsage}%</span>
+            <span className="flex-1" />
+            {/* Only offered when there is something to show — an agent that
+                never spawned a subagent looks exactly as it did before. */}
+            {subagents.length > 0 && (
+              <SubagentViewToggle view={subagentView} onChange={setSubagentView} />
+            )}
+            <CopyTranscriptButton
+              claw={claw}
+              messages={messages}
+              streamingText={streamingBuffer?.text}
+              size="sm"
+              className="h-[30px] rounded-lg px-3 text-xs"
+            />
+            {claw.ssh_host && (
+              <Button variant="outline" size="sm" className="h-[30px] rounded-lg px-3 text-xs" onClick={() => setTerminalOpen(true)}>
+                <TerminalSquare className="size-3.5 mr-1.5" />
+                Terminal
               </Button>
-              <ClawTitle
-                name={claw.name}
-                githubIssueId={claw.githubIssueId}
-                githubIssueUrl={claw.githubIssueUrl}
-                className="flex-1 font-mono text-xl font-semibold text-foreground"
-              />
-              <StatusBadge status={claw.status} paused={Boolean(claw.llm_limited_until)} />
-              <LLMLimitChip limitedUntil={claw.llm_limited_until} compact />
-              <span className="text-sm text-muted-foreground font-mono">{formatUptime(claw.uptime)}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              {/* Only offered when there is something to show — an agent that
-                  never spawned a subagent looks exactly as it did before. */}
-              {subagents.length > 0 && (
-                <SubagentViewToggle view={subagentView} onChange={setSubagentView} />
-              )}
-              <CopyTranscriptButton
-                claw={claw}
-                messages={messages}
-                streamingText={streamingBuffer?.text}
-                size="sm"
-              />
-              {claw.ssh_host && (
-                <Button variant="outline" size="sm" onClick={() => setTerminalOpen(true)}>
-                  <TerminalSquare className="size-3.5 mr-1.5" />
-                  Terminal
-                </Button>
-              )}
-              <Button variant="destructive" size="sm" onClick={() => setConfirmKill(true)}>Kill</Button>
-            </div>
+            )}
           </div>
         )}
         <BootstrapProgress claw={claw} variant="full" />
@@ -1975,7 +1977,7 @@ export function ConversationView({
   onSelectClaw,
   onDeselectClaw,
   onReorderClaws,
-  onOpenMenu,
+  createAgent,
   currentUserLogin,
   currentUserResolved,
 }: ConversationViewProps) {
@@ -2091,29 +2093,28 @@ export function ConversationView({
 
     return (
       <main className="flex-1 flex flex-col bg-background min-w-0 overflow-hidden">
-        {/* Header */}
-        {/* Kit BoardScreen header: one row — glyph, "Agents", the section
-            summary inline in mono, and the overflow menu on the right edge.
-            The old status legend is gone: the section bands carry that
-            vocabulary now. */}
-        <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 md:px-4 md:py-2.5">
-          {isMobile && onOpenMenu ? (
-            <Button variant="ghost" size="icon" className="size-11 shrink-0" onClick={onOpenMenu} title="Open agent list">
-              <Menu className="size-5" />
-            </Button>
-          ) : (
-            <LayoutGrid className="size-4 shrink-0 text-muted-foreground" />
+        <PageHeader
+          module="Factory"
+          page="Board"
+          cta={createAgent.available && (
+            <CtaButton onClick={createAgent.launch} disabled={createAgent.loading}>
+              {createAgent.loading && <Loader2 className="size-4 animate-spin" />}
+              Create Agent
+            </CtaButton>
           )}
-          <span className="shrink-0 text-sm font-medium">Agents</span>
-          <span className="min-w-0 truncate font-mono text-[10.5px] text-muted-foreground">{loading ? "Loading agents" : sectionSummary}</span>
-          <div className="ml-auto flex min-w-0 items-center gap-2">
-            <ApiLimitBanner dependencies={limitedDependencies} />
-            <DependencyDowntimeBanner dependencies={downtimeDependencies} />
-            {/* Sign out lives here on mobile — the tab bar has no room for it */}
+        />
+        {/* Board toolbar: the section summary in mono, dependency notices,
+            and the paging arrows (desktop) or the overflow menu (phones). */}
+        <div className="flex shrink-0 flex-wrap items-center gap-2 px-3 pt-3 md:px-6 md:pt-6">
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">{loading ? "Loading agents" : sectionSummary}</span>
+          <ApiLimitBanner dependencies={limitedDependencies} />
+          <DependencyDowntimeBanner dependencies={downtimeDependencies} />
+          {isMobile ? (
+            /* Sign out lives here on mobile — the tab bar has no room for it */
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button variant="ghost" size={isMobile ? "icon" : "icon-sm"} className={isMobile ? "size-11 shrink-0" : "shrink-0"} title="More" aria-label="More">
-                  <MoreVertical className={isMobile ? "size-5" : "size-4"} />
+                <Button variant="ghost" size="icon" className="size-11 shrink-0" title="More" aria-label="More">
+                  <MoreVertical className="size-5" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
@@ -2123,8 +2124,17 @@ export function ConversationView({
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-          </div>
-        </header>
+          ) : (
+            <>
+              <Button variant="outline" className="size-[30px] rounded-lg p-0" aria-label="Scroll left" onClick={() => scrollBoard("left")}>
+                <ArrowLeft className="size-3.5" />
+              </Button>
+              <Button variant="outline" className="size-[30px] rounded-lg p-0" aria-label="Scroll right" onClick={() => scrollBoard("right")}>
+                <ArrowRight className="size-3.5" />
+              </Button>
+            </>
+          )}
+        </div>
 
         {/* Board view */}
         <div className="flex-1 relative min-h-0">
@@ -2154,16 +2164,6 @@ export function ConversationView({
               {boardSections.filter((section) => section.items.length).map((section) => <BoardSection key={section.key} section={section} isMobile><div className="flex flex-col gap-3">{section.items.map((c) => <ClawBoardCard key={c.id} claw={c} messages={allMessages[c.id] ?? EMPTY_MESSAGES} streamingBuffer={streamingBuffers[c.id]} onClick={handleCardClick} onSendMessage={handleCardSendMessage} onKill={handleCardKill} currentUserLogin={currentUserLogin} currentUserResolved={currentUserResolved} />)}</div></BoardSection>)}
             </div>
           ) : (
-          <>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="absolute left-2 top-1/2 -translate-y-1/2 z-10 bg-background/80 backdrop-blur-sm border border-border shadow-sm"
-            onClick={() => scrollBoard("left")}
-          >
-            <ChevronLeft className="size-4" />
-          </Button>
-
           <DndContext
             sensors={sensors}
             collisionDetection={collisionDetectionForClaws}
@@ -2172,7 +2172,7 @@ export function ConversationView({
           >
               <div
                 ref={boardRef}
-                className="flex gap-6 h-full overflow-x-auto overflow-y-hidden p-3 items-stretch"
+                className="flex gap-4 h-full overflow-x-auto overflow-y-hidden px-6 pt-3 pb-6 items-stretch"
                 style={{ scrollbarWidth: "none", msOverflowStyle: "none" }}
               >
                 {boardSections.filter((section) => section.items.length).map((section) => <BoardSection key={section.key} section={section} className="h-full shrink-0"><SortableContext items={section.ids} strategy={horizontalListSortingStrategy}><div className="flex flex-1 min-h-0 gap-3">{section.items.map((c) => <SortableClawBoardCard key={c.id} claw={c} messages={allMessages[c.id] ?? EMPTY_MESSAGES} streamingBuffer={streamingBuffers[c.id]} onClick={handleCardClick} onSendMessage={handleCardSendMessage} onKill={handleCardKill} currentUserLogin={currentUserLogin} currentUserResolved={currentUserResolved} />)}</div></SortableContext></BoardSection>)}
@@ -2196,16 +2196,6 @@ export function ConversationView({
               ) : null}
             </DragOverlay>
           </DndContext>
-
-          <Button
-            variant="ghost"
-            size="icon"
-            className="absolute right-2 top-1/2 -translate-y-1/2 z-10 bg-background/80 backdrop-blur-sm border border-border shadow-sm"
-            onClick={() => scrollBoard("right")}
-          >
-            <ChevronRight className="size-4" />
-          </Button>
-          </>
           )}
         </div>
       </main>

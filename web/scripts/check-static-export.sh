@@ -25,10 +25,11 @@ if [ -z "$SECTIONS" ]; then
   exit 1
 fi
 
-# Expected paths that must exist for the settings route, plus the
-# standalone analytics route the agents shell toggles into.
+# Expected paths that must exist for the settings route, plus the shell's own
+# routes: analytics, and the placeholder the hub serves for every agent page.
 EXPECTED_PATHS=(
   "analytics/index.html"
+  "agents/_agent/index.html"
   "settings/index.html"
   "settings/_workspace/index.html"
 )
@@ -52,7 +53,7 @@ done
 
 echo ""
 if [ "$ERRORS" -eq 0 ]; then
-  echo "All expected settings paths are present."
+  echo "All expected paths are present."
   exit 0
 else
   echo "ERROR: $ERRORS expected path(s) missing from static export."
