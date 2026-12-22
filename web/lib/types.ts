@@ -59,6 +59,19 @@ export interface Claw {
   current_model?: string
   /** Set while the session is on the default because a stage model could not be used. */
   model_fallback?: ClawModelFallback
+  /** Most recent stage model switches, newest first. */
+  model_switches?: ClawModelSwitch[]
+}
+
+export interface ClawModelSwitch {
+  /** ISO instant of the event. */
+  at: string
+  stage_id?: string
+  /** Provider-qualified model id, or "default". */
+  previous: string
+  requested: string
+  status: "applied" | "reapplied" | "fallback" | "pending" | "deferred"
+  fallback_reason?: string
 }
 
 export interface ClawModelFallback {
@@ -166,6 +179,7 @@ export interface ApiClaw {
   limited_providers?: ClawLimitedProvider[]
   current_model?: string
   model_fallback?: ClawModelFallback
+  model_switches?: ClawModelSwitch[]
 }
 
 export interface ApiMessage {

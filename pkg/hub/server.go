@@ -1833,6 +1833,7 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 	// rows.Next returning false has closed the cursor.
 	for i := range out {
 		out[i].CurrentModel = clawCurrentModel(conns[i], appliedModels[i], defaultModels[i])
+		out[i].ModelSwitches = s.clawModelSwitches(out[i].ID)
 		out[i].LimitedProviders = s.clawLimitedProviders(cfg, limitRecords, llmKeys[i], limitKeys[i], out[i].LLMProviders)
 	}
 	if out == nil {
@@ -2419,6 +2420,7 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 		c.Status = "offline"
 	}
 	c.CurrentModel = clawCurrentModel(cc, appliedModel, defaultModel)
+	c.ModelSwitches = s.clawModelSwitches(c.ID)
 	jsonOK(w, c)
 }
 

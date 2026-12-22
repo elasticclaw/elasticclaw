@@ -8,6 +8,7 @@ import { BootstrapProgress } from "@/components/bootstrap-progress"
 import { ClawTitle } from "@/components/claw-title"
 import { LLMLimitChipRow, nonPausingLLMLimits } from "@/components/llm-limit-chip"
 import { ModelFallbackChip } from "@/components/model-fallback-chip"
+import { ModelSwitchList } from "@/components/model-switch-list"
 import { useNowMinuteTick } from "@/hooks/use-now"
 import { memo } from "react"
 
@@ -140,6 +141,11 @@ export const ClawCard = memo(function ClawCard({ claw, isSelected, onClick, onTo
       {claw.model_fallback && (
         <div className="flex min-w-0 font-normal">
           <ModelFallbackChip fallback={claw.model_fallback} className="max-w-full" />
+        </div>
+      )}
+      {claw.model_switches && claw.model_switches.length > 0 && (
+        <div className="flex min-w-0 font-normal">
+          <ModelSwitchList switches={claw.model_switches} className="max-w-full" />
         </div>
       )}
       {subagentLine && (

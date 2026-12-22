@@ -49,6 +49,20 @@ type Claw struct {
 	// ModelFallback is set while the session is on the default because a
 	// stage model could not be used; the next successful switch clears it.
 	ModelFallback *ClawModelFallback `json:"model_fallback,omitempty"`
+	// ModelSwitches is the claw's most recent stage model switches, newest
+	// first, from its task run's model_selected events.
+	ModelSwitches []ClawModelSwitch `json:"model_switches,omitempty"`
+}
+
+// ClawModelSwitch is one stage model switch shown on the claw card. Model
+// ids are provider-qualified, or "default" for the claw's default model.
+type ClawModelSwitch struct {
+	At             time.Time `json:"at"`
+	StageID        string    `json:"stage_id,omitempty"`
+	Previous       string    `json:"previous"`
+	Requested      string    `json:"requested"`
+	Status         string    `json:"status"` // applied | reapplied | fallback | pending | deferred
+	FallbackReason string    `json:"fallback_reason,omitempty"`
 }
 
 // ClawModelFallback is the last stage model fallback of a claw

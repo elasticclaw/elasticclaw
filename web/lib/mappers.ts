@@ -123,6 +123,7 @@ export function mapApiClaw(
     limited_providers: overrides.limited_providers ?? apiClaw.limited_providers,
     current_model: overrides.current_model ?? apiClaw.current_model,
     model_fallback: overrides.model_fallback ?? apiClaw.model_fallback,
+    model_switches: overrides.model_switches ?? apiClaw.model_switches,
   }
 }
 
