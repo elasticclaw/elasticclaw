@@ -950,6 +950,8 @@ func TestFallbackToDefaultFromEveryTrigger(t *testing.T) {
 			}
 			frames := b.sessionModels()
 			if tc.capable {
+				// The reset is sent asynchronously; wait for it.
+				frames = b.waitSessionModels(1)
 				if len(frames) != 1 || smWire(frames[0]) != "null" || frames[0].Generation != row.Gen {
 					t.Fatalf("frames = %+v, want one reset at %d", frames, row.Gen)
 				}

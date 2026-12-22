@@ -239,6 +239,9 @@ func TestClawCurrentModelFollowsHeartbeat(t *testing.T) {
 				req = req.WithContext(context.WithValue(req.Context(), ctxTenantKey{}, "test-tenant-id"))
 				req.SetPathValue("id", claw)
 				s.handleClawDetail(httptest.NewRecorder(), req)
+				// A reader that never yields starves the heartbeat writer on a
+				// single CPU (GOMAXPROCS=1), so its write times out.
+				time.Sleep(time.Millisecond)
 			}
 		}()
 	}
