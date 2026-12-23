@@ -718,9 +718,8 @@ type taskRunAnalyticsTicketTiming struct {
 	factoryTime  int64
 }
 
-// taskRunAnalyticsTicketTimingForRuns is the single definition of ticket
-// timing, shared by the ticket rows and the average factory time KPI. runs must
-// belong to one ticket and be ordered by start.
+// taskRunAnalyticsTicketTimingForRuns derives the timing of one ticket from its
+// runs, which must be ordered by start.
 func taskRunAnalyticsTicketTimingForRuns(runs []taskRunAnalyticsRunView, prsByRun map[string][]taskRunAnalyticsPRView, eventsByRun map[string][]taskRunAnalyticsEventView, requestNow int64) taskRunAnalyticsTicketTiming {
 	timing := taskRunAnalyticsTicketTiming{firstStart: runs[0].StartedAt}
 	earliest := func(current, candidate int64) int64 {
@@ -772,7 +771,10 @@ func taskRunAnalyticsTicketTimingForRuns(runs []taskRunAnalyticsRunView, prsByRu
 	} else if timing.clockRunning {
 		leadEnd = max(timing.lastActivity, requestNow)
 	}
-	if timing.firstStart > 0 && (hasEvents || timing.clockRunning) {
+	// A PR recorded only on its row can be newer than the last event; opening it
+	// is activity too, so the lead window never ends before it.
+	leadEnd = max(leadEnd, timing.prOpenedAt)
+	if timing.firstStart > 0 && (hasEvents || timing.clockRunning || timing.prOpenedAt > 0) {
 		timing.leadTime = max(int64(0), leadEnd-timing.firstStart)
 	}
 	// The factory owns the ticket from the first run until its first PR opens,
@@ -785,51 +787,30 @@ func taskRunAnalyticsTicketTimingForRuns(runs []taskRunAnalyticsRunView, prsByRu
 }
 
 // readTaskRunAnalyticsFactoryTime averages the factory time of the tickets that
-// reached a PR. It is machine time, so it is wall-clock and ignores business
-// hours. Tickets whose PR pre-dates their first run are skipped: the factory
-// did not open that PR.
+// reached a PR. It aggregates in SQL so no run is materialized, and must keep
+// the same first-run and first-PR definitions as
+// taskRunAnalyticsTicketTimingForRuns. It is machine time, so it is wall-clock
+// and ignores business hours. Tickets whose PR pre-dates their first run are
+// skipped: the factory did not open that PR.
 func (s *Server) readTaskRunAnalyticsFactoryTime(filters taskRunAnalyticsFilters) (taskRunGeneralStat, error) {
 	where, args := taskRunAnalyticsSummaryWhere(filters)
-	rows, err := s.db.Query(`SELECT `+taskRunAnalyticsRunColumns()+` FROM task_run_summaries `+where+` AND run_kind <> 'maintenance' AND issue_id != '' ORDER BY started_at`, args...)
-	if err != nil {
-		return taskRunGeneralStat{}, err
-	}
-	defer rows.Close()
-	runs, err := scanTaskRunAnalyticsRuns(rows)
-	if err != nil {
-		return taskRunGeneralStat{}, err
-	}
-	runIDs := make([]string, 0, len(runs))
-	runsByTicket := map[string][]taskRunAnalyticsRunView{}
-	for _, run := range runs {
-		runIDs = append(runIDs, run.RunID)
-		key := taskRunAnalyticsTicketKey(run.Integration, run.IntegrationWorkspace, run.IssueID)
-		runsByTicket[key] = append(runsByTicket[key], run)
-	}
-	prsByRun, err := s.readTaskRunAnalyticsPRsForRuns(filters.TenantID, runIDs)
-	if err != nil {
-		return taskRunGeneralStat{}, err
-	}
-	eventsByRun, err := s.readTaskRunAnalyticsTicketTimingForRuns(filters.TenantID, runIDs)
-	if err != nil {
-		return taskRunGeneralStat{}, err
-	}
-	requestNow := now().UnixMilli()
-	var sum int64
 	var stat taskRunGeneralStat
-	for _, ticketRuns := range runsByTicket {
-		timing := taskRunAnalyticsTicketTimingForRuns(ticketRuns, prsByRun, eventsByRun, requestNow)
-		if timing.prOpenedAt == 0 || timing.prOpenedAt < timing.firstStart {
-			continue
-		}
-		sum += timing.factoryTime
-		stat.Samples++
-	}
-	if stat.Samples > 0 {
-		average := sum / int64(stat.Samples)
-		stat.AvgMs = &average
-	}
-	return stat, nil
+	err := s.db.QueryRow(`
+		WITH runs AS (
+			SELECT `+taskRunAnalyticsTicketKeySQL+` AS ticket_key, started_at,
+			       (SELECT MIN(p.opened_at) FROM task_run_prs p
+			         WHERE p.tenant_id=task_run_summaries.tenant_id AND p.run_id=task_run_summaries.run_id AND p.opened_at > 0) AS row_opened_at,
+			       (SELECT MIN(e.event_time) FROM task_run_events e
+			         WHERE e.tenant_id=task_run_summaries.tenant_id AND e.run_id=task_run_summaries.run_id AND e.event_type='pr_opened' AND e.event_time > 0) AS event_opened_at
+			  FROM task_run_summaries `+where+` AND run_kind <> 'maintenance' AND issue_id != ''
+		), tickets AS (
+			SELECT MIN(started_at) AS first_start,
+			       MIN(MIN(COALESCE(row_opened_at, event_opened_at), COALESCE(event_opened_at, row_opened_at))) AS pr_opened_at
+			  FROM runs GROUP BY ticket_key
+		)
+		SELECT SUM(pr_opened_at - first_start) / COUNT(*), COUNT(*)
+		  FROM tickets WHERE first_start > 0 AND pr_opened_at >= first_start`, args...).Scan(&stat.AvgMs, &stat.Samples)
+	return stat, err
 }
 
 // readTaskRunAnalyticsTriggerActorsForClaws resolves the trigger actors for a whole

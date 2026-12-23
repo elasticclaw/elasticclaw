@@ -992,13 +992,25 @@ func TestTaskRunAnalyticsFactoryTimeKPIMatchesTicketRows(t *testing.T) {
 	add("retry-2", "ISSUE-retry", base+hour, base-hour, 30*minute)
 	add("weekend", "ISSUE-weekend", base, base-hour, 48*hour)
 	add("no-pr", "ISSUE-no-pr", base, base-hour, 0)
+	// One PR is known only from its event, the other from a row newer than every event.
+	add("event-only", "ISSUE-event-only", base, base-hour, 0)
+	add("row-only", "ISSUE-row-only", base, base-hour, 40*minute)
+	for _, event := range []struct {
+		runID, eventType string
+		at               int64
+	}{{"event-only", "pr_opened", base + 20*minute}, {"row-only", "agent_started", base + minute}} {
+		exec(`INSERT INTO task_run_events(id,tenant_id,run_id,event_key,source,event_type,event_time,observed_at,created_at) VALUES(?,'test-tenant-id',?,?,'github',?,?,?,?)`, "e-"+event.runID, event.runID, "e-"+event.runID, event.eventType, event.at, event.at, event.at)
+	}
+	// Unmerged and finished, so nothing but the PR row extends the lead window.
+	exec(`UPDATE task_run_prs SET state='closed' WHERE run_id='row-only'`)
+	exec(`UPDATE task_run_summaries SET status='failed', open_pr_count=0 WHERE run_id='row-only'`)
 
 	rr := requestTaskRunAnalyticsAPI(t, s, http.MethodGet, "/api/analytics/general-stats?tz=UTC", "test-token")
 	var stats taskRunGeneralStatsResponse
 	decodeTaskRunAnalyticsAPI(t, rr, &stats)
-	want := (30*minute + 90*minute + 48*hour) / 3
-	if stats.FactoryTime.AvgMs == nil || *stats.FactoryTime.AvgMs != want || stats.FactoryTime.Samples != 3 {
-		t.Fatalf("factory time = %s, want avg %d over 3 tickets", rr.Body.String(), want)
+	want := (30*minute + 90*minute + 48*hour + 20*minute + 40*minute) / 5
+	if stats.FactoryTime.AvgMs == nil || *stats.FactoryTime.AvgMs != want || stats.FactoryTime.Samples != 5 {
+		t.Fatalf("factory time = %s, want avg %d over 5 tickets", rr.Body.String(), want)
 	}
 	if stats.Prior == nil || stats.Prior.FactoryTime.AvgMs != nil || stats.Prior.FactoryTime.Samples != 0 {
 		t.Fatalf("prior factory time = %#v", stats.Prior)
@@ -1013,14 +1025,14 @@ func TestTaskRunAnalyticsFactoryTimeKPIMatchesTicketRows(t *testing.T) {
 			n++
 		}
 	}
-	if len(tickets.Tickets) != 4 || n != 3 || sum/n != want {
+	if len(tickets.Tickets) != 6 || n != 5 || sum/n != want {
 		t.Fatalf("ticket rows average %d over %d of %d tickets, want %d", sum/max(n, 1), n, len(tickets.Tickets), want)
 	}
 
 	// A PR that pre-dates the ticket's first run was not opened by the factory.
 	add("predates", "ISSUE-predates", base, base-hour, -minute)
 	decodeTaskRunAnalyticsAPI(t, requestTaskRunAnalyticsAPI(t, s, http.MethodGet, "/api/analytics/general-stats", "test-token"), &stats)
-	if *stats.FactoryTime.AvgMs != want || stats.FactoryTime.Samples != 3 {
+	if *stats.FactoryTime.AvgMs != want || stats.FactoryTime.Samples != 5 {
 		t.Fatalf("pre-dating PR changed factory time: %#v", stats.FactoryTime)
 	}
 }
