@@ -16,6 +16,7 @@ function loadComponent(file, mocks) {
   new Function("require", "module", "exports", outputText)((id) => {
     if (Object.hasOwn(mocks, id)) return mocks[id]
     if (id === "react/jsx-runtime") return require(id)
+    if (id === "@/lib/utils") return { cn: (...classes) => classes.filter(Boolean).join(" ") }
     // Unused child components are outside these state-transition tests.
     if (id.startsWith("@/") || id.startsWith("./")) return {}
     throw new Error(`Unexpected import: ${id}`)
@@ -23,6 +24,7 @@ function loadComponent(file, mocks) {
   return module.exports
 }
 
+const chatRoute = loadComponent("lib/chat-route.ts", {})
 const kitHelpers = loadComponent("components/ai-chat/artifact-kit.ts", {
   "./sources": loadComponent("components/ai-chat/sources.ts", {}),
   "@/lib/ai-chat-artifacts": loadComponent("lib/ai-chat-artifacts.ts", {}),
@@ -100,8 +102,15 @@ function findElement(tree, type) {
   }
 }
 
+// Sources have their own page in the module; it shares the conversation's state.
+const sourcesOf = (render) => findElement(render("/chat/sources/"), "SourcesPage")
+
 function chatFixture(options = {}) {
   let query = options.thread ? `thread=${options.thread}` : ""
+  let pathname = "/chat/"
+  const go = (_state, _title, url) => { [pathname, query = ""] = url.split("?") }
+  global.window.history = { pushState: go, replaceState: go }
+  global.window.location = { get pathname() { return pathname }, get search() { return query ? `?${query}` : "" } }
   const hooks = createHooks()
   const requests = []
   const api = {
@@ -112,7 +121,8 @@ function chatFixture(options = {}) {
   }
   const shared = {
     react: hooks.react,
-    "next/navigation": { useRouter: () => ({ replace(url) { query = url.split("?")[1] ?? "" } }), useSearchParams: () => new URLSearchParams(query) },
+    "next/navigation": { useRouter: () => ({ replace() {} }), usePathname: () => pathname, useSearchParams: () => new URLSearchParams(query) },
+    "@/lib/chat-route": chatRoute,
     "@/lib/api": api,
     "./artifact-kit": kitHelpers,
   }
@@ -126,14 +136,25 @@ function chatFixture(options = {}) {
       "./use-chat-sources": local("use-chat-sources.ts"),
       "./stream-turn": local("stream-turn.ts"),
     }),
-    "./header": { ChatHeader: "ChatHeader" },
+    "@/components/app-shell": { PageHeader: "PageHeader", CtaButton: "CtaButton" },
+    "./sources-popover": { SourcesPopover: "SourcesPopover" },
+    "./sources-page": { SourcesPage: "SourcesPage" },
+    "./artifacts-page": { ArtifactsPage: "ArtifactsPage" },
+    "./templates-page": { TemplatesPage: "TemplatesPage" },
+    "./mode-cards": { ModeCards: "ModeCards", chatModes: [] },
     "./sources": local("sources.ts"),
     "./composer": { ChatComposer: "ChatComposer" },
     "./template-chip": { TemplateChip: "TemplateChip" },
     "./message-list": { MessageList: "MessageList" },
   })
   const component = hooks.render(ChatScreen).props.children.type
-  return { requests, render: () => hooks.render(component), restartEffects: () => hooks.restartEffects(), navigate: (thread) => { query = thread ? `thread=${thread}` : "" } }
+  // Rendering another page of the module never leaves the conversation.
+  const render = (page = "/chat/") => {
+    const previous = pathname
+    pathname = page
+    try { return hooks.render(component) } finally { pathname = previous }
+  }
+  return { requests, render, restartEffects: () => hooks.restartEffects(), navigate: (thread) => { query = thread ? `thread=${thread}` : "" } }
 }
 
 const sources = (workspace, workspaces, extra = {}) => ({
@@ -151,7 +172,7 @@ for (const remaining of [["A"], []]) {
     assert.equal(requests[1].workspace, "B")
     requests[1].resolve(sources("B", ["A", "B"]))
     await Promise.resolve()
-    findElement(render(), "ChatHeader").props.onRefreshSources()
+    sourcesOf(render).props.onRefreshSources()
     render()
     requests[2].resolve(sources("B", remaining, { configured: false }))
     await Promise.resolve()
@@ -161,7 +182,7 @@ for (const remaining of [["A"], []]) {
     requests[3].resolve(sources(next, remaining, { configured: remaining.length > 0 }))
     await Promise.resolve()
     const tree = render()
-    assert.equal(findElement(tree, "ChatHeader").props.data.workspace, next)
+    assert.equal(sourcesOf(render).props.data.workspace, next)
     assert.equal(requests.length, 4)
     assert.equal(findElement(tree, "h2").props.children,
       remaining.length ? "What are we working on?" : "Not configured for this workspace")
@@ -232,7 +253,7 @@ test("a stale sources request cannot change the current workspace", async () => 
   assert.equal(requests.length, 3)
 })
 
-test("only a visible agent conversation is passed to useHub, preserving navigation selection", () => {
+test("only the agent in the route is passed to useHub, on every module", () => {
   const hooks = createHooks()
   const stopAtHub = new Error("captured hub selection")
   const selections = []
@@ -241,21 +262,19 @@ test("only a visible agent conversation is passed to useHub, preserving navigati
     react: hooks.react,
     "next/navigation": { usePathname: () => pathname },
     "next/dynamic": { default: () => () => null },
-    "@/hooks/use-mobile": { useIsMobile: () => false },
-    "@/lib/shell-storage": {
-      getSelectedClawId: () => "agent-B",
-      getConfigured: () => true,
-    },
+    "@/lib/agent-route": loadComponent("lib/agent-route.ts", {}),
+    "@/lib/chat-route": chatRoute,
+    "@/lib/shell-storage": { getConfigured: () => true },
     "@/hooks/use-hub": { useHub: (selection) => {
       selections.push(selection)
       throw stopAtHub
     } },
   })
-  for (const route of ["/", "/chat", "/analytics", "/"]) {
+  for (const route of ["/agents/agent-B/", "/", "/chat/", "/chat/sources/", "/analytics/", "/agents/agent-B/"]) {
     pathname = route
     assert.throws(() => hooks.render(HomeShell), (error) => error === stopAtHub)
   }
-  assert.deepEqual(selections, ["agent-B", null, null, "agent-B"])
+  assert.deepEqual(selections, ["agent-B", null, null, null, null, "agent-B"])
 })
 
 const flush = () => new Promise((resolve) => setImmediate(resolve))
@@ -670,8 +689,8 @@ test("a new thread pins the workspace the server picked for its sources", async 
   const tree = fixture.render()
   assert.equal(fixture.requests.at(-1).workspace, "A")
   // The default load already answers for A, so sources stay visible meanwhile.
-  assert.equal(findElement(tree, "ChatHeader").props.data.workspace, "A")
-  findElement(tree, "ChatHeader").props.onRefreshSources()
+  assert.equal(findElement(tree, "SourcesPopover").props.data.workspace, "A")
+  findElement(tree, "SourcesPopover").props.onRefreshSources()
   fixture.render()
   assert.equal(fixture.requests.at(-1).workspace, "A")
 })
@@ -745,7 +764,7 @@ function findElements(tree, type) {
 }
 
 test("sources popover renders grouped details, read badges, errors, workspace, and refresh", () => {
-  const { ChatHeader } = loadComponent("components/ai-chat/header.tsx", {
+  const { SourcesPopover } = loadComponent("components/ai-chat/sources-popover.tsx", {
     "lucide-react": Object.fromEntries(["Activity", "BarChart3", "Book", "ChevronDown", "Database", "GitBranch", "Plus", "RefreshCw", "Ticket", "TriangleAlert"].map((name) => [name, name])),
     "@/components/ui/button": { Button: "Button" },
     "@/components/ui/popover": { Popover: "Popover", PopoverContent: "PopoverContent", PopoverTrigger: "PopoverTrigger" },
@@ -762,7 +781,7 @@ test("sources popover renders grouped details, read badges, errors, workspace, a
     source("issue_tracker", "invalid", { name: "Linear", error: "Choose a team" }),
     source("__proto__", "future-status", { name: "Future provider" }),
   ] }) }
-  const tree = ChatHeader(props)
+  const tree = SourcesPopover(props)
   const text = elementText(tree)
   for (const expected of ["What this chat can read", "Workspace fasterway", "The assistant reads these and never changes them.", "owner/repo · 61 pages", "3 of 6 sources", "Connected", "Can't reach", "The API key was rejected. Answers will skip Datadog until a check succeeds.", "Invalid", "Choose a team. Answers will skip Linear until it is fixed in the workspace configuration.", "web, api, tools", "Future provider", "Unknown", "Set in the workspace configuration, the same for everyone in this workspace."]) assert.ok(text.includes(expected), expected)
   assert.doesNotMatch(text, /create artifacts|create ticket|unchecked/i)
@@ -774,7 +793,7 @@ test("sources popover renders grouped details, read badges, errors, workspace, a
   const refresh = findElements(tree, "Button").find((item) => item.props["aria-label"] === "Refresh sources")
   refresh.props.onClick()
   assert.equal(refreshed, 1)
-  const loading = ChatHeader({ ...props, loading: true })
+  const loading = SourcesPopover({ ...props, loading: true })
   assert.equal(findElements(loading, "Button").find((item) => item.props["aria-label"] === "Refresh sources").props.disabled, true)
   assert.equal(findElement(loading, "Button").props["aria-busy"], true)
 })
@@ -785,15 +804,15 @@ test("refresh requests live health and keeps source details visible while loadin
   assert.equal(fixture.requests[0].refresh, false)
   fixture.requests[0].resolve(sources("A", ["A", "B"], { sources: [source("posthog")] }))
   await flush()
-  findElement(fixture.render(), "ChatHeader").props.onRefreshSources()
-  const refreshing = findElement(fixture.render(), "ChatHeader")
+  sourcesOf(fixture.render).props.onRefreshSources()
+  const refreshing = sourcesOf(fixture.render)
   assert.equal(fixture.requests[1].refresh, true)
   assert.equal(refreshing.props.loading, true)
   assert.equal(refreshing.props.data.sources[0].kind, "posthog")
   fixture.requests[1].resolve(sources("A", ["A", "B"]))
   await flush()
   findElement(fixture.render(), "select").props.onChange({ target: { value: "B" } })
-  const switched = findElement(fixture.render(), "ChatHeader")
+  const switched = sourcesOf(fixture.render)
   assert.equal(fixture.requests[2].refresh, false)
   assert.equal(switched.props.data, undefined)
 })
@@ -1431,12 +1450,12 @@ test("ticket action reaches the action stream with the retry draft unchanged", a
 })
 
 test("tracker source badge reflects create-ticket access from the API", () => {
-  const { ChatHeader } = loadComponent("components/ai-chat/header.tsx", {
+  const { SourcesPopover } = loadComponent("components/ai-chat/sources-popover.tsx", {
     "lucide-react": {}, "@/components/ui/button": { Button: "Button" }, "@/components/ui/popover": { Popover: "Popover", PopoverContent: "PopoverContent", PopoverTrigger: "PopoverTrigger" },
     "./mode-cards": { chatModes: [] }, "./sources": loadComponent("components/ai-chat/sources.ts", {}), "./artifact-kit": kitHelpers,
   })
   for (const available of [false, true]) {
-    const tree = ChatHeader({ mode: null, data: { workspace: "A", ticket: available ? ticketTarget : undefined, sources: [{ kind: "issue_tracker", name: "Linear", status: "connected", access: available ? "read_create_ticket" : "read" }] } })
+    const tree = SourcesPopover({ mode: null, data: { workspace: "A", ticket: available ? ticketTarget : undefined, sources: [{ kind: "issue_tracker", name: "Linear", status: "connected", access: available ? "read_create_ticket" : "read" }] } })
     if (available) assert.match(elementText(tree), /Read \+ create ticket/)
     else assert.doesNotMatch(elementText(tree), /Read \+ create ticket/)
   }
@@ -1793,167 +1812,259 @@ for (const outcome of ["completed", "bounded", "navigate"]) test(`Stop resyncs a
   if (outcome === "navigate") assert.deepEqual(findElement(tree, "MessageList").props.messages, [])
 })
 
-function historyFixture(api = {}) {
-  const hooks = createHooks()
-  const navigation = []
-  const { HistoryPopover, historyTime } = loadComponent("components/ai-chat/history-popover.tsx", {
-    react: hooks.react,
-    "next/navigation": { useRouter: () => ({ replace: (url) => navigation.push(url) }) },
-    "lucide-react": { Eye: "Eye", FileCode2: "FileCode2", History: "History", Search: "Search", Ticket: "Ticket", Trash2: "Trash2" },
-    "@/components/ui/button": { Button: "Button" },
-    "@/components/ui/input": { Input: "Input" },
-    "@/components/ui/popover": { Popover: "Popover", PopoverContent: "PopoverContent", PopoverTrigger: "PopoverTrigger" },
-    "@/components/ui/tabs": { Tabs: "Tabs", TabsContent: "TabsContent", TabsList: "TabsList", TabsTrigger: "TabsTrigger" },
-    "./mode-cards": { chatModes: [{ id: "explore_idea", name: "Explore idea", icon: "Lightbulb" }] },
-    // The web UI may run on another origin than the hub that serves artifact pages.
-    "@/lib/ai-chat-artifacts": loadComponent("lib/ai-chat-artifacts.ts", { "./hub-url": { getHubUrl: () => "https://hub.test" } }),
-    "@/lib/api": { fetchAIChatThreads: async () => [], fetchAIChatArtifacts: async () => [], ...api },
-  })
-  const render = () => hooks.render(() => HistoryPopover({ threadId: "today" }))
-  return { render, historyTime, navigation, open: () => findElement(render(), "Popover").props.onOpenChange(true) }
+// Calls every hook-free function component, so props such as a row's actions become searchable children.
+function expand(node) {
+  if (Array.isArray(node)) return node.map(expand)
+  if (!node || typeof node !== "object") return node
+  if (typeof node.type === "function") return expand(node.type(node.props))
+  return { ...node, props: { ...node.props, children: expand(node.props?.children) } }
 }
 
-test("history groups rows by calendar time, highlights current chat and shows badges", async () => {
+function sidebarFixture(api = {}, thread = "today") {
+  const hooks = createHooks()
+  const navigation = []
+  const location = { pathname: "/chat/", thread }
+  const { ChatSidebar, historyTime, threadLine } = loadComponent("components/ai-chat/chat-sidebar.tsx", {
+    react: hooks.react,
+    "next/navigation": { usePathname: () => location.pathname, useSearchParams: () => new URLSearchParams(location.thread ? `thread=${location.thread}` : "") },
+    "@/components/app-shell": { SidebarNavItem: "SidebarNavItem", SidebarSection: "SidebarSection" },
+    "@/components/ui/button": { Button: "Button" },
+    "@/lib/chat-route": chatRoute,
+    "./mode-cards": { chatModes: [{ id: "explore_idea", name: "Explore idea" }] },
+    "@/lib/api": { fetchAIChatThreads: async () => [], ...api },
+  })
+  const render = () => hooks.render(() => ChatSidebar({ onNavigate: (path) => navigation.push(path) }))
+  const sections = () => findElements(render(), "SidebarSection").map((section) => [section.props.label, section.props.count, findElements(section, "SidebarNavItem").map(elementText)])
+  const item = (label) => findElements(render(), "SidebarNavItem").find((row) => elementText(row).startsWith(label))
+  return { render, sections, item, historyTime, threadLine, navigation, location }
+}
+
+test("sidebar groups chats by calendar time, highlights the open chat and says what came out of it", async () => {
   const now = new Date(2026, 9, 15, 12).getTime()
   const rows = [
     { id: "today", title: "Prototype", mode: "explore_idea", updatedAt: now, artifactCount: 2, ticket: "PRO-1423" },
-    { id: "week", title: "Recent", mode: "explore_idea", updatedAt: new Date(2026, 9, 12).getTime() },
-    { id: "old", title: "Earlier", mode: "explore_idea", updatedAt: new Date(2025, 8, 1).getTime() },
+    { id: "week", title: "Recent", mode: "explore_idea", updatedAt: new Date(2026, 9, 12).getTime(), artifactCount: 1, archivedAt: 1 },
+    { id: "old", title: "", mode: "future_mode", updatedAt: new Date(2025, 8, 1).getTime() },
   ]
-  const fixture = historyFixture({ fetchAIChatThreads: async () => rows })
+  const fixture = sidebarFixture({ fetchAIChatThreads: async () => rows })
   assert.deepEqual(fixture.historyTime(now, now), { group: "Today", label: "12:00" })
   assert.equal(fixture.historyTime(rows[1].updatedAt, now).group, "Last 7 days")
   assert.match(fixture.historyTime(rows[2].updatedAt, now).label, /2025/)
   // A row from the same weekday a week ago would repeat today's weekday label.
   assert.equal(fixture.historyTime(new Date(2026, 9, 9, 12).getTime(), now).group, "Last 7 days")
   assert.equal(fixture.historyTime(new Date(2026, 9, 8, 12).getTime(), now).group, "Older")
+  assert.deepEqual(rows.map(fixture.threadLine), ["Explore idea · 2 artifacts · PRO-1423", "Explore idea · 1 artifact · archived", "future_mode"])
   const clock = Date.now
   Date.now = () => now
-  let tree
   try {
-    fixture.open()
-    assert.match(elementText(fixture.render()), /Loading history/)
+    assert.match(elementText(fixture.render()), /Loading chats/)
     await flush()
-    tree = fixture.render()
   } finally { Date.now = clock }
-  assert.match(elementText(tree), /Today.*Prototype.*Explore idea.*12:00.*2.*PRO-1423.*Last 7 days.*Recent.*Older.*Earlier/s)
-  assert.match(elementText(tree), /Only you can see your chats/)
-  const current = findElements(tree, "button").find((row) => row.props["aria-current"] === "page")
-  assert.ok(current.props.className.includes("bg-accent"))
-  current.props.onClick()
-  assert.deepEqual(fixture.navigation, ["/chat?thread=today"])
-  assert.equal(findElement(fixture.render(), "Popover").props.open, false)
+  assert.deepEqual(fixture.sections(), [
+    ["Start", undefined, ["New chat"]],
+    ["Today", 1, ["PrototypeExplore idea · 2 artifacts · PRO-142312:00"]],
+    ["Last 7 days", 1, ["RecentExplore idea · 1 artifact · archivedMon"]],
+    ["Older", 1, ["New chatfuture_modeSep 1, 2025"]],
+    ["Artifacts", undefined, ["My artifacts"]],
+    ["Workspace", undefined, ["Sources", "Artifact templates"]],
+  ])
+  const active = () => findElements(fixture.render(), "SidebarNavItem").filter((row) => row.props.active).map(elementText)
+  assert.deepEqual(active(), ["PrototypeExplore idea · 2 artifacts · PRO-142312:00"])
+  fixture.item("Recent").props.onClick()
+  fixture.item("New chat").props.onClick()
+  // The module's other pages keep the open conversation in the URL.
+  fixture.item("Sources").props.onClick()
+  fixture.item("My artifacts").props.onClick()
+  assert.deepEqual(fixture.navigation, ["/chat/?thread=week", "/chat/", "/chat/sources/?thread=today", "/chat/artifacts/?thread=today"])
+  fixture.location.pathname = "/chat/templates/"
+  assert.deepEqual(active(), ["Artifact templates"])
+  fixture.location.pathname = "/chat/"
+  fixture.location.thread = ""
+  assert.deepEqual(active(), ["New chat"])
 })
 
-test("history handles empty, error and retry states inline", async () => {
+test("sidebar handles empty, error and retry states inline", async () => {
   let fail = true
-  const fixture = historyFixture({ fetchAIChatThreads: async () => { if (fail) throw Error("offline"); return [] } })
-  fixture.open()
+  const fixture = sidebarFixture({ fetchAIChatThreads: async () => { if (fail) throw Error("offline"); return [] } }, "")
+  fixture.render()
   await flush()
-  assert.match(elementText(fixture.render()), /Unable to load history/)
+  assert.match(elementText(fixture.render()), /Unable to load chats/)
   fail = false
   findElements(fixture.render(), "Button").find((button) => elementText(button) === "Retry").props.onClick()
   await flush()
-  const tree = fixture.render()
-  assert.match(elementText(tree), /No chats yet/)
-  assert.match(elementText(tree), /No artifacts yet. Ask for a prototype in any chat/)
+  assert.doesNotMatch(elementText(fixture.render()), /Unable to load|Loading/)
+  assert.deepEqual(fixture.sections().map(([label]) => label), ["Start", "Artifacts", "Workspace"])
 })
 
-test("history artifact deletion confirms, removes the row and opens its chat", async () => {
-  const deleted = []
-  const previous = window.dispatchEvent
-  window.dispatchEvent = () => {}
-  try {
-    const artifact = { id: "a", slug: "prototype-abcdef", title: "Prototype", currentVersion: 3, threadId: "t", threadTitle: "Chat", updatedAt: Date.now(), url: "/artifacts/prototype-abcdef" }
-    const fixture = historyFixture({ fetchAIChatArtifacts: async () => [artifact], deleteAIChatArtifact: async (slug) => { deleted.push(slug) } })
-    fixture.open()
-    await flush()
-    findElement(fixture.render(), "Tabs").props.onValueChange("artifacts")
-    let tree = fixture.render()
-    assert.match(elementText(tree), /v3/)
-    // The list is private; artifact links open for anyone signed in to the hub.
-    assert.match(elementText(tree), /Only you see this list\. Anyone signed in to the hub can open an artifact link\./)
-    const link = findElement(tree, "a")
-    assert.equal(link.props.href, "https://hub.test/artifacts/prototype-abcdef")
-    assert.equal(link.props.target, "_blank")
-    findElements(tree, "button").find((b) => elementText(b) === "Open chat").props.onClick()
-    assert.deepEqual(fixture.navigation, ["/chat?thread=t"])
-    fixture.open()
-    await flush()
-    const trash = () => findElements(fixture.render(), "Button").find((b) => b.props["aria-label"] === "Delete Prototype")
-    trash().props.onClick()
-    assert.match(elementText(fixture.render()), /Delete this artifact\? The link stops working\./)
-    findElements(fixture.render(), "Button").find((b) => elementText(b) === "Cancel").props.onClick()
-    assert.doesNotMatch(elementText(fixture.render()), /Delete this artifact/)
-    assert.deepEqual(deleted, [])
-    trash().props.onClick()
-    findElements(fixture.render(), "Button").find((b) => elementText(b) === "Delete").props.onClick()
-    await flush()
-    assert.deepEqual(deleted, [artifact.slug])
-    assert.equal(findElement(fixture.render(), "a"), undefined)
-    assert.match(elementText(fixture.render()), /No artifacts yet/)
-  } finally { window.dispatchEvent = previous }
-})
-
-test("history search filters rows by title in each tab", async () => {
-  const now = Date.now()
-  const fixture = historyFixture({
-    fetchAIChatThreads: async () => [{ id: "a", title: "Swap meals", mode: "explore_idea", updatedAt: now }, { id: "b", title: "Quiz completion", mode: "explore_idea", updatedAt: now }],
-    fetchAIChatArtifacts: async () => [{ id: "x", slug: "meal-swap", title: "Meal swap prototype", currentVersion: 1, threadId: "a", threadTitle: "Swap meals", updatedAt: now, url: "/artifacts/meal-swap" }],
-  })
-  fixture.open()
-  await flush()
-  const search = () => findElement(fixture.render(), "Input")
-  assert.equal(search().props.placeholder, "Search my chats")
-  search().props.onChange({ target: { value: "QUIZ" } })
-  let text = elementText(fixture.render())
-  assert.match(text, /Quiz completion/)
-  assert.doesNotMatch(text, /Swap meals/)
-  search().props.onChange({ target: { value: "nothing" } })
-  assert.match(elementText(fixture.render()), /No chats match\./)
-  findElement(fixture.render(), "Tabs").props.onValueChange("artifacts")
-  assert.equal(search().props.placeholder, "Search my artifacts")
-  assert.match(elementText(fixture.render()), /No artifacts match\./)
-  search().props.onChange({ target: { value: "meal" } })
-  assert.match(elementText(fixture.render()), /Meal swap prototype/)
-})
-
-test("history refreshes open lists on debounced updates and reloads on reopen", async (t) => {
+test("sidebar reloads on debounced updates and when the open chat is new to the list", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const events = captureWindowListeners()
   let loads = 0
+  const rows = [{ id: "today", title: "First", mode: "explore_idea", updatedAt: Date.now() }]
   try {
-    const fixture = historyFixture({ fetchAIChatThreads: async () => { loads++; return [] } })
-    fixture.open(); fixture.render(); await flush()
+    const fixture = sidebarFixture({ fetchAIChatThreads: async () => { loads++; return [...rows] } })
+    fixture.render(); await flush(); fixture.render()
+    assert.equal(loads, 1)
     for (let i = 0; i < 4; i++) events.emit("ai-chat-thread-updated", { threadId: "any" })
     t.mock.timers.tick(299)
     assert.equal(loads, 1)
     t.mock.timers.tick(1); await flush()
     assert.equal(loads, 2)
-    findElement(fixture.render(), "Popover").props.onOpenChange(false); fixture.render()
-    events.emit("ai-chat-thread-updated", { threadId: "any" }); t.mock.timers.tick(300)
-    assert.equal(loads, 2)
-    fixture.open(); await flush()
+    // A chat created in this tab is opened before the hub reports it.
+    rows.unshift({ id: "created", title: "", mode: "explore_idea", updatedAt: Date.now() })
+    fixture.location.thread = "created"
+    fixture.render(); await flush()
     assert.equal(loads, 3)
+    assert.equal(fixture.sections()[1][1], 2)
+    // A stale link to a chat that is gone does not reload forever.
+    fixture.location.thread = "missing"
+    fixture.render(); await flush(); fixture.render(); await flush(); fixture.render()
+    assert.equal(loads, 4)
   } finally { events.restore() }
 })
 
-test("history regroups rows when an update arrives after midnight", async (t) => {
+test("sidebar regroups rows when an update arrives after midnight", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const events = captureWindowListeners()
   const clock = Date.now
   const evening = new Date(2026, 9, 15, 23, 50).getTime()
   try {
     Date.now = () => evening
-    const fixture = historyFixture({ fetchAIChatThreads: async () => [{ id: "a", title: "Late chat", mode: "explore_idea", updatedAt: evening }] })
-    fixture.open(); fixture.render(); await flush()
-    assert.match(elementText(fixture.render()), /Today.*Late chat/s)
+    const fixture = sidebarFixture({ fetchAIChatThreads: async () => [{ id: "a", title: "Late chat", mode: "explore_idea", updatedAt: evening }] }, "")
+    fixture.render(); await flush()
+    assert.equal(fixture.sections()[1][0], "Today")
     Date.now = () => new Date(2026, 9, 16, 0, 10).getTime()
     events.emit("ai-chat-thread-updated", { threadId: "any" }); t.mock.timers.tick(300); await flush()
-    const text = elementText(fixture.render())
-    assert.match(text, /Last 7 days.*Late chat/s)
-    assert.doesNotMatch(text, /Today/)
+    assert.deepEqual(fixture.sections().map(([label]) => label), ["Start", "Last 7 days", "Artifacts", "Workspace"])
   } finally { Date.now = clock; events.restore() }
+})
+
+test("chat routes map module pages and keep the open thread in the query", () => {
+  const { chatPageFromPath, chatPath } = chatRoute
+  assert.deepEqual(["/chat", "/chat/", "/chat/sources/", "/chat/artifacts", "/chat/templates/", "/chat/unknown/"].map(chatPageFromPath), ["chat", "chat", "sources", "artifacts", "templates", "chat"])
+  assert.deepEqual([chatPath(), chatPath("chat", "a b"), chatPath("sources"), chatPath("templates", "t")], ["/chat/", "/chat/?thread=a%20b", "/chat/sources/", "/chat/templates/?thread=t"])
+})
+
+test("module pages share the open conversation and New chat leaves them", async () => {
+  const fixture = chatFixture({ thread: "existing", api: { fetchAIChatThread: async () => ({ thread: thread("existing"), messages: [] }) } })
+  fixture.render()
+  fixture.requests[0].resolve(sources("A", ["A"], { artifactKit }))
+  await flush()
+  assert.equal(findElement(fixture.render(), "PageHeader").props.page, thread("existing").title)
+  for (const [path, page, title] of [["/chat/sources/", "SourcesPage", "Sources"], ["/chat/artifacts/", "ArtifactsPage", "My artifacts"], ["/chat/templates/", "TemplatesPage", "Artifact templates"]]) {
+    const tree = fixture.render(path)
+    assert.equal(findElement(tree, "PageHeader").props.page, title)
+    assert.ok(findElement(tree, page))
+    assert.equal(findElement(tree, "ChatComposer"), undefined)
+  }
+  // The template chosen on its page is the conversation's pin.
+  const templates = () => findElement(fixture.render("/chat/templates/"), "TemplatesPage")
+  assert.equal(templates().props.disabled, false)
+  templates().props.onChange("status-report")
+  assert.equal(templates().props.value, "status-report")
+  assert.equal(composerChip(fixture).props.value, "status-report")
+  assert.equal(sourcesOf(fixture.render).props.data.workspace, "A")
+  findElement(fixture.render("/chat/artifacts/"), "ArtifactsPage").props.onOpenChat("other")
+  assert.equal(window.location.pathname + window.location.search, "/chat/?thread=other")
+  window.history.pushState(null, "", "/chat/sources/?thread=existing")
+  findElement(fixture.render(), "PageHeader").props.cta.props.onClick()
+  assert.equal(window.location.pathname + window.location.search, "/chat/")
+  assert.equal(findElement(fixture.render(), "PageHeader").props.page, "New chat")
+})
+
+test("sources page lists groups, access and health, and refreshes", () => {
+  const { SourcesPage } = loadComponent("components/ai-chat/sources-page.tsx", {
+    "./artifact-kit": kitHelpers, "./sources": sourceHelpers,
+    "./page-blocks": loadComponent("components/ai-chat/page-blocks.tsx", { "@/components/ui/button": { Button: "Button" } }),
+  })
+  let refreshed = 0
+  const render = (props) => expand(SourcesPage({ loading: false, onRefreshSources() { refreshed++ }, ...props }))
+  assert.match(elementText(render({})), /Loading workspace sources/)
+  const failed = render({ error: "Unable to load workspace sources." })
+  assert.match(elementText(failed), /Unable to load workspace sources\./)
+  findElement(failed, "Button").props.onClick()
+  const data = sources("web-app", ["web-app"], { ticket: ticketTarget, artifactKit, sources: [
+    source("repositories", "connected", { name: "Repositories", detail: "acme/web, acme/api · default branch" }),
+    source("datadog", "unreachable", { name: "Datadog", detail: "Metrics and logs", error: "The API key was rejected." }),
+    source("issue_tracker", "connected", { name: "Linear", access: "read_create_ticket" }),
+  ] })
+  const tree = render({ data })
+  const text = elementText(tree)
+  for (const expected of ["What this chat can read", `It can only create artifacts and ${ticketTarget.tracker} tickets.`, "Workspace web-app.", "RepositoriesReadConnectedweb, api · default branch", "DatadogReadCan't reachMetrics and logsThe API key was rejected. Answers will skip Datadog until a check succeeds.", "LinearRead + create ticketConnected", "Design systemAppliedApplied to every artifact.", "Templates2 available2 templates: One-pager, Status report", "Set in the workspace configuration, the same for everyone in this workspace."]) assert.ok(text.includes(expected), expected)
+  assert.deepEqual(findElements(tree, "h2").map(elementText), ["What this chat can read", "Knowledge", "Data", "Tracker", "ArtifactsRefresh sources"])
+  // One refresh action and one footer, on the last card.
+  const refresh = findElements(tree, "Button")
+  assert.equal(refresh.length, 1)
+  refresh[0].props.onClick()
+  assert.equal(refreshed, 2)
+  assert.equal(findElement(render({ data, loading: true }), "Button").props.disabled, true)
+  const bare = render({ data: sources("A", ["A"], { configured: false, error: "ai_chat.yaml is invalid." }) })
+  assert.match(elementText(bare), /ai_chat\.yaml is invalid\. Ask your workspace administrator to configure it\..*No sources configured\./)
+})
+
+function artifactsFixture(api = {}) {
+  const hooks = createHooks()
+  const opened = []
+  const { ArtifactsPage } = loadComponent("components/ai-chat/artifacts-page.tsx", {
+    react: hooks.react,
+    // The web UI may run on another origin than the hub that serves artifact pages.
+    "@/lib/ai-chat-artifacts": loadComponent("lib/ai-chat-artifacts.ts", { "./hub-url": { getHubUrl: () => "https://hub.test" } }),
+    "@/lib/api": { fetchAIChatArtifacts: async () => [], ...api },
+    "./chat-sidebar": { historyTime: () => ({ label: "12:00" }) },
+    "./page-blocks": loadComponent("components/ai-chat/page-blocks.tsx", { "@/components/ui/button": { Button: "Button" } }),
+  })
+  return { opened, render: () => expand(hooks.render(() => ArtifactsPage({ onOpenChat: (id) => opened.push(id) }))) }
+}
+
+test("artifacts page handles loading, empty, error and retry states", async () => {
+  let fail = true
+  const fixture = artifactsFixture({ fetchAIChatArtifacts: async () => { if (fail) throw Error("offline"); return [] } })
+  assert.match(elementText(fixture.render()), /Loading artifacts/)
+  await flush()
+  assert.match(elementText(fixture.render()), /Unable to load artifacts\. Try again\./)
+  fail = false
+  findElements(fixture.render(), "Button").find((button) => elementText(button) === "Retry").props.onClick()
+  await flush()
+  assert.equal(elementText(fixture.render()), "No artifacts yet. Ask for a prototype in any chat.")
+})
+
+test("artifacts page confirms a deletion, removes the row and opens its chat", async () => {
+  const deleted = []
+  const published = []
+  const previous = window.dispatchEvent
+  global.CustomEvent ??= class { constructor(type, init) { this.type = type; this.detail = init.detail } }
+  window.dispatchEvent = (event) => published.push(event.detail)
+  try {
+    const artifact = { id: "a", slug: "prototype-abcdef", title: "Prototype", currentVersion: 3, threadId: "t", threadTitle: "Chat", updatedAt: Date.now(), url: "/artifacts/prototype-abcdef" }
+    const fixture = artifactsFixture({ fetchAIChatArtifacts: async () => [artifact], deleteAIChatArtifact: async (slug) => { deleted.push(slug) } })
+    fixture.render()
+    await flush()
+    const tree = fixture.render()
+    assert.match(elementText(tree), /Prototype.*v3 · 12:00 · from "Chat"/)
+    // The list is private; artifact links open for anyone signed in to the hub.
+    assert.match(elementText(tree), /Only you see this list\. Anyone signed in to the hub can open an artifact link\./)
+    const link = findElement(tree, "a")
+    assert.equal(link.props.href, "https://hub.test/artifacts/prototype-abcdef")
+    assert.equal(link.props.target, "_blank")
+    const button = (label) => findElements(fixture.render(), "Button").find((item) => elementText(item) === label)
+    button("Open chat").props.onClick()
+    assert.deepEqual(fixture.opened, ["t"])
+    assert.equal(button("Delete").props["aria-label"], "Delete Prototype")
+    button("Delete").props.onClick()
+    assert.match(elementText(fixture.render()), /Delete this artifact\? The link stops working\./)
+    assert.equal(button("Open chat"), undefined)
+    button("Cancel").props.onClick()
+    assert.doesNotMatch(elementText(fixture.render()), /Delete this artifact/)
+    assert.deepEqual(deleted, [])
+    button("Delete").props.onClick()
+    button("Delete").props.onClick()
+    await flush()
+    assert.deepEqual(deleted, [artifact.slug])
+    // The chat's artifact count changed, so its sidebar row must refresh.
+    assert.deepEqual(published, [{ threadId: "t" }])
+    assert.equal(findElement(fixture.render(), "a"), undefined)
+    assert.match(elementText(fixture.render()), /No artifacts yet/)
+  } finally { window.dispatchEvent = previous }
 })
 
 test("WS bursts resync only the open conversation and never replace a local stream", async (t) => {
@@ -2078,7 +2189,7 @@ test("message pin survives creation, sends on turns and resets on new chat", asy
   await flush()
   assert.equal(attempts[2][8], undefined)
   composerChip(fixture).props.onChange("free")
-  findElement(fixture.render(), "ChatHeader").props.onNewChat()
+  findElement(fixture.render(), "PageHeader").props.cta.props.onClick()
   fixture.render()
   fixture.requests.at(-1).resolve(sources("A", ["A"], { artifactKit }))
   await flush()
@@ -2190,10 +2301,10 @@ test("every created artifact can change template unless streaming or archived", 
 })
 
 test("sources popover lists artifact status and warnings without changing the source count", () => {
-  const { ChatHeader } = loadComponent("components/ai-chat/header.tsx", {
+  const { SourcesPopover } = loadComponent("components/ai-chat/sources-popover.tsx", {
     "lucide-react": {}, "@/components/ui/button": { Button: "Button" }, "./mode-cards": { chatModes: [] }, "./sources": sourceHelpers, "./artifact-kit": kitHelpers,
   })
-  const render = (kit) => ChatHeader({ mode: null, data: sources("A", ["A"], { sources: [source("posthog")], artifactKit: kit }) })
+  const render = (kit) => SourcesPopover({ mode: null, data: sources("A", ["A"], { sources: [source("posthog")], artifactKit: kit }) })
   for (const kit of [undefined, { designSystem: { status: "absent" }, templates: [], warnings: [] }]) assert.doesNotMatch(elementText(render(kit)), /Artifacts/)
   assert.match(elementText(render(artifactKit)), /ArtifactsDesign systemApplied to every artifact\.AppliedTemplates2 templates: One-pager, Status report2 available/)
   const tree = render({ ...artifactKit, designSystem: { status: "invalid", error: "Bad CSS." }, warnings: ["Skipped invalid template."] })

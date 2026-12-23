@@ -2,7 +2,7 @@
 
 import { memo, useMemo } from "react"
 import { ChevronRight } from "lucide-react"
-import { cn } from "@/lib/utils"
+import { cn, formatClock } from "@/lib/utils"
 import {
   collapseStepRuns,
   formatDurationMs,
@@ -16,10 +16,6 @@ import { StepList } from "./step-row"
 import { ActivitySummaryBlock } from "./activity-summary-block"
 import { useToggleAnchor } from "./anchor-context"
 import type { TimelineDensity } from "./timeline-toolbar"
-
-function formatClock(date: Date): string {
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-}
 
 function StatusPill({ status }: { status: TurnStatus }) {
   return (

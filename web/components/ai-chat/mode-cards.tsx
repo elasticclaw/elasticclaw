@@ -14,13 +14,12 @@ export type ChatMode = typeof chatModes[number]["id"]
 
 export function ModeCards({ mode, examples, onSelect }: { mode: ChatMode | null; examples: Partial<Record<ChatMode, string>>; onSelect: (mode: ChatMode) => void }) {
   return (
-    <div className="grid grid-cols-4 gap-2.5">
-      {chatModes.map(({ id, name, icon: Icon, description }) => (
-        <button key={id} type="button" aria-pressed={mode === id} onClick={() => onSelect(id)} className={cn("flex flex-col items-start rounded-xl border bg-card p-4 text-left transition-colors hover:border-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", mode === id && "border-primary bg-accent")}>
-          <span className="mb-2 inline-flex size-7 items-center justify-center rounded-lg bg-muted"><Icon className="size-4" /></span>
-          <h2 className="text-sm font-semibold">{name}</h2>
-          <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{description}</p>
-          {examples[id] && <p className="mt-2 text-xs italic leading-relaxed text-muted-foreground">“{examples[id]}”</p>}
+    <div className="grid grid-cols-[repeat(auto-fit,minmax(190px,1fr))] gap-3">
+      {chatModes.map(({ id, name, description }) => (
+        <button key={id} type="button" aria-pressed={mode === id} onClick={() => onSelect(id)} className={cn("flex flex-col gap-1.5 rounded-[10px] border bg-card px-4 py-3.5 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring", mode === id ? "border-foreground" : "border-border")}>
+          <h2 className="font-medium">{name}</h2>
+          <p className="text-xs leading-[1.45] text-muted-foreground">{description}</p>
+          {examples[id] && <p className="text-xs italic leading-[1.45] text-[#a3a3a3]">“{examples[id]}”</p>}
         </button>
       ))}
     </div>
