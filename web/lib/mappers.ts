@@ -121,6 +121,9 @@ export function mapApiClaw(
     llm_limited_until: overrides.llm_limited_until ?? apiClaw.llm_limited_until,
     llm_providers: overrides.llm_providers ?? apiClaw.llm_providers,
     limited_providers: overrides.limited_providers ?? apiClaw.limited_providers,
+    current_model: overrides.current_model ?? apiClaw.current_model,
+    model_fallback: overrides.model_fallback ?? apiClaw.model_fallback,
+    model_switches: overrides.model_switches ?? apiClaw.model_switches,
   }
 }
 

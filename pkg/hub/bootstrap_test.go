@@ -1646,7 +1646,7 @@ func TestBootstrapScript_Shellcheck(t *testing.T) {
 		}()},
 		{"multi_provider_extras", func() BootstrapParams {
 			p := baseParams()
-			b := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", p.DefaultModel, []string{"anthropic", "openai"})
+			b := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", p.DefaultModel, []string{"anthropic", "openai"}, []string{"anthropic/claude-haiku-4-5", "openai/gpt-5.5"})
 			p.LLMProvider = b.Provider
 			p.ProviderConfig = b.ProviderConfig
 			p.APIKeyAuthSync = b.APIKeyAuthSync
@@ -1662,7 +1662,7 @@ func TestBootstrapScript_Shellcheck(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			script := GenerateReplicatedBootstrapScript(tc.params)
 			if tc.name == "multi_provider_snippets" {
-				b := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", "", []string{"anthropic", "openai"})
+				b := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", "", []string{"anthropic", "openai"}, []string{"anthropic/claude-haiku-4-5", "openai/gpt-5.5"})
 				script = "#!/bin/bash\n" + b.APIKeyAuthSync + "\n" + b.ProviderConfig + "\n"
 			}
 			f, err := os.CreateTemp("", "bootstrap-*.sh")
@@ -2006,29 +2006,37 @@ func bootstrapGoldenScript(defaultModel, provider, providerConfig, apiKeyAuthSyn
 }
 
 var (
-	bootstrapGoldenOnce sync.Once
-	bootstrapGoldenData map[string]map[string]string
-	bootstrapGoldenErr  error
+	bootstrapGoldenMu   sync.Mutex
+	bootstrapGoldenData = map[string]map[string]map[string]string{}
 )
 
 // readBootstrapGolden returns one captured field of one fixture from
 // testdata/bootstrap_golden.json ({fixture: {field: output}}).
 func readBootstrapGolden(t *testing.T, fixture, field string) string {
 	t.Helper()
-	bootstrapGoldenOnce.Do(func() {
-		data, err := os.ReadFile(filepath.Join("testdata", "bootstrap_golden.json"))
-		if err != nil {
-			bootstrapGoldenErr = err
-			return
-		}
-		bootstrapGoldenErr = json.Unmarshal(data, &bootstrapGoldenData)
-	})
-	if bootstrapGoldenErr != nil {
-		t.Fatalf("load bootstrap golden: %v", bootstrapGoldenErr)
-	}
-	value, ok := bootstrapGoldenData[fixture][field]
+	return readBootstrapGoldenFile(t, "bootstrap_golden.json", fixture, field)
+}
+
+// readBootstrapGoldenFile returns one captured field of one fixture from
+// testdata/<file> ({fixture: {field: output}}), loading each file once.
+func readBootstrapGoldenFile(t *testing.T, file, fixture, field string) string {
+	t.Helper()
+	bootstrapGoldenMu.Lock()
+	defer bootstrapGoldenMu.Unlock()
+	golden, ok := bootstrapGoldenData[file]
 	if !ok {
-		t.Fatalf("golden %s.%s missing from testdata/bootstrap_golden.json", fixture, field)
+		data, err := os.ReadFile(filepath.Join("testdata", file))
+		if err != nil {
+			t.Fatalf("load bootstrap golden: %v", err)
+		}
+		if err := json.Unmarshal(data, &golden); err != nil {
+			t.Fatalf("load bootstrap golden: %v", err)
+		}
+		bootstrapGoldenData[file] = golden
+	}
+	value, ok := golden[fixture][field]
+	if !ok {
+		t.Fatalf("golden %s.%s missing from testdata/%s", fixture, field, file)
 	}
 	return value
 }
@@ -2075,13 +2083,86 @@ func TestBootstrapScriptGoldenSingleProvider(t *testing.T) {
 				}
 			}
 			for _, providers := range fx.providers {
-				b := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, providers)
+				b := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, providers, nil)
 				for field, value := range bootstrapGoldenFields(fx.defaultModel, b) {
 					if value != want[field] {
 						t.Errorf("bundle with providers %q: %s differs from golden file %s.%s.golden", providers, field, fx.name, field)
 					}
 				}
 			}
+		})
+	}
+}
+
+// stageModelsGoldenFixture is a claw with stored OpenAI stage ids, the only
+// case whose bootstrap Stage B changes (exact-id seeding, B-D6). Its output
+// is captured in testdata/bootstrap_golden_stage_models.json.
+type stageModelsGoldenFixture struct {
+	bootstrapGoldenFixture
+	stageModels []string
+	// seeded is the exact id list the seed snippet must carry.
+	seeded []string
+}
+
+func stageModelsGoldenFixtures() []stageModelsGoldenFixture {
+	return []stageModelsGoldenFixture{
+		{
+			bootstrapGoldenFixture: bootstrapGoldenFixture{
+				name:         "openai_stage_models",
+				keys:         types.LLMKeysList{{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true}},
+				keyName:      "openai-main",
+				defaultModel: "openai/gpt-5.5",
+				providers:    [][]string{{"openai"}},
+			},
+			stageModels: []string{"openai/gpt-5.4-mini", "openai/gpt-5.5"},
+			seeded:      []string{"openai/gpt-5.4-mini"},
+		},
+		{
+			bootstrapGoldenFixture: bootstrapGoldenFixture{
+				name:         "anthropic_openai_extra_stage_models",
+				keys:         multiProviderKeys(),
+				keyName:      "anthropic-main",
+				defaultModel: "anthropic/claude-sonnet-4-6",
+				providers:    [][]string{{"anthropic", "openai"}},
+			},
+			stageModels: []string{"anthropic/claude-haiku-4-5", "openai/gpt-5.5"},
+			seeded:      []string{"openai/gpt-5.5"},
+		},
+	}
+}
+
+// TestBootstrapScriptGoldenOpenAIStageModels pins the bootstrap of claws with
+// OpenAI stage ids: the bundle and the replicated script match the golden
+// file, ProviderConfig is the seed snippet in front of the bundle without
+// stage ids, and the snippet's payload decodes to exactly the expected ids.
+func TestBootstrapScriptGoldenOpenAIStageModels(t *testing.T) {
+	const file = "bootstrap_golden_stage_models.json"
+	for _, fx := range stageModelsGoldenFixtures() {
+		t.Run(fx.name, func(t *testing.T) {
+			b := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, fx.providers[0], fx.stageModels)
+			for field, value := range bootstrapGoldenFields(fx.defaultModel, b) {
+				if value != readBootstrapGoldenFile(t, file, fx.name, field) {
+					t.Errorf("%s differs from golden %s.%s", field, fx.name, field)
+				}
+			}
+			without := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, fx.providers[0], nil)
+			seed := buildOpenClawExtraProviderConfig(fx.seeded)
+			if b.ProviderConfig != seed+"\n"+without.ProviderConfig {
+				t.Fatalf("ProviderConfig is not the seed snippet + the bundle without stage ids:\n%s", b.ProviderConfig)
+			}
+			encoded, _, ok := strings.Cut(strings.TrimPrefix(seed, "ELASTICCLAW_SEED_MODELS_B64='"), "'")
+			if !ok {
+				t.Fatalf("seed snippet does not start with the payload assignment:\n%s", seed)
+			}
+			raw, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				t.Fatalf("decode payload: %v", err)
+			}
+			var ids []string
+			if err := json.Unmarshal(raw, &ids); err != nil || !slices.Equal(ids, fx.seeded) {
+				t.Fatalf("payload = %s (%v), want %q", raw, err, fx.seeded)
+			}
+			assertNotContains(t, b.ProviderConfig, "'openai/*'] =", "a Stage A wildcard write")
 		})
 	}
 }
@@ -2119,26 +2200,29 @@ func TestExtraLLMProviders(t *testing.T) {
 		{Name: "anthropic-main", Provider: "anthropic", APIKey: "sk-test-anthropic", Default: true},
 	}
 
+	// Stage ids of the claw; the default model is not one of them.
+	stageModels := []string{"anthropic/claude-haiku-4-5", "openai/gpt-5.4-mini"}
+	seeded := []string{"openai/gpt-5.4-mini"}
 	cases := []struct {
 		name       string
 		keys       types.LLMKeysList
 		providers  []string
 		active     string
 		wantExtras []string
-		wantSeed   bool
+		wantSeed   []string
 	}{
 		{name: "nil set", keys: keys, active: "anthropic"},
 		{name: "single provider", keys: keys, providers: []string{"anthropic"}, active: "anthropic"},
 		{name: "repeated single provider", keys: keys, providers: []string{"anthropic", "anthropic"}, active: "anthropic"},
 		{name: "single openai set on anthropic key", keys: keys, providers: []string{"openai"}, active: "anthropic"},
-		{name: "single openai set on openai key", keys: keys, providers: []string{"openai"}, active: "openai"},
-		{name: "anthropic active with openai", keys: keys, providers: []string{"anthropic", "openai"}, active: "anthropic", wantExtras: []string{"openai"}, wantSeed: true},
-		{name: "openai active with anthropic", keys: keys, providers: []string{"openai", "anthropic"}, active: "openai", wantExtras: []string{"anthropic"}, wantSeed: true},
+		{name: "single openai set on openai key", keys: keys, providers: []string{"openai"}, active: "openai", wantSeed: seeded},
+		{name: "anthropic active with openai", keys: keys, providers: []string{"anthropic", "openai"}, active: "anthropic", wantExtras: []string{"openai"}, wantSeed: seeded},
+		{name: "openai active with anthropic", keys: keys, providers: []string{"openai", "anthropic"}, active: "openai", wantExtras: []string{"anthropic"}, wantSeed: seeded},
 		{name: "codex active with openai shares the runtime", keys: codexKeys, providers: []string{"codex", "openai"}, active: "codex"},
 		{name: "unsupported providers dropped", keys: allKeys, providers: []string{"anthropic", "fireworks", "ollama", "grok"}, active: "anthropic", wantExtras: nil},
-		{name: "order stable and deduplicated", keys: allKeys, providers: []string{"fireworks", "openai", "anthropic", "openai", "anthropic"}, active: "fireworks", wantExtras: []string{"openai", "anthropic"}, wantSeed: true},
+		{name: "order stable and deduplicated", keys: allKeys, providers: []string{"fireworks", "openai", "anthropic", "openai", "anthropic"}, active: "fireworks", wantExtras: []string{"openai", "anthropic"}, wantSeed: seeded},
 		{name: "openai without key", keys: anthropicOnly, providers: []string{"anthropic", "openai"}, active: "anthropic"},
-		{name: "several openai entries use the exported first", keys: ambiguousOpenAI, providers: []string{"anthropic", "openai"}, active: "anthropic", wantExtras: []string{"openai"}, wantSeed: true},
+		{name: "several openai entries use the exported first", keys: ambiguousOpenAI, providers: []string{"anthropic", "openai"}, active: "anthropic", wantExtras: []string{"openai"}, wantSeed: seeded},
 		{name: "openai without api key", keys: noAPIKeyOpenAI, providers: []string{"anthropic", "openai"}, active: "anthropic"},
 	}
 	for _, tc := range cases {
@@ -2150,26 +2234,30 @@ func TestExtraLLMProviders(t *testing.T) {
 			if distinctProviderCount(tc.providers) <= 1 && extras != nil {
 				t.Fatalf("extraLLMProviders = %#v, want nil for a single-provider set", extras)
 			}
-			if seed := seedOpenAIWildcard(tc.providers, tc.active, extras); seed != tc.wantSeed {
-				t.Fatalf("seedOpenAIWildcard = %v, want %v", seed, tc.wantSeed)
+			if seed := openAIStageModelsToSeed(tc.providers, tc.active, extras, stageModels, "openai/gpt-5.5"); !slices.Equal(seed, tc.wantSeed) {
+				t.Fatalf("openAIStageModelsToSeed = %q, want %q", seed, tc.wantSeed)
 			}
 		})
 	}
 }
 
-func TestBuildOpenClawExtraProviderConfigRegistersOpenAIWildcard(t *testing.T) {
-	if got := buildOpenClawExtraProviderConfig(false); got != "" {
-		t.Fatalf("expected no snippet without openai, got %q", got)
+func TestBuildOpenClawExtraProviderConfigSeedsExactIDs(t *testing.T) {
+	if got := buildOpenClawExtraProviderConfig(nil); got != "" {
+		t.Fatalf("expected no snippet without ids, got %q", got)
 	}
-	snippet := buildOpenClawExtraProviderConfig(true)
-	for _, secret := range []string{"sk-test", "anthropic-main", "openai-main", "gpt-", "claude-"} {
+	// Forged ids reach the snippet as data only and are skipped by Python;
+	// Anthropic ids need no entry.
+	snippet := buildOpenClawExtraProviderConfig([]string{
+		"openai/gpt-5.4-mini", "anthropic/claude-haiku-4-5", "openai/x';touch pwned;'", "openai/y\n", `openai/$(touch pwned)`,
+	})
+	for _, secret := range []string{"sk-test", "anthropic-main", "openai-main", "gpt-", "claude-", "pwned", "$("} {
 		assertNotContains(t, snippet, secret, "no model id, key name or key value")
 	}
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not in PATH")
 	}
 
-	wildcard := map[string]any{"agentRuntime": map[string]any{"id": "openclaw"}}
+	seededEntry := map[string]any{"agentRuntime": map[string]any{"id": "openclaw"}}
 	run := func(t *testing.T, home string) []byte {
 		t.Helper()
 		cmd := exec.Command("bash", "-c", snippet)
@@ -2211,7 +2299,7 @@ func TestBuildOpenClawExtraProviderConfigRegistersOpenAIWildcard(t *testing.T) {
 			"models": map[string]any{"anthropic/claude-opus-5": map[string]any{}},
 		}}})
 		defaults := defaultsOf(got)
-		want := map[string]any{"anthropic/claude-opus-5": map[string]any{}, "openai/*": wildcard}
+		want := map[string]any{"anthropic/claude-opus-5": map[string]any{}, "openai/gpt-5.4-mini": seededEntry}
 		if !reflect.DeepEqual(defaults["models"], want) {
 			t.Fatalf("models = %#v, want %#v", defaults["models"], want)
 		}
@@ -2225,21 +2313,21 @@ func TestBuildOpenClawExtraProviderConfigRegistersOpenAIWildcard(t *testing.T) {
 			"model":  "openai/gpt-5.5",
 			"models": map[string]any{"openai/gpt-5.5": own},
 		}}})
-		want := map[string]any{"openai/gpt-5.5": own, "openai/*": wildcard}
+		want := map[string]any{"openai/gpt-5.5": own, "openai/gpt-5.4-mini": seededEntry}
 		if models := defaultsOf(got)["models"]; !reflect.DeepEqual(models, want) {
 			t.Fatalf("models = %#v, want %#v", models, want)
 		}
 	})
-	t.Run("no file creates only the wildcard", func(t *testing.T) {
+	t.Run("no file creates only the seeded ids", func(t *testing.T) {
 		got := runWith(t, nil)
-		want := map[string]any{"agents": map[string]any{"defaults": map[string]any{"models": map[string]any{"openai/*": wildcard}}}}
+		want := map[string]any{"agents": map[string]any{"defaults": map[string]any{"models": map[string]any{"openai/gpt-5.4-mini": seededEntry}}}}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("config = %#v, want %#v", got, want)
 		}
 	})
 	t.Run("models not a dict is replaced", func(t *testing.T) {
 		got := runWith(t, map[string]any{"agents": map[string]any{"defaults": map[string]any{"models": []any{"x"}}}})
-		want := map[string]any{"openai/*": wildcard}
+		want := map[string]any{"openai/gpt-5.4-mini": seededEntry}
 		if models := defaultsOf(got)["models"]; !reflect.DeepEqual(models, want) {
 			t.Fatalf("models = %#v, want %#v", models, want)
 		}
@@ -2382,7 +2470,7 @@ func TestExtraAPIKeyAuthSyncFailureIsNonFatal(t *testing.T) {
 	keys := multiProviderKeys()
 	run := func(t *testing.T, keyName string, providers []string, failProvider string) (home string, stderr string, err error) {
 		t.Helper()
-		shell := buildOpenClawLLMBootstrap(keys, keyName, "", providers).APIKeyAuthSync
+		shell := buildOpenClawLLMBootstrap(keys, keyName, "", providers, nil).APIKeyAuthSync
 		home, path := fakeOpenClawHome(t, failingPasteOpenClaw)
 		cmd := exec.Command("bash", "-c", shell)
 		cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+path, "FAIL_PROVIDER="+failProvider,
@@ -2423,11 +2511,11 @@ func TestExtraAPIKeyAuthSyncFailureIsNonFatal(t *testing.T) {
 
 func TestBuildOpenClawLLMBootstrapOrder(t *testing.T) {
 	keys := multiProviderKeys()
-	extraConfig := buildOpenClawExtraProviderConfig(true)
 
 	t.Run("anthropic initial with openai extra", func(t *testing.T) {
 		today := todayOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6")
-		b := buildOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"})
+		b := buildOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}, []string{"anthropic/claude-haiku-4-5", "openai/gpt-5.5"})
+		extraConfig := buildOpenClawExtraProviderConfig([]string{"openai/gpt-5.5"})
 		if b.ProviderConfig != extraConfig+"\n"+today.ProviderConfig {
 			t.Fatalf("ProviderConfig is not extra snippet + today's snippet:\n%s", b.ProviderConfig)
 		}
@@ -2441,7 +2529,8 @@ func TestBuildOpenClawLLMBootstrapOrder(t *testing.T) {
 	})
 	t.Run("openai initial with anthropic extra", func(t *testing.T) {
 		today := todayOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5")
-		b := buildOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5", []string{"openai", "anthropic"})
+		b := buildOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5", []string{"openai", "anthropic"}, []string{"openai/gpt-5.4-mini", "openai/gpt-5.5"})
+		extraConfig := buildOpenClawExtraProviderConfig([]string{"openai/gpt-5.4-mini"})
 		if b.ProviderConfig != extraConfig+"\n"+today.ProviderConfig {
 			t.Fatalf("ProviderConfig is not extra snippet + today's snippet:\n%s", b.ProviderConfig)
 		}
@@ -2461,7 +2550,7 @@ func TestOpenClawLLMBootstrapSingleProviderIdentical(t *testing.T) {
 	for _, fx := range bootstrapGoldenFixtures() {
 		today := todayOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel)
 		for _, providers := range fx.providers {
-			if got := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, providers); got != today {
+			if got := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, providers, nil); got != today {
 				t.Errorf("%s with providers %q: bundle differs from today's builders", fx.name, providers)
 			}
 		}
@@ -2471,7 +2560,7 @@ func TestOpenClawLLMBootstrapSingleProviderIdentical(t *testing.T) {
 func TestOpenClawProviderConfigExtraFailureIsNonFatal(t *testing.T) {
 	requireBashAndPython(t)
 	realPython, _ := exec.LookPath("python3")
-	snippet := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}).ProviderConfig
+	snippet := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}, []string{"openai/gpt-5.5"}).ProviderConfig
 	// python3 shim that fails for the snippet containing $FAIL_MARKER and runs
 	// the real interpreter otherwise.
 	shim := "#!/bin/bash\nscript=$(cat)\ncase \"$script\" in *\"$FAIL_MARKER\"*) exit 1 ;; esac\nprintf '%s\\n' \"$script\" | " + shellQuote(realPython) + " \"$@\"\n"

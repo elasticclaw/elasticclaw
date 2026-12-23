@@ -265,6 +265,10 @@ func TestCreationPathsStoreLLMProviders(t *testing.T) {
 			if got := llmProvClawProviders(t, db, id); !got.Valid || got.String != `["anthropic","openai"]` {
 				t.Fatalf("llm_providers = %+v, want [\"anthropic\",\"openai\"]", got)
 			}
+			// T-B2.4: the same INSERT writes the exact stage ids.
+			if got := readStageModelRow(t, db, id).StageModels; !got.Valid || got.String != `["openai/gpt-5.5"]` {
+				t.Fatalf("stage_models = %+v, want [\"openai/gpt-5.5\"]", got)
+			}
 			notices := llmProvProviderNotices(llmProvHubNotices(t, db, id))
 			if len(notices) != 1 || notices[0] != llmProvUnusableOpenAIWarning {
 				t.Fatalf("provider notices = %q, want exactly [%q]", notices, llmProvUnusableOpenAIWarning)
@@ -367,7 +371,7 @@ func TestWorkflowEditAffectsOnlyFutureClaws(t *testing.T) {
 	if got == nil {
 		t.Fatal("re-provisioning did not reach Docker container creation")
 	}
-	want := buildOpenClawLLMBootstrap(keys, "", got["OPENCLAW_DEFAULT_MODEL"], []string{"anthropic"})
+	want := buildOpenClawLLMBootstrap(keys, "", got["OPENCLAW_DEFAULT_MODEL"], []string{"anthropic"}, nil)
 	if got["ELASTICCLAW_PROVIDER_CONFIG"] != want.ProviderConfig || got["ELASTICCLAW_API_KEY_AUTH_SYNC"] != want.APIKeyAuthSync {
 		t.Fatal("re-provisioning built a different bootstrap than the creation-time set")
 	}
@@ -427,6 +431,10 @@ func TestCreateClawAPIStoresLLMProviders(t *testing.T) {
 			}
 			if got := llmProvClawProviders(t, db, id); got != tc.want {
 				t.Fatalf("llm_providers = %+v, want %+v", got, tc.want)
+			}
+			// T-B2.4: no workflow, so no stage ids; "[]" (feature on), never NULL.
+			if got := readStageModelRow(t, db, id).StageModels; !got.Valid || got.String != `[]` {
+				t.Fatalf("stage_models = %+v, want []", got)
 			}
 			if notices := llmProvProviderNotices(llmProvHubNotices(t, db, id)); len(notices) != 0 {
 				t.Fatalf("unexpected provider notices %q", notices)

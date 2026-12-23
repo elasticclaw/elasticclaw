@@ -42,6 +42,36 @@ type Claw struct {
 	// LimitedProviders lists every provider of the claw whose key is out of
 	// allowance. Only an Active entry pauses the claw (LLMLimitedUntil).
 	LimitedProviders []ClawLimitedProvider `json:"limited_providers,omitempty"`
+	// CurrentModel is the model the claw's session runs on: the last
+	// heartbeat model while connected, else the confirmed stage model, with
+	// the default resolved to the claw's default model.
+	CurrentModel string `json:"current_model,omitempty"`
+	// ModelFallback is set while the session is on the default because a
+	// stage model could not be used; the next successful switch clears it.
+	ModelFallback *ClawModelFallback `json:"model_fallback,omitempty"`
+	// ModelSwitches is the claw's most recent stage model switches, newest
+	// first, from its task run's model_selected events.
+	ModelSwitches []ClawModelSwitch `json:"model_switches,omitempty"`
+}
+
+// ClawModelSwitch is one stage model switch shown on the claw card. Model
+// ids are provider-qualified, or "default" for the claw's default model.
+type ClawModelSwitch struct {
+	At             time.Time `json:"at"`
+	StageID        string    `json:"stage_id,omitempty"`
+	Previous       string    `json:"previous"`
+	Requested      string    `json:"requested"`
+	Status         string    `json:"status"` // applied | reapplied | fallback | pending | deferred
+	FallbackReason string    `json:"fallback_reason,omitempty"`
+}
+
+// ClawModelFallback is the last stage model fallback of a claw
+// (claws.model_fallback). It carries model ids and a reason only.
+type ClawModelFallback struct {
+	Requested string    `json:"requested"`
+	Reason    string    `json:"reason"`
+	StageID   string    `json:"stage_id,omitempty"` // the stage that requested the model, when known
+	At        time.Time `json:"at"`
 }
 
 // ClawLimitedProvider is one provider of a claw with an active usage limit.
@@ -126,6 +156,10 @@ func ParseWorkflowEffectFormat(format string) (WorkflowEffectEvent, bool) {
 //   - "file_read"     hub → claw     {request_id, path}
 //   - "file_read_resp" claw → hub    FileReadResp
 //   - "nudge"         hub → claw     {claw_id, content} — mid-turn watchdog nudge
+//
+// Session model switching:
+//   - "session_model"     hub → claw  SessionModelPayload
+//   - "session_model_ack" claw → hub  SessionModelAck
 type WSMessage struct {
 	Type    string      `json:"type"`
 	Payload interface{} `json:"payload,omitempty"`
@@ -265,6 +299,46 @@ type VolumeAttachAck struct {
 	OK        bool   `json:"ok"`
 	Error     string `json:"error,omitempty"`
 }
+
+// SessionModelPayload asks the bridge to switch the OpenClaw session model.
+// Model nil = reset to agents.defaults.model (sessions.patch {model:null}).
+type SessionModelPayload struct {
+	RequestID  string  `json:"request_id"`
+	Model      *string `json:"model"`
+	Generation int64   `json:"generation"`         // claws.desired_model_generation; bridge ignores lower values
+	StageID    string  `json:"stage_id,omitempty"` // logging only
+}
+
+// SessionModelAck answers a session_model (Source "request"), or reports a
+// bridge-side re-apply (Source "reapply") or a first-turn fallback (Source "turn").
+type SessionModelAck struct {
+	RequestID  string `json:"request_id,omitempty"` // empty unless Source == "request"
+	Source     string `json:"source"`               // "request" | "reapply" | "turn"
+	Generation int64  `json:"generation"`           // the request's generation; for "stale": the bridge's persisted generation
+	OK         bool   `json:"ok"`
+	Status     string `json:"status,omitempty"`      // "applied" | "pending" | "stale" | "fell_back" | "reapplied"
+	Transient  bool   `json:"transient,omitempty"`   // !OK: gateway unreachable; intent kept
+	FellBack   bool   `json:"fell_back,omitempty"`   // bridge already patched model:null
+	ErrorClass string `json:"error_class,omitempty"` // "patch_rejected" or a ClassifySessionModelError class
+	Model      string `json:"model,omitempty"`       // request: model the gateway resolved (display only); reapply/turn: the stage model that failed
+	Error      string `json:"error,omitempty"`       // gateway text, truncated by the bridge to 300 runes
+}
+
+// SessionModelAck.Source values.
+const (
+	SessionModelSourceRequest = "request"
+	SessionModelSourceReapply = "reapply"
+	SessionModelSourceTurn    = "turn"
+)
+
+// SessionModelAck.Status values.
+const (
+	SessionModelStatusApplied   = "applied"
+	SessionModelStatusPending   = "pending"
+	SessionModelStatusStale     = "stale"
+	SessionModelStatusFellBack  = "fell_back"
+	SessionModelStatusReapplied = "reapplied"
+)
 
 type VolumeSyncPayload struct {
 	RequestID  string `json:"request_id"`

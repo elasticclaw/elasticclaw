@@ -128,6 +128,15 @@ type Server struct {
 	fileReadWaiters     map[string]chan types.FileReadResp // request_id -> waiter
 	volumeAttachWaiters map[string]chan types.VolumeAttachAck
 	volumeSyncWaiters   map[string]chan types.VolumeSyncAck
+	sessionModelWaiters map[string]chan types.SessionModelAck // request_id -> waiter (stage_model.go)
+
+	// Per-claw session model state (stage_model.go). stageModelLocks holds a
+	// capacity-1 chan struct{} per claw id, a context-aware lock that is never
+	// pruned; stageModelReportsInFlight marks claws with a bridge report being
+	// handled; stageModelDropLogAt rate-limits the log of dropped reports.
+	stageModelLocks           sync.Map
+	stageModelReportsInFlight sync.Map
+	stageModelDropLogAt       sync.Map
 
 	checkpointMu      sync.Mutex
 	checkpointWaiters map[string]chan error // checkpoint_id -> waiter
@@ -413,6 +422,8 @@ type clawConn struct {
 	gatewayHealthySince    time.Time       // start of the current unbroken gateway healthy+ready heartbeat run; zero = not healthy
 	bridgeErrorStreak      int             // consecutive turns that came back as a claw-bridge transport error (NEXT-725)
 	llmLimitedUntil        time.Time       // provider is out of allowance until this instant; zero = not limited (see llm_usage_limit.go)
+	limitProvider          string          // last session provider claws.limit_key was resolved for, or a rejected heartbeat one (see setClawLimitProvider)
+	heartbeatModel         string          // last heartbeat session model, provider-qualified; "" until one is reported (types.Claw.CurrentModel)
 	lastTurnFinishedAt     time.Time       // when the last streaming turn ended (for post-restart resume window)
 	connectedAt            time.Time       // when this connection registered; immutable after registration
 	idleNotifiedAt         time.Time       // when the agent_idle notification fired for the current idle stretch (zero = armed)
@@ -422,6 +433,15 @@ type clawConn struct {
 	subagentsActiveSince   time.Time       // first report of the current unbroken run of active-subagent heartbeats (zero = none running; see agentIdleResumeSubagentCeiling)
 	subagentsLastSeenAt    time.Time       // last heartbeat that reported active subagents; unlike subagentsActiveAt it survives a zero report, so the idle clock restarts when spawned work ends
 	subagentsEndedAt       time.Time       // when a heartbeat explicitly reported zero active subagents after some were seen; only this, not a stale report, proves they finished
+
+	// capabilities are the bridge capabilities this registration advertised;
+	// closed is closed when this connection's read loop exits. Both are set
+	// at registration and never change, so they are read without cc.mu.
+	capabilities map[string]bool
+	closed       chan struct{}
+
+	sessionModelResendPending bool // the register re-send of the stored session model is not written yet
+	modelFallbackPending      bool // a model fallback is persisted but its reset frame is not written yet
 
 	deliveryInFlight bool // serializes DB-backed delivery writes
 
@@ -467,6 +487,29 @@ func (s *Server) workflowV2OwnsExecution(cc *clawConn) bool {
 		cc.mu.Lock()
 		cc.workflowV2Controlled = true
 		cc.mu.Unlock()
+	}
+	return owned
+}
+
+// workflowV2OwnsClaw is workflowV2OwnsExecution for a claw id: the live
+// connection when there is one, else the durable store. Lookup failures fail
+// closed (owned), so a v1 stage model switch never reaches a v2 claw.
+func (s *Server) workflowV2OwnsClaw(clawID string) bool {
+	s.mu.RLock()
+	cc := s.claws[clawID]
+	s.mu.RUnlock()
+	if cc != nil {
+		return s.workflowV2OwnsExecution(cc)
+	}
+	var tenantID string
+	if err := s.db.QueryRow(`SELECT tenant_id FROM claws WHERE id=?`, clawID).Scan(&tenantID); err != nil {
+		log.Printf("[workflow-v2] ownership lookup for %s failed; treating it as owned: %v", shortID(clawID), err)
+		return true
+	}
+	owned, err := s.workflowV2Store().OwnsClawExecution(context.Background(), tenantID, clawID)
+	if err != nil {
+		log.Printf("[workflow-v2] ownership lookup for %s failed; treating it as owned: %v", shortID(clawID), err)
+		return true
 	}
 	return owned
 }
@@ -1724,7 +1767,7 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 	limitRecords := s.llmUsageLimitRecords()
 
 	rows, err := s.db.Query(
-		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,'') FROM claws WHERE tenant_id = ? AND status != 'deleted' ORDER BY created_at DESC`,
+		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,''), `+clawLimitKeySQL+`, applied_model, model_fallback FROM claws WHERE tenant_id = ? AND status != 'deleted' ORDER BY created_at DESC`,
 		tenantID,
 	)
 	if err != nil {
@@ -1735,18 +1778,24 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	var out []types.Claw
-	var llmKeys []string // llm_key of out[i], for limited_providers
+	var llmKeys, limitKeys []string // llm_key and effective limit key of out[i], for limited_providers
+	// Connection, applied_model and default_model of out[i], for current_model:
+	// cc.mu is taken only after the cursor closes, since requestCheckpoint
+	// holds cc.mu across a DB write (lock-order inversion on one connection).
+	var conns []*clawConn
+	var appliedModels, defaultModels []string
 	for rows.Next() {
 		var c types.Claw
 		var lastSeen sql.NullTime
 		var tagsJSON string
 		var llmLimitedUntil int64
 		var llmProviders sql.NullString
-		var llmKey, defaultModel string
-		if err := rows.Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel); err != nil {
+		var llmKey, defaultModel, limitKey, appliedModel, modelFallback string
+		if err := rows.Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel, &limitKey, &appliedModel, &modelFallback); err != nil {
 			continue
 		}
 		c.LLMLimitedUntil = optionalTime(llmLimitedUntil)
+		c.ModelFallback = parseClawModelFallback(c.ID, modelFallback)
 		c.GitHubIssueURL = githubIssueURL(c.GitHubIssueID)
 		_ = json.Unmarshal([]byte(tagsJSON), &c.Tags)
 		c.TenantID = tenantID
@@ -1776,9 +1825,16 @@ func (s *Server) handleClaws(w http.ResponseWriter, r *http.Request) {
 		c.LLMProviders = clawLLMProvidersFromRow(cfg, c.ID, llmProviders, llmKey, defaultModel)
 		out = append(out, c)
 		llmKeys = append(llmKeys, llmKey)
+		limitKeys = append(limitKeys, limitKey)
+		conns = append(conns, cc)
+		appliedModels = append(appliedModels, appliedModel)
+		defaultModels = append(defaultModels, defaultModel)
 	}
+	// rows.Next returning false has closed the cursor.
 	for i := range out {
-		out[i].LimitedProviders = s.clawLimitedProviders(cfg, limitRecords, llmKeys[i], out[i].LLMProviders)
+		out[i].CurrentModel = clawCurrentModel(conns[i], appliedModels[i], defaultModels[i])
+		out[i].ModelSwitches = s.clawModelSwitches(out[i].ID)
+		out[i].LimitedProviders = s.clawLimitedProviders(cfg, limitRecords, llmKeys[i], limitKeys[i], out[i].LLMProviders)
 	}
 	if out == nil {
 		out = []types.Claw{}
@@ -1969,7 +2025,7 @@ func (s *Server) handleCreateClaw(w http.ResponseWriter, r *http.Request, tenant
 		s.mu.RUnlock()
 	}
 	req.DefaultModel = defaultModel
-	llmProvidersJSON, llmProviderWarnings := s.clawLLMProvidersForCreate(req.DefaultModel, req.LLMKey, nil)
+	llmProvidersJSON, stageModelsJSON, llmProviderWarnings := s.clawLLMProvidersForCreate(req.DefaultModel, req.LLMKey, nil)
 
 	tags := mergeTags(req.TemplateName, req.Tags, nil) // CLI tags already merged client-side
 	tagsJSON, _ := json.Marshal(tags)
@@ -2063,10 +2119,10 @@ func (s *Server) handleCreateClaw(w http.ResponseWriter, r *http.Request, tenant
 	req.MCPs = mcpConfigs
 
 	_, err := s.db.Exec(
-		`INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at, llm_providers) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO claws(id, tenant_id, name, template, provider, default_model, template_files, github_repos, linear_workspace, nix, docker, tags, color, llm_key, status, created_at, llm_providers, stage_models) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		clawID, tenantID, req.Name, req.TemplateName, req.Provider, req.DefaultModel, string(filesJSON),
 		githubReposJSON, linearWorkspace, nixEnabled, dockerEnabled, string(tagsJSON), color, req.LLMKey, "provisioning", now(),
-		llmProvidersArg(llmProvidersJSON),
+		llmProvidersArg(llmProvidersJSON), stageModelsJSON,
 	)
 	if err != nil {
 		http.Error(w, "db error", http.StatusInternalServerError)
@@ -2320,11 +2376,11 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 	var tagsJSON string
 	var llmLimitedUntil int64
 	var llmProviders sql.NullString
-	var llmKey, defaultModel string
+	var llmKey, defaultModel, limitKey, appliedModel, modelFallback string
 	err := s.db.QueryRow(
-		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,'') FROM claws WHERE id = ? AND tenant_id = ? AND status != 'deleted'`,
+		`SELECT id, name, template, COALESCE(provider,''), COALESCE(provider_id,''), status, last_seen, created_at, ssh_host, ssh_port, ssh_user, COALESCE(tags,'[]'), COALESCE(color,''), COALESCE(bootstrap_status,''), COALESCE(bootstrap_diagnostic,''), COALESCE(github_issue_id,''), COALESCE(llm_limited_until,0), llm_providers, COALESCE(llm_key,''), COALESCE(default_model,''), `+clawLimitKeySQL+`, applied_model, model_fallback FROM claws WHERE id = ? AND tenant_id = ? AND status != 'deleted'`,
 		clawID, tenantID,
-	).Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel)
+	).Scan(&c.ID, &c.Name, &c.Template, &c.Provider, &c.ProviderID, &c.Status, &lastSeen, &c.CreatedAt, &c.SSHHost, &c.SSHPort, &c.SSHUser, &tagsJSON, &c.Color, &c.BootstrapStatus, &c.BootstrapDiagnostic, &c.GitHubIssueID, &llmLimitedUntil, &llmProviders, &llmKey, &defaultModel, &limitKey, &appliedModel, &modelFallback)
 	_ = json.Unmarshal([]byte(tagsJSON), &c.Tags)
 	if err == sql.ErrNoRows {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -2341,11 +2397,12 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 	c.TenantID = tenantID
 	c.GitHubIssueURL = githubIssueURL(c.GitHubIssueID)
 	c.LLMLimitedUntil = optionalTime(llmLimitedUntil)
+	c.ModelFallback = parseClawModelFallback(c.ID, modelFallback)
 	s.mu.RLock()
 	cfg := s.hubCfg
 	s.mu.RUnlock()
 	c.LLMProviders = clawLLMProvidersFromRow(cfg, c.ID, llmProviders, llmKey, defaultModel)
-	c.LimitedProviders = s.clawLimitedProviders(cfg, s.llmUsageLimitRecords(), llmKey, c.LLMProviders)
+	c.LimitedProviders = s.clawLimitedProviders(cfg, s.llmUsageLimitRecords(), llmKey, limitKey, c.LLMProviders)
 	if lastSeen.Valid {
 		c.LastSeen = lastSeen.Time
 	}
@@ -2362,7 +2419,61 @@ func (s *Server) handleClawDetail(w http.ResponseWriter, r *http.Request) {
 	} else if c.Status != "provisioning" && c.Status != "error" {
 		c.Status = "offline"
 	}
+	c.CurrentModel = clawCurrentModel(cc, appliedModel, defaultModel)
+	c.ModelSwitches = s.clawModelSwitches(c.ID)
 	jsonOK(w, c)
+}
+
+// heartbeatSessionModel is the heartbeat's session model, provider-qualified
+// when the gateway reports a bare id; "" when absent or not a plausible model
+// id (VM-supplied text never reaches the API unchecked). An id the usage
+// sanitizer would have to rewrite is not plausible: a cleaned-up remnant of it
+// would name a model the session does not run.
+func heartbeatSessionModel(model, provider string) string {
+	model = strings.TrimSpace(model)
+	if model == "" || model == taskRunUsageUnknownLabel || normalizeTaskRunUsageModel(model) != model {
+		return ""
+	}
+	if strings.Contains(model, "/") {
+		return model
+	}
+	provider = normalizeTaskRunUsageProvider(provider)
+	if provider == "" || provider == taskRunUsageUnknownLabel {
+		return model
+	}
+	return provider + "/" + model
+}
+
+// clawCurrentModel is types.Claw.CurrentModel (02 §12.5): the heartbeat model
+// of a live connection (cc may be nil), else the confirmed session model with
+// the default ("default", or empty before any switch) resolved to default_model.
+func clawCurrentModel(cc *clawConn, appliedModel, defaultModel string) string {
+	if cc != nil {
+		cc.mu.RLock()
+		model := cc.heartbeatModel
+		cc.mu.RUnlock()
+		if model != "" {
+			return model
+		}
+	}
+	if appliedModel == "" || appliedModel == stageModelDefault {
+		return defaultModel
+	}
+	return appliedModel
+}
+
+// parseClawModelFallback reads claws.model_fallback; nil when unset or
+// unreadable.
+func parseClawModelFallback(clawID, raw string) *types.ClawModelFallback {
+	if raw == "" {
+		return nil
+	}
+	var fallback types.ClawModelFallback
+	if err := json.Unmarshal([]byte(raw), &fallback); err != nil {
+		log.Printf("[stage-model] claw %s: unreadable model_fallback: %v", shortID(clawID), err)
+		return nil
+	}
+	return &fallback
 }
 
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
@@ -3119,7 +3230,11 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 	if !noProgressPaused {
 		bridgeErrorPauseKind = ""
 	}
-	cc := &clawConn{registrationSettled: make(chan struct{}), id: clawID, tenantID: tenantID, conn: conn, gatewayReady: gatewayReadyBool(rp.GatewayReady), tags: registrationTags, lastUserMessageAt: time.Now(), lastStatusAt: time.Now(), connectedAt: time.Now(), noProgressPaused: noProgressPaused, bridgeErrorPauseKind: bridgeErrorPauseKind, workflowV2Controlled: workflowV2Controlled}
+	// A stored session model is re-sent after "registered"; until then no
+	// queued message may reach the bridge (resendSessionModelOnRegister).
+	storedModel, _ := s.storedSessionModel(clawID)
+	cc := &clawConn{registrationSettled: make(chan struct{}), id: clawID, tenantID: tenantID, conn: conn, gatewayReady: gatewayReadyBool(rp.GatewayReady), tags: registrationTags, lastUserMessageAt: time.Now(), lastStatusAt: time.Now(), connectedAt: time.Now(), noProgressPaused: noProgressPaused, bridgeErrorPauseKind: bridgeErrorPauseKind, workflowV2Controlled: workflowV2Controlled,
+		capabilities: bridgeCapabilities(rp.Capabilities), closed: make(chan struct{}), sessionModelResendPending: storedModel != ""}
 	var old *clawConn
 	s.mu.Lock()
 	if s.gatewayRestartCounts != nil {
@@ -3186,6 +3301,10 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 		s.recordClawAgentStarted(clawID)
 	}
 
+	// The stored session model goes out before any queued message; this
+	// writes the frame without waiting for its ack.
+	s.resendSessionModelOnRegister(cc, clawID)
+
 	// This is synchronous so reconnect delivery is ordered with new user messages.
 	s.sendNextQueuedMessage(cc)
 
@@ -3202,6 +3321,8 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 
 	// Read loop — claw sends messages back to users
 	defer func() {
+		// Wakes session_model waiters on this connection (dispatchSessionModel).
+		close(cc.closed)
 		s.mu.Lock()
 		var partialContent string
 		var partialMsgID string
@@ -3292,7 +3413,14 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 		}
 		var msg types.WSMessage
 		conn.SetReadLimit(32 << 20) // 32MB (file uploads ride this channel)
-		if err := wsjson.Read(ctx, conn, &msg); err != nil {
+		// The frame bytes are kept: Payload decodes numbers as float64, which
+		// rounds the nanosecond generations of session_model_ack.
+		_, frame, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		if err := json.Unmarshal(frame, &msg); err != nil {
+			_ = conn.Close(websocket.StatusInvalidFramePayloadData, "failed to unmarshal JSON")
 			return
 		}
 		if msg.Type == "heartbeat" {
@@ -3355,6 +3483,9 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 					// Log only on status changes, not every heartbeat
 					prevUsage = activeCC.contextUsage
 					activeCC.contextUsage = hb.ContextUsage
+					if model := heartbeatSessionModel(hb.Model, hb.ModelProvider); model != "" {
+						activeCC.heartbeatModel = model
+					}
 					activeCC.applySubagentHeartbeatLocked(hb.SubagentsActive, hb.SubagentActiveCount)
 					if s.gatewayRestartCounts == nil {
 						s.gatewayRestartCounts = make(map[string]int)
@@ -3495,6 +3626,7 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 				if err := s.recordTaskRunUsage(clawID, taskRunUsageSnapshot{SessionKey: hb.SessionKey, InputTokens: hb.InputTokens, OutputTokens: hb.OutputTokens, TotalTokens: hb.TotalTokens, EstimatedCostUSD: hb.EstimatedCostUSD, Model: hb.Model, ModelProvider: hb.ModelProvider, CacheReadTokens: hb.CacheReadTokens, CacheWriteTokens: hb.CacheWriteTokens}); err != nil {
 					log.Printf("[usage] heartbeat for %s: %v", clawID, err)
 				}
+				s.observeHeartbeatModelProvider(cc, clawID, hb.ModelProvider)
 				if res, err := s.db.Exec(`UPDATE claws SET status='connected' WHERE id=? AND status='offline'`, clawID); err == nil {
 					rows, _ := res.RowsAffected()
 					revived = rows > 0
@@ -3910,6 +4042,17 @@ func (s *Server) handleClawWS(w http.ResponseWriter, r *http.Request) {
 					default:
 					}
 				}
+			}
+		} else if msg.Type == "session_model_ack" {
+			// Routed without blocking: a switch waiting on this ack runs on
+			// another goroutine, and bridge reports are handled off this loop.
+			// Decoded from the frame bytes, not msg.Payload, so the int64
+			// generation survives exactly.
+			var frameAck struct {
+				Payload types.SessionModelAck `json:"payload"`
+			}
+			if err := json.Unmarshal(frame, &frameAck); err == nil {
+				s.routeSessionModelAck(cc, frameAck.Payload)
 			}
 		} else if msg.Type == "session_rotated" || msg.Type == "session_preserved" {
 			var edge types.SessionRecoveryEdge
@@ -4677,6 +4820,7 @@ docker --version`); err != nil {
 	var llmKeyNameDaytona string
 	_ = s.db.QueryRow(`SELECT COALESCE(llm_key,'') FROM claws WHERE id=?`, clawID).Scan(&llmKeyNameDaytona)
 	llmProvidersDaytona := loadClawLLMProvidersRaw(s.db, clawID)
+	stageModelsDaytona := loadClawStageModelsRaw(s.db, clawID)
 	activeKeyNameDaytona := ""
 	activeKeyProviderDaytona := ""
 	s.mu.RLock()
@@ -4684,7 +4828,7 @@ docker --version`); err != nil {
 	defaultModelDaytona := resolveDefaultModelForKey(s.hubCfg, activeKeyDaytona)
 	llmKeyEnvDaytona := buildLLMKeyEnv(s.hubCfg.LLMKeys, llmKeyNameDaytona)
 	modelAuthEnvDaytona := buildModelAuthEnv(s.hubCfg, llmKeyNameDaytona)
-	llmBootstrapDaytona := buildOpenClawLLMBootstrap(s.hubCfg.LLMKeys, llmKeyNameDaytona, defaultModelDaytona, llmProvidersDaytona)
+	llmBootstrapDaytona := buildOpenClawLLMBootstrap(s.hubCfg.LLMKeys, llmKeyNameDaytona, defaultModelDaytona, llmProvidersDaytona, stageModelsDaytona)
 	apiKeyAuthSyncDaytona := llmBootstrapDaytona.APIKeyAuthSync
 	oauthAuthSyncDaytona := llmBootstrapDaytona.OAuthAuthSync
 	onboardFlags := llmBootstrapDaytona.OnboardFlags
@@ -6117,7 +6261,7 @@ func (s *Server) bootstrapExedev(ctx context.Context, clawID, vmName string, p *
 
 	// Generate a random gateway password for this VM
 	gatewayPassword := randomHex(16)
-	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID), loadClawStageModelsRaw(s.db, clawID))
 
 	// Build bootstrap script using same pattern as replicated
 	script := GenerateReplicatedBootstrapScript(BootstrapParams{
@@ -6272,7 +6416,7 @@ func (s *Server) provisionDocker(ctx context.Context, clawID string, req types.C
 	}
 
 	gatewayPassword := randomHex(16)
-	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID), loadClawStageModelsRaw(s.db, clawID))
 
 	// Build env map for the container — passed directly as -e flags (no shell escaping needed).
 	// Merge request and workflow environments, then overlay hub-managed values
@@ -6532,7 +6676,7 @@ func (s *Server) provisionLambdaMicroVMs(ctx context.Context, clawID string, req
 	if defaultModel == "" {
 		defaultModel = hubCfg.DefaultModel
 	}
-	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID), loadClawStageModelsRaw(s.db, clawID))
 	gatewayPassword := randomHex(16)
 
 	env := map[string]string{
@@ -7313,14 +7457,34 @@ func planGateAcceptedMarker(stageID string) string {
 // deliveryBlockedLocked reports whether the hub must not start a turn on this
 // claw right now, for a reason other than it already being busy.
 //
-// The two reasons are deliberately answered in one place. They arrive from
+// The reasons are deliberately answered in one place. They arrive from
 // different subsystems and hold for different lengths of time, but every
 // caller wants the same answer, and the previous shape — each delivery path
 // reading cc.noProgressPaused for itself — meant a second reason had to be
 // taught to four call sites that are easy to miss and impossible to test for
-// absence. Callers must hold cc.mu.
+// absence. The two session-model reasons hold only until a session_model
+// frame is written, so the bridge reads it before the next turn's message.
+// Callers must hold cc.mu.
 func (cc *clawConn) deliveryBlockedLocked() bool {
-	return cc.noProgressPaused || !cc.llmLimitedUntil.IsZero()
+	return cc.noProgressPaused || !cc.llmLimitedUntil.IsZero() || cc.sessionModelResendPending || cc.modelFallbackPending
+}
+
+// hasCapability reports whether the bridge advertised capability at this
+// registration.
+func (cc *clawConn) hasCapability(capability string) bool {
+	return cc != nil && cc.capabilities[capability]
+}
+
+// bridgeCapabilities indexes a registration's capability list.
+func bridgeCapabilities(list []string) map[string]bool {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(list))
+	for _, capability := range list {
+		out[capability] = true
+	}
+	return out
 }
 
 // sendWakeMessage sends a silent system message to wake the agent.
@@ -7728,7 +7892,7 @@ func (s *Server) bootstrapReplicated(clawID, clawName, vmID string, cfg types.Pr
 	clawToken := s.hubCfg.ClawToken
 	hubCfg := s.hubCfg
 	s.mu.RUnlock()
-	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID))
+	llmBootstrap := buildOpenClawLLMBootstrap(hubCfg.LLMKeys, llmKeyName, defaultModel, loadClawLLMProvidersRaw(s.db, clawID), loadClawStageModelsRaw(s.db, clawID))
 
 	script := GenerateReplicatedBootstrapScript(BootstrapParams{
 		ClawID:          clawID,

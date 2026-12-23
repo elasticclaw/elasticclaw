@@ -68,19 +68,19 @@ func readJSONFile(t *testing.T, path string) map[string]any {
 	return v
 }
 
-// openAIWildcardRuntime returns agents.defaults.models["openai/*"].agentRuntime.id.
-func openAIWildcardRuntime(cfg map[string]any) string {
+// seededModelRuntime returns agents.defaults.models[id].agentRuntime.id.
+func seededModelRuntime(cfg map[string]any, id string) string {
 	agents, _ := cfg["agents"].(map[string]any)
 	defaults, _ := agents["defaults"].(map[string]any)
 	models, _ := defaults["models"].(map[string]any)
-	entry, _ := models["openai/*"].(map[string]any)
+	entry, _ := models[id].(map[string]any)
 	runtime, _ := entry["agentRuntime"].(map[string]any)
-	id, _ := runtime["id"].(string)
-	return id
+	runtimeID, _ := runtime["id"].(string)
+	return runtimeID
 }
 
 // staleCheckpointOpenClawJSON predates the multi-provider registration: no
-// openai/* entry.
+// seeded openai/gpt-5.5 entry.
 const staleCheckpointOpenClawJSON = `{
   "agents": {"defaults": {"model": "anthropic/claude-sonnet-4-6", "models": {"anthropic/claude-sonnet-4-6": {}}}},
   "gateway": {"bind": "loopback", "port": 18789},
@@ -100,12 +100,14 @@ const staleCheckpointAuthProfiles = `{
 // TestCheckpointRestoreReappliesExtraProviders restores a checkpoint older
 // than a multi-provider claw's registration through the real checkpoint
 // writer, with each hub-restoring path's remote layout and reapply command,
-// and proves openai/* and the openai profile survive the overlay.
+// and proves the seeded openai/gpt-5.5 entry and the openai profile survive
+// the overlay.
 func TestCheckpointRestoreReappliesExtraProviders(t *testing.T) {
 	requireBashAndPython(t)
 	keys := multiProviderKeys()
-	b := buildOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"})
-	extraConfig := buildOpenClawExtraProviderConfig(true)
+	const seeded = "openai/gpt-5.5"
+	b := buildOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}, []string{"anthropic/claude-haiku-4-5", seeded})
+	extraConfig := buildOpenClawExtraProviderConfig([]string{seeded})
 	extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, "", []string{"openai"})
 	if b.RestoreReapply != extraConfig+"\n"+extraAuth {
 		t.Fatalf("RestoreReapply is not the extra config + extra auth snippets:\n%s", b.RestoreReapply)
@@ -184,8 +186,8 @@ func TestCheckpointRestoreReappliesExtraProviders(t *testing.T) {
 			if err := runVM(b.APIKeyAuthSync); err != nil {
 				t.Fatalf("bootstrap api key auth sync: %v", err)
 			}
-			if got := openAIWildcardRuntime(readJSONFile(t, openclawJSON)); got != "openclaw" {
-				t.Fatalf("bootstrap did not register openai/*: %q", got)
+			if got := seededModelRuntime(readJSONFile(t, openclawJSON), seeded); got != "openclaw" {
+				t.Fatalf("bootstrap did not seed %s: %q", seeded, got)
 			}
 			if err := os.Remove(pastedOpenAI); err != nil {
 				t.Fatalf("bootstrap did not paste the openai key: %v", err)
@@ -215,8 +217,8 @@ func TestCheckpointRestoreReappliesExtraProviders(t *testing.T) {
 				}
 				s.markRestoreApplied("claw", id)
 				// The overlay alone drops the registration (the bug).
-				if got := openAIWildcardRuntime(readJSONFile(t, openclawJSON)); got != "" {
-					t.Errorf("stale checkpoint did not overwrite openclaw.json: openai/* runtime %q", got)
+				if got := seededModelRuntime(readJSONFile(t, openclawJSON), seeded); got != "" {
+					t.Errorf("stale checkpoint did not overwrite openclaw.json: %s runtime %q", seeded, got)
 				}
 				return id, nil
 			}
@@ -232,8 +234,11 @@ func TestCheckpointRestoreReappliesExtraProviders(t *testing.T) {
 			}
 
 			cfg := readJSONFile(t, openclawJSON)
-			if got := openAIWildcardRuntime(cfg); got != "openclaw" {
-				t.Fatalf("openai/* did not survive the restore: runtime %q", got)
+			if got := seededModelRuntime(cfg, seeded); got != "openclaw" {
+				t.Fatalf("%s did not survive the restore: runtime %q", seeded, got)
+			}
+			if _, ok := cfg["agents"].(map[string]any)["defaults"].(map[string]any)["models"].(map[string]any)["openai/*"]; ok {
+				t.Fatal("reapply wrote the openai/* wildcard")
 			}
 			if cfg["checkpointMarker"] != true {
 				t.Fatal("reapply dropped restored openclaw.json content")
@@ -271,7 +276,7 @@ func TestCheckpointRestoreReappliesExtraProviders(t *testing.T) {
 func TestCheckpointRestoreSingleProviderUnchanged(t *testing.T) {
 	for _, fx := range bootstrapGoldenFixtures() {
 		for _, providers := range fx.providers {
-			if got := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, providers).RestoreReapply; got != "" {
+			if got := buildOpenClawLLMBootstrap(fx.keys, fx.keyName, fx.defaultModel, providers, nil).RestoreReapply; got != "" {
 				t.Errorf("%s with providers %q: RestoreReapply = %q, want empty", fx.name, providers, got)
 			}
 		}

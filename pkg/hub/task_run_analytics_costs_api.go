@@ -250,15 +250,17 @@ type taskRunAnalyticsCostBreakdownRow struct {
 
 // readTaskRunAnalyticsCostBreakdown reads cost per provider and per
 // provider+model over the same run join and window as the non-ledger
-// readTaskRunAnalyticsCostSeriesByModel. Providers are grouped on their own
+// readTaskRunAnalyticsCostSeriesByModel. The source is the per-model usage
+// (task_run_usage_models), so a session that switched models contributes to
+// each model it ran on. Providers are grouped on their own
 // so a run that used two models counts once per provider. Each list keeps the
 // top taskRunAnalyticsCostBreakdownLimit rows by cost and folds the rest into
 // one "other" row whose runCount is the distinct runs of the folded rows.
 func (s *Server) readTaskRunAnalyticsCostBreakdown(f taskRunAnalyticsFilters, start, end time.Time) ([]taskRunAnalyticsProviderCost, []taskRunAnalyticsProviderModelCost, error) {
 	where, args := taskRunAnalyticsSummaryWhere(f)
-	from := ` FROM task_run_usage u JOIN (SELECT run_id FROM task_run_summaries ` + where + ` AND started_at>=? AND started_at<=?) s ON s.run_id=u.run_id WHERE u.tenant_id=?`
+	from := ` FROM task_run_usage_models u JOIN (SELECT run_id FROM task_run_summaries ` + where + ` AND started_at>=? AND started_at<=?) s ON s.run_id=u.run_id WHERE u.tenant_id=?`
 	args = append(args, start.UnixMilli(), end.AddDate(0, 0, 1).Add(-time.Millisecond).UnixMilli(), f.TenantID)
-	const sums = `, COALESCE(SUM(u.committed_cost_usd),0), COALESCE(SUM(CASE WHEN u.cost_approximate=1 THEN u.committed_cost_usd ELSE 0 END),0), COALESCE(SUM(u.committed_total_tokens),0), COUNT(DISTINCT u.run_id)`
+	const sums = `, COALESCE(SUM(u.cost_usd),0), COALESCE(SUM(u.approx_cost_usd),0), COALESCE(SUM(u.total_tokens),0), COUNT(DISTINCT u.run_id)`
 
 	models, err := s.queryTaskRunAnalyticsCostBreakdown(`SELECT `+taskRunAnalyticsUsageProviderExpr+`, `+taskRunAnalyticsUsageModelExpr+sums+from+` GROUP BY 1, 2`, args)
 	if err != nil {

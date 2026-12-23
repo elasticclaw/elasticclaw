@@ -2,7 +2,10 @@ package hub
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"math"
+	"slices"
 )
 
 type taskRunStage struct {
@@ -14,6 +17,13 @@ type taskRunStage struct {
 	EnteredAt int64
 	ExitedAt  *int64
 	Source    string
+
+	// Session model of the stage, from its model_selected events (02 §12.3);
+	// all empty when the window holds none. Model is the hub-stored form
+	// ("default" until resolveTaskRunStageDefaultModel runs).
+	Model          string
+	ModelStatus    string
+	FallbackReason string
 }
 
 // recordTaskRunStageEnteredTx records a stage entry and closes the preceding
@@ -64,6 +74,17 @@ func recordTaskRunStageEnteredTx(tx *sql.Tx, tenantID, runID, stageID, label str
 }
 
 func taskRunStagesForRun(db *sql.DB, tenantID, runID string) ([]taskRunStage, error) {
+	stages, err := readTaskRunStages(db, tenantID, runID)
+	if err != nil || len(stages) == 0 {
+		return stages, err
+	}
+	if err := applyTaskRunStageModels(db, tenantID, runID, stages); err != nil {
+		return nil, err
+	}
+	return stages, nil
+}
+
+func readTaskRunStages(db *sql.DB, tenantID, runID string) ([]taskRunStage, error) {
 	rows, err := db.Query(`
 		SELECT tenant_id, run_id, seq, stage_id, label, entered_at, exited_at, source
 		  FROM task_run_stages
@@ -86,6 +107,117 @@ func taskRunStagesForRun(db *sql.DB, tenantID, runID string) ([]taskRunStage, er
 		return nil, fmt.Errorf("iterate task run stages tenant=%q run=%q: %w", tenantID, runID, err)
 	}
 	return stages, nil
+}
+
+// applyTaskRunStageModels fills each stage's model fields from the run's
+// model_selected events inside the stage window [entered_at, end), where end
+// is exited_at, else the next stage's entry, else open (02 §12.3). Events are
+// the single source. The stage's own origin-stage events set the model and
+// status; a fallback of any origin in the window (a later turn, re-apply or
+// register one included) moves the model to the default and marks the stage
+// fallback for the rest of the window.
+func applyTaskRunStageModels(db *sql.DB, tenantID, runID string, stages []taskRunStage) error {
+	// rowid breaks event_time ties in insertion order; event_key holds a
+	// random uuid and would not.
+	rows, err := db.Query(`
+		SELECT event_time, detail
+		  FROM task_run_events
+		 WHERE tenant_id = ? AND run_id = ? AND event_type = ?
+		 ORDER BY event_time ASC, rowid ASC`, tenantID, runID, taskRunEventModelSelected)
+	if err != nil {
+		return fmt.Errorf("list model_selected events tenant=%q run=%q: %w", tenantID, runID, err)
+	}
+	defer rows.Close()
+
+	stage := 0
+	for rows.Next() {
+		var at int64
+		var detailJSON string
+		if err := rows.Scan(&at, &detailJSON); err != nil {
+			return fmt.Errorf("scan model_selected event tenant=%q run=%q: %w", tenantID, runID, err)
+		}
+		for stage < len(stages) && at >= taskRunStageWindowEnd(stages, stage) {
+			stage++
+		}
+		if stage == len(stages) {
+			break
+		}
+		if at < stages[stage].EnteredAt {
+			continue
+		}
+		var detail struct {
+			Origin         string `json:"origin"`
+			StageID        string `json:"stage_id"`
+			AppliedModel   string `json:"applied_model"`
+			Status         string `json:"status"`
+			FallbackReason string `json:"fallback_reason"`
+		}
+		if json.Unmarshal([]byte(detailJSON), &detail) != nil {
+			continue
+		}
+		current := &stages[stage]
+		switch {
+		case detail.Status == stageModelStatusFallback:
+			current.Model = detail.AppliedModel
+			current.ModelStatus = stageModelStatusFallback
+			current.FallbackReason = detail.FallbackReason
+		case detail.Origin == stageModelOriginStage && detail.StageID == current.StageID && current.ModelStatus != stageModelStatusFallback:
+			current.Model = detail.AppliedModel
+			current.ModelStatus = detail.Status
+			current.FallbackReason = detail.FallbackReason
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate model_selected events tenant=%q run=%q: %w", tenantID, runID, err)
+	}
+	return nil
+}
+
+// taskRunStageWindowEnd is the exclusive end of stage i's window.
+func taskRunStageWindowEnd(stages []taskRunStage, i int) int64 {
+	switch {
+	case stages[i].ExitedAt != nil:
+		return *stages[i].ExitedAt
+	case i+1 < len(stages):
+		return stages[i+1].EnteredAt
+	default:
+		return math.MaxInt64
+	}
+}
+
+// resolveTaskRunStageDefaultModel replaces the stored "default" of the stage
+// views with the model it stands for (02 §12.3): the heartbeat model while
+// the claw is connected and its session is on the default (the VM default can
+// differ from the hub's, G7), else claws.default_model. Unresolvable stays
+// "default".
+func (s *Server) resolveTaskRunStageDefaultModel(tenantID, clawID string, stages []taskRunStage) error {
+	if clawID == "" || !slices.ContainsFunc(stages, func(stage taskRunStage) bool { return stage.Model == stageModelDefault }) {
+		return nil
+	}
+	var applied, defaultModel string
+	err := s.db.QueryRow(`SELECT applied_model, COALESCE(default_model,'') FROM claws WHERE id = ? AND tenant_id = ?`, clawID, tenantID).Scan(&applied, &defaultModel)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read default model of claw %q: %w", clawID, err)
+	}
+	resolved := defaultModel
+	if applied == "" || applied == stageModelDefault {
+		s.mu.RLock()
+		cc := s.claws[clawID]
+		s.mu.RUnlock()
+		resolved = clawCurrentModel(cc, applied, defaultModel)
+	}
+	if resolved == "" {
+		return nil
+	}
+	for i := range stages {
+		if stages[i].Model == stageModelDefault {
+			stages[i].Model = resolved
+		}
+	}
+	return nil
 }
 
 func (s *Server) recordTaskRunStageEntered(clawID, stageID, label string) error {

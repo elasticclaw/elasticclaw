@@ -1419,10 +1419,11 @@ func (s *Server) restoreCheckpointToSSH(clawID, user, host string) (string, erro
 // checkpoint claimed while provisioning is still re-applied. The overlay
 // rewrites ~/.openclaw/openclaw.json and the legacy auth profiles after
 // bootstrap registered the providers, so a checkpoint older than a
-// multi-provider claw's registration would drop its extras. reapply is
-// openClawLLMBootstrap.RestoreReapply: "" for single-provider claws, which
-// keeps their provisioning unchanged. A failing reapply only logs, as a
-// failing extra never aborts bootstrap.
+// multi-provider claw's registration would drop its extras and seeded stage
+// model ids. reapply is openClawLLMBootstrap.RestoreReapply: "" for
+// single-provider claws without OpenAI stage ids to seed, which keeps their
+// provisioning unchanged. A failing reapply only logs, as a failing extra
+// never aborts bootstrap.
 func (s *Server) restoreCheckpointThenReapply(clawID, reapply string, restore func() (string, error), run func(script string) error) error {
 	applied, err := restore()
 	if err != nil {

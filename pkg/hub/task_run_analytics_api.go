@@ -171,6 +171,11 @@ type taskRunAnalyticsStageView struct {
 	ExitedAt   int64  `json:"exitedAt,omitempty"`
 	DurationMs int64  `json:"durationMs"`
 	Source     string `json:"source"`
+	// Session model the stage ran on (02 §12.3); absent without model_selected
+	// events. ModelStatus "fallback" is the stage's fallback marker.
+	Model          string `json:"model,omitempty"`
+	ModelStatus    string `json:"modelStatus,omitempty"`
+	FallbackReason string `json:"fallbackReason,omitempty"`
 }
 
 type taskRunAnalyticsAttemptView struct {
@@ -488,12 +493,15 @@ func taskRunAnalyticsStages(stages []taskRunStage, runFinishedAt int64) []taskRu
 			exitedAt = *stage.ExitedAt
 		}
 		views = append(views, taskRunAnalyticsStageView{
-			StageID:    stage.StageID,
-			Label:      stage.Label,
-			EnteredAt:  stage.EnteredAt,
-			ExitedAt:   exitedAt,
-			DurationMs: durationMs,
-			Source:     stage.Source,
+			StageID:        stage.StageID,
+			Label:          stage.Label,
+			EnteredAt:      stage.EnteredAt,
+			ExitedAt:       exitedAt,
+			DurationMs:     durationMs,
+			Source:         stage.Source,
+			Model:          stage.Model,
+			ModelStatus:    stage.ModelStatus,
+			FallbackReason: stage.FallbackReason,
 		})
 	}
 	return views
@@ -530,6 +538,9 @@ func (s *Server) handleTaskRunAnalyticsRunSubresource(w http.ResponseWriter, r *
 			redactTaskRunAnalyticsRunCost(&run)
 		}
 		stages, err := taskRunStagesForRun(s.db, tenantID, runID)
+		if err == nil {
+			err = s.resolveTaskRunStageDefaultModel(tenantID, run.ClawID, stages)
+		}
 		if err != nil {
 			jsonError(w, http.StatusInternalServerError, "db error")
 			return

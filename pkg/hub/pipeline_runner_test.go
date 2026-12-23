@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -3197,5 +3198,467 @@ stages:
 	}
 	if stops != 0 {
 		t.Fatal("routed required gate stopped the claw")
+	}
+}
+
+// ---- Stage B: per-stage session model on v1 stage entry (T-B3.13–T-B3.21) ----
+
+const smPipelineYAML = `
+stages:
+  - id: start
+    entry: true
+  - id: research
+    model: openai/gpt-5.5
+    triggers:
+      - message_contains: "[RESEARCH]"
+    on_enter:
+      inject: "research inject"
+  - id: implement
+    model: anthropic/claude-haiku-4-5
+    on_enter:
+      inject: "implement inject"
+  - id: review
+    on_enter:
+      inject: "review inject"
+  - id: done
+    terminal: true
+`
+
+const smPipelineNoModelsYAML = `
+stages:
+  - id: start
+    entry: true
+  - id: research
+    on_enter:
+      inject: "research inject"
+  - id: implement
+    on_enter:
+      inject: "implement inject"
+  - id: review
+    on_enter:
+      inject: "review inject"
+  - id: done
+    terminal: true
+`
+
+func smV1Server(t *testing.T, pipelineYAML string) (*Server, *httptest.Server) {
+	t.Helper()
+	return smServer(t, &types.HubConfig{LLMKeys: smKeys(), Factories: []*types.FactoryConfig{{Name: "sm-factory", PipelineYAML: pipelineYAML}}})
+}
+
+func smV1Claw(t *testing.T, s *Server, id string, o smClawOpts) {
+	t.Helper()
+	o.Tags = `["factory:sm-factory"]`
+	if o.Stage == "" {
+		o.Stage = "start"
+	}
+	smInsertClaw(t, s, id, o)
+}
+
+func smTransition(t *testing.T, s *Server, id, stageID string) bool {
+	t.Helper()
+	ctx, ok := s.findPipelineContextForClaw(id)
+	if !ok {
+		t.Fatal("pipeline context not found")
+	}
+	stage := parsePipelineForContext(ctx).StageByID(stageID)
+	if stage == nil {
+		t.Fatalf("stage %q not found", stageID)
+	}
+	return s.transitionPipelineStageWithContext(id, *stage, ctx)
+}
+
+func smInjectRows(t *testing.T, s *Server, id, inject string) (rows, delivered int) {
+	t.Helper()
+	if err := s.db.QueryRow(`SELECT COUNT(*), COUNT(delivered_at) FROM messages WHERE claw_id=? AND content LIKE ?`, id, "%"+inject+"%").Scan(&rows, &delivered); err != nil {
+		t.Fatal(err)
+	}
+	return rows, delivered
+}
+
+func smInjectFrames(b *smBridge, inject string) int {
+	n := 0
+	for _, m := range b.messageFrames() {
+		if strings.Contains(m.Content, inject) {
+			n++
+		}
+	}
+	return n
+}
+
+func smClawStatus(t *testing.T, s *Server, id string) string {
+	t.Helper()
+	var status string
+	if err := s.db.QueryRow(`SELECT status FROM claws WHERE id=?`, id).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	return status
+}
+
+// T-B3.13: the frame precedes the stage's inject and follows the stage notice.
+func TestTransitionAppliesStageModelBeforeOnEnter(t *testing.T) {
+	s, ts := smV1Server(t, smPipelineYAML)
+	const id = "sm-v1-order"
+	smV1Claw(t, s, id, smClawOpts{})
+	b := smConnect(t, s, ts, id, true, smApply)
+	noticeFirst := make(chan bool, 1)
+	b.mu.Lock()
+	b.observer = func(types.SessionModelPayload) {
+		var notices int
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE claw_id=? AND content='[hub] ▶ Stage: research'`, id).Scan(&notices)
+		rows, _ := smInjectRows(t, s, id, "research inject")
+		select {
+		case noticeFirst <- notices == 1 && rows == 0:
+		default:
+		}
+	}
+	b.mu.Unlock()
+	if !smTransition(t, s, id, "research") {
+		t.Fatal("transition returned false")
+	}
+	seq := b.waitSequence(2)
+	if seq[0] != "model:"+smOpenAIModel || !strings.Contains(seq[1], "research inject") {
+		t.Fatalf("frames = %v, want session_model before the inject", seq)
+	}
+	if !<-noticeFirst {
+		t.Fatal("session_model was not written after the stage notice and before on_enter")
+	}
+	if p := b.sessionModels()[0]; p.StageID != "research" {
+		t.Fatalf("stage_id = %q", p.StageID)
+	}
+}
+
+// T-B3.14: superseded (the hub's own stage re-read) skips on_enter.
+func TestTransitionSupersededSkipsOnEnter(t *testing.T) {
+	s, ts := smV1Server(t, smPipelineYAML)
+	const id = "sm-v1-superseded"
+	smV1Claw(t, s, id, smClawOpts{})
+	b := smConnect(t, s, ts, id, true, smApply)
+	unlock, ok := s.lockStageModel(context.Background(), id)
+	if !ok {
+		t.Fatal("lock")
+	}
+	done := make(chan bool, 1)
+	go func() { done <- smTransition(t, s, id, "research") }()
+	smEventually(t, func() bool { return len(hubNotices(t, s, id, "[hub] ▶ Stage: research")) == 1 }, "stage notice")
+	if _, err := s.db.Exec(`UPDATE claws SET pipeline_stage='implement' WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if !<-done {
+		t.Fatal("superseded transition reported not transitioned")
+	}
+	if rows, _ := smInjectRows(t, s, id, "research inject"); rows != 0 {
+		t.Fatal("on_enter ran for a superseded stage")
+	}
+	if len(b.sessionModels()) != 0 {
+		t.Fatal("frame sent for a superseded stage")
+	}
+	if evs := smEvents(t, s, id); len(evs) != 1 || evs[0].str("status") != "superseded" {
+		t.Fatalf("events = %+v", evs)
+	}
+}
+
+// T-B3.15: every outcome other than superseded runs on_enter once and never
+// stops the agent.
+func TestTransitionEveryOtherOutcomeRunsOnEnter(t *testing.T) {
+	far := time.Now().Add(time.Hour).UnixNano()
+	for _, tc := range []struct {
+		name, stage, inject string
+		opts                smClawOpts
+		connect, capable    bool
+		reply               smReply
+		holdLock            bool
+		status, reason      string
+	}{
+		{name: "applied", stage: "research", inject: "research inject", connect: true, capable: true, reply: smApply, status: "applied"},
+		{name: "pending", stage: "research", inject: "research inject", connect: true, capable: true, reply: smStatus(types.SessionModelStatusPending), status: "pending"},
+		{name: "unchanged", stage: "review", inject: "review inject", connect: true, reply: smApply, status: "unchanged"},
+		{name: "deferred", stage: "research", inject: "research inject", status: "deferred"},
+		{name: "unconfirmed", stage: "research", inject: "research inject", connect: true, capable: true, reply: smApply, holdLock: true, status: "unconfirmed", reason: "lock_timeout"},
+		{name: "fallback not_seeded", stage: "implement", inject: "implement inject", connect: true, capable: true, reply: smApply,
+			opts: smClawOpts{StageModels: `["` + smOpenAIModel + `"]`}, status: "fallback", reason: "not_seeded"},
+		{name: "fallback provider_not_in_claw", stage: "research", inject: "research inject", connect: true, capable: true, reply: smApply,
+			opts: smClawOpts{Providers: `["anthropic"]`}, status: "fallback", reason: "provider_not_in_claw"},
+		{name: "fallback patch_rejected", stage: "research", inject: "research inject", connect: true, capable: true,
+			reply: smSeq(smReject("refused"), smApply), status: "fallback", reason: "patch_rejected"},
+		{name: "fallback stale_generation", stage: "research", inject: "research inject", connect: true, capable: true,
+			reply: smSeq(smStale(far), smStale(far), smApply), status: "fallback", reason: "stale_generation"},
+		{name: "fallback bridge_lacks_capability", stage: "research", inject: "research inject", connect: true, reply: smApply,
+			status: "fallback", reason: "bridge_lacks_capability"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ts := smV1Server(t, smPipelineYAML)
+			const id = "sm-v1-outcome"
+			smV1Claw(t, s, id, tc.opts)
+			var b *smBridge
+			if tc.connect {
+				b = smConnect(t, s, ts, id, tc.capable, tc.reply)
+			}
+			statusBefore := smClawStatus(t, s, id)
+			if tc.holdLock {
+				// The transition's switch context is 2*sessionModelWait; nothing
+				// else reads the variable in this subtest (no frame is sent).
+				prev := sessionModelWait
+				sessionModelWait = 50 * time.Millisecond
+				defer func() { sessionModelWait = prev }()
+				unlock, ok := s.lockStageModel(context.Background(), id)
+				if !ok {
+					t.Fatal("lock")
+				}
+				defer unlock()
+			}
+			if !smTransition(t, s, id, tc.stage) {
+				t.Fatal("transition returned false")
+			}
+			if got := s.getPipelineStage(id); got != tc.stage {
+				t.Fatalf("stage = %q", got)
+			}
+			var stageEv *smEvent
+			for _, ev := range smEvents(t, s, id) {
+				if ev.str("origin") == "stage" {
+					ev := ev
+					stageEv = &ev
+				}
+			}
+			if stageEv == nil || stageEv.str("status") != tc.status || stageEv.str("fallback_reason") != tc.reason {
+				t.Fatalf("stage event = %+v, want %s/%s", stageEv, tc.status, tc.reason)
+			}
+			rows, delivered := smInjectRows(t, s, id, tc.inject)
+			if rows != 1 {
+				t.Fatalf("inject rows = %d, want 1", rows)
+			}
+			if tc.connect {
+				smEventually(t, func() bool { return smInjectFrames(b, tc.inject) >= 1 }, "inject delivered")
+				b.heartbeat()
+				if n := smInjectFrames(b, tc.inject); n != 1 || delivered != 1 {
+					t.Fatalf("inject frames = %d delivered rows = %d, want 1", n, delivered)
+				}
+			} else if delivered != 0 {
+				t.Fatal("inject delivered without a connection")
+			}
+			if got := smClawStatus(t, s, id); got != statusBefore {
+				t.Fatalf("claw status %q -> %q: agent stopped?", statusBefore, got)
+			}
+		})
+	}
+}
+
+// T-B3.16: a stage without model resets to the default (P5), never inherits.
+func TestTransitionStageWithoutModelResetsToDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name, prev string
+		capable    bool
+		wantFrame  bool
+		status     string
+	}{
+		{"previous model", smOpenAIModel, true, true, "applied"},
+		{"never switched, capable", "", true, true, "applied"},
+		{"default, capable", stageModelDefault, true, true, "applied"},
+		{"never switched, old bridge", "", false, false, "unchanged"},
+		{"default, old bridge", stageModelDefault, false, false, "unchanged"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ts := smV1Server(t, smPipelineYAML)
+			const id = "sm-v1-reset"
+			smV1Claw(t, s, id, smClawOpts{Stage: "implement"})
+			b := smConnect(t, s, ts, id, tc.capable, smApply)
+			var gen int64
+			if tc.prev != "" {
+				gen = 55
+			}
+			smSetModelState(t, s, id, tc.prev, gen, tc.prev)
+			if !smTransition(t, s, id, "review") {
+				t.Fatal("transition returned false")
+			}
+			frames := b.sessionModels()
+			if tc.wantFrame != (len(frames) == 1) || (tc.wantFrame && smWire(frames[0]) != "null") {
+				t.Fatalf("frames = %+v", frames)
+			}
+			row := smRow(t, s, id)
+			if tc.wantFrame && row.Desired != stageModelDefault {
+				t.Fatalf("desired_model = %q, want default", row.Desired)
+			}
+			if !tc.wantFrame && (row.Desired != tc.prev || row.Gen != gen) {
+				t.Fatalf("row = %+v", row)
+			}
+			if evs := smEvents(t, s, id); len(evs) != 1 || evs[0].str("status") != tc.status || evs[0].str("requested_model") != stageModelDefault {
+				t.Fatalf("events = %+v", evs)
+			}
+		})
+	}
+}
+
+func smAssertNoModelTraffic(t *testing.T, s *Server, b *smBridge, id string) {
+	t.Helper()
+	b.heartbeat()
+	if frames := b.sessionModels(); len(frames) != 0 {
+		t.Fatalf("session_model frames = %+v", frames)
+	}
+	if evs := smEvents(t, s, id); len(evs) != 0 {
+		t.Fatalf("model events = %+v", evs)
+	}
+	if n := smNotices(t, s, id); len(n) != 0 {
+		t.Fatalf("notices = %q", n)
+	}
+	if row := smRow(t, s, id); row.Desired != "" || row.Gen != 0 || row.Applied != "" || row.Fallback != "" {
+		t.Fatalf("model columns written: %+v", row)
+	}
+}
+
+// T-B3.17: a workflow without stage models, and a terminal stage, send nothing.
+func TestTransitionWorkflowWithoutModelsSendsNothing(t *testing.T) {
+	s, ts := smV1Server(t, smPipelineNoModelsYAML)
+	const id = "sm-v1-nomodels"
+	smV1Claw(t, s, id, smClawOpts{})
+	b := smConnect(t, s, ts, id, true, smApply)
+	for _, stage := range []string{"research", "implement", "review"} {
+		if !smTransition(t, s, id, stage) {
+			t.Fatalf("transition to %s returned false", stage)
+		}
+	}
+	smAssertNoModelTraffic(t, s, b, id)
+}
+
+func TestTransitionTerminalStageSkipsSwitch(t *testing.T) {
+	// Disconnected: a switch attempt would still write the intent and a
+	// deferred event, so the row and the events prove the hook was skipped.
+	// (A connected terminal stage tears the claw down, which is slow.)
+	s, _ := smV1Server(t, smPipelineYAML)
+	const id = "sm-v1-terminal"
+	smV1Claw(t, s, id, smClawOpts{Stage: "review"})
+	smTransition(t, s, id, "done")
+	if got := s.getPipelineStage(id); got != "done" {
+		t.Fatalf("stage = %q", got)
+	}
+	if evs := smEvents(t, s, id); len(evs) != 0 {
+		t.Fatalf("model events = %+v", evs)
+	}
+	if row := smRow(t, s, id); row.Desired != "" || row.Gen != 0 {
+		t.Fatalf("model columns written: %+v", row)
+	}
+}
+
+// T-B3.18: a claw created before Stage B (stage_models NULL) never switches.
+func TestTransitionClawWithNullStageModelsSendsNothing(t *testing.T) {
+	s, ts := smV1Server(t, smPipelineYAML)
+	const id = "sm-v1-nullmodels"
+	smV1Claw(t, s, id, smClawOpts{StageModels: "NULL"})
+	b := smConnect(t, s, ts, id, true, smApply)
+	for _, stage := range []string{"research", "implement", "review"} {
+		if !smTransition(t, s, id, stage) {
+			t.Fatalf("transition to %s returned false", stage)
+		}
+	}
+	smAssertNoModelTraffic(t, s, b, id)
+}
+
+func smInsertV2Attempt(t *testing.T, s *Server, clawID string) {
+	t.Helper()
+	ts := time.Now().UnixMilli()
+	runID, attemptID := "run-"+clawID, "att-"+clawID
+	if _, err := s.db.Exec(`INSERT INTO workflow_v2_runs(id,tenant_id,workspace_name,workflow_name,workspace_revision,workflow_revision,
+		workspace_yaml,workflow_yaml,state,display_phase,state_version,status,current_attempt_id,created_at,updated_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		runID, "test-tenant-id", "ws", "wf", "rev", "rev", "", "", "research", "research", 1, "active", attemptID, ts, ts); err != nil {
+		t.Fatalf("insert v2 run: %v", err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO workflow_v2_attempts(id,run_id,claw_id,number,status,started_at) VALUES(?,?,?,?,?,?)`,
+		attemptID, runID, clawID, 1, "active", ts); err != nil {
+		t.Fatalf("insert v2 attempt: %v", err)
+	}
+}
+
+// T-B3.19: v2 ownership by connection, by store, and fail closed.
+func TestWorkflowV2OwnsClaw(t *testing.T) {
+	s, _ := smServer(t, nil)
+	smInsertClaw(t, s, "sm-v2-free", smClawOpts{NoTaskRun: true})
+	smInsertClaw(t, s, "sm-v2-owned", smClawOpts{NoTaskRun: true})
+	smInsertV2Attempt(t, s, "sm-v2-owned")
+	smInsertClaw(t, s, "sm-v2-conn", smClawOpts{NoTaskRun: true})
+	smInsertClaw(t, s, "sm-v2-conn-flag", smClawOpts{NoTaskRun: true})
+	s.mu.Lock()
+	s.claws["sm-v2-conn"] = &clawConn{id: "sm-v2-conn", tenantID: "test-tenant-id"}
+	s.claws["sm-v2-conn-flag"] = &clawConn{id: "sm-v2-conn-flag", tenantID: "test-tenant-id", workflowV2Controlled: true}
+	s.mu.Unlock()
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"sm-v2-free", false},
+		{"sm-v2-owned", true},
+		{"sm-v2-conn", false},
+		{"sm-v2-conn-flag", true},
+		{"sm-v2-missing-row", true},
+	} {
+		if got := s.workflowV2OwnsClaw(tc.id); got != tc.want {
+			t.Errorf("workflowV2OwnsClaw(%s) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+}
+
+func TestTransitionV2OwnedClawSkipsV1Hook(t *testing.T) {
+	s, _ := smV1Server(t, smPipelineYAML)
+	const id = "sm-v1-v2owned"
+	smV1Claw(t, s, id, smClawOpts{})
+	smInsertV2Attempt(t, s, id)
+	smTransition(t, s, id, "research")
+	if evs := smEvents(t, s, id); len(evs) != 0 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if row := smRow(t, s, id); row.Desired != "" || row.Gen != 0 {
+		t.Fatalf("v1 hook wrote a v2-owned claw: %+v", row)
+	}
+}
+
+// T-B3.20: a disconnected claw stores the intent; on register the switch
+// precedes the queued inject.
+func TestTransitionDeferredWhenDisconnected(t *testing.T) {
+	s, ts := smV1Server(t, smPipelineYAML)
+	const id = "sm-v1-deferred"
+	smV1Claw(t, s, id, smClawOpts{})
+	if !smTransition(t, s, id, "research") {
+		t.Fatal("transition returned false")
+	}
+	row := smRow(t, s, id)
+	if row.Desired != smOpenAIModel || row.Gen == 0 {
+		t.Fatalf("row = %+v", row)
+	}
+	if rows, delivered := smInjectRows(t, s, id, "research inject"); rows != 1 || delivered != 0 {
+		t.Fatalf("inject rows = %d delivered = %d", rows, delivered)
+	}
+	b := smConnect(t, s, ts, id, true, smApply)
+	seq := b.waitSequence(2)
+	if seq[0] != "model:"+smOpenAIModel || !strings.Contains(seq[1], "research inject") {
+		t.Fatalf("frames = %v", seq)
+	}
+	if p := b.sessionModels()[0]; p.Generation != row.Gen {
+		t.Fatalf("re-send generation = %d, want %d", p.Generation, row.Gen)
+	}
+}
+
+// T-B3.21: a message-trigger transition waits for the ack off the read loop.
+func TestMessageTriggerTransitionDoesNotBlockReadLoop(t *testing.T) {
+	s, ts := smV1Server(t, smPipelineYAML)
+	const id = "sm-v1-trigger"
+	smV1Claw(t, s, id, smClawOpts{})
+	b := smConnect(t, s, ts, id, true, smWithhold)
+	b.send("message", types.HubMessage{Content: "[RESEARCH]"})
+	held := b.waitSessionModels(1)[0]
+	b.heartbeat()
+	b.send("message", types.HubMessage{Content: "a second reply"})
+	smEventually(t, func() bool {
+		var n int
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE claw_id=? AND role='claw' AND content='a second reply'`, id).Scan(&n)
+		return n == 1
+	}, "second reply persisted during the switch wait")
+	if smInjectFrames(b, "research inject") != 0 {
+		t.Fatal("inject delivered before the switch ack")
+	}
+	b.setReply(smApply)
+	b.sendAck(*smApply(held))
+	smEventually(t, func() bool { return smInjectFrames(b, "research inject") == 1 }, "inject after the ack")
+	if row := smRow(t, s, id); row.Applied != smOpenAIModel {
+		t.Fatalf("row = %+v", row)
 	}
 }

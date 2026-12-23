@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/elasticclaw/elasticclaw/pkg/types"
 	typesv2 "github.com/elasticclaw/elasticclaw/pkg/types/v2"
 	"github.com/google/uuid"
 	"nhooyr.io/websocket"
@@ -672,6 +673,9 @@ func (s *controlSupervisor) executeTask(taskCtx context.Context, binding workflo
 		s.finishTask(binding, assignmentMessageID, task, typesv2.MessageAgentTaskFailed, "gateway is not ready")
 		return
 	}
+	// A session_model already read on the conversation socket (for example
+	// the hub's reset after a fallback) applies before this task's turn.
+	switchBarrier := gateway.switchBarrier()
 	if err := s.enqueueTaskEvent(binding, task, typesv2.MessageAgentTaskStarted,
 		taskLifecyclePayload(map[string]interface{}{"bridge_started_at": time.Now().UTC()})); err != nil {
 		s.finishTask(binding, assignmentMessageID, task, typesv2.MessageAgentTaskFailed, err.Error())
@@ -696,9 +700,16 @@ func (s *controlSupervisor) executeTask(taskCtx context.Context, binding workflo
 		}
 	}()
 	prompt := workflowV2TaskPrompt(task)
-	// A turn OpenClaw ends without a deliverable answer fails the task, so the
-	// workflow does not advance as if the agent had done the work.
-	response, sendErr := gateway.SendMessage(requireDeliverableTurn(taskCtx), prompt, assignmentMessageID, func(string) {}, s.reportActivity)
+	var response string
+	var sendErr error
+	select {
+	case <-switchBarrier:
+		// A turn OpenClaw ends without a deliverable answer fails the task, so the
+		// workflow does not advance as if the agent had done the work.
+		response, sendErr = gateway.SendMessage(requireDeliverableTurn(taskCtx), prompt, assignmentMessageID, func(string) {}, s.reportActivity)
+	case <-taskCtx.Done():
+		sendErr = taskCtx.Err()
+	}
 	close(heartbeatDone)
 	<-heartbeatStopped
 	if sendErr != nil {
@@ -1042,10 +1053,10 @@ func defaultBridgeControlStorePath() (string, error) {
 
 func bridgeRegistration(controlAvailable bool) typesv2.BridgeRegistration {
 	protocols := []string{typesv2.ProtocolConversationV1}
-	capabilities := []string(nil)
+	capabilities := []string{types.CapabilitySessionModel}
 	if controlAvailable {
 		protocols = append(protocols, typesv2.ProtocolControlV2)
-		capabilities = []string{"workflow.snapshot", "agent.task", "delivery.manifest", "local.control"}
+		capabilities = append(capabilities, "workflow.snapshot", "agent.task", "delivery.manifest", "local.control")
 	}
 	return typesv2.BridgeRegistration{BridgeVersion: Version, Protocols: protocols, Capabilities: capabilities}
 }

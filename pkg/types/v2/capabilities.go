@@ -41,6 +41,11 @@ const (
 	EffectDependencyUpdate = "dependency.update"
 )
 
+// EffectSessionModelSwitch is the runtime-scheduled effect that switches the
+// claw's session model on entry into a non-terminal state. It needs no
+// connection capability and cannot be authored.
+const EffectSessionModelSwitch = "session.model_switch"
+
 // ProviderCapabilities returns the default capability set for a provider type.
 // Unknown providers get no capabilities (effects that need them will fail validation).
 func ProviderCapabilities(provider string) map[ConnectionCapability]bool {

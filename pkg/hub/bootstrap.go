@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"log"
 	"regexp"
@@ -134,28 +136,46 @@ func extraLLMProviders(keys []*types.LLMKeyConfig, selectedKeyName string, provi
 	return extras
 }
 
-// seedOpenAIWildcard reports whether a multi-provider claw needs the
-// agents.defaults.models["openai/*"] OpenClaw-runtime entry: openai is in the
-// set and is either the active provider or an extra. A codex active key never
-// seeds it because extraLLMProviders filters openai out next to codex.
-func seedOpenAIWildcard(providers []string, active string, extras []string) bool {
-	if distinctProviderCount(providers) <= 1 || !slices.Contains(providers, "openai") {
-		return false
+// openAIStageModelsToSeed returns the openai/ ids of stageModels that need an
+// OpenClaw-runtime entry in agents.defaults.models: none unless openai is in
+// the claw's provider set and is the active provider or an extra (a codex
+// active key never seeds, extraLLMProviders filters openai out next to
+// codex). Single-provider OpenAI claws seed too. defaultModel is left out
+// only when the active key's provider is openai, because the base builder
+// (buildOpenClawProviderConfig) already writes its runtime entry; in every
+// other case it is seeded like any other stage id.
+func openAIStageModelsToSeed(providers []string, active string, extras, stageModels []string, defaultModel string) []string {
+	if !slices.Contains(providers, "openai") || (active != "openai" && !slices.Contains(extras, "openai")) {
+		return nil
 	}
-	return active == "openai" || slices.Contains(extras, "openai")
+	var ids []string
+	for _, id := range stageModels {
+		if !strings.HasPrefix(id, "openai/") || (active == "openai" && id == defaultModel) || slices.Contains(ids, id) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 // buildOpenClawExtraProviderConfig returns a python snippet that registers
-// every openai/* model on the OpenClaw runtime (without it OpenClaw requires
-// the codex harness for openai/* session models), or "" when seedOpenAI is
-// false. It touches only the openai/* entry, is idempotent and carries no
-// model id, key or workflow text. Anthropic needs no registration.
-func buildOpenClawExtraProviderConfig(seedOpenAI bool) string {
-	if !seedOpenAI {
+// each openai/ id of ids on the OpenClaw runtime in agents.defaults.models
+// (without it OpenClaw requires the codex harness for openai/ session
+// models), or "" when ids is empty. It also removes Stage A's openai/*
+// wildcard entry when it still has the exact shape Stage A wrote, so a
+// user-modified wildcard stays. The ids travel as base64 JSON data in an
+// env var and are re-validated in Python, so no id is ever formatted into
+// shell or Python source; the snippet prints provider names only.
+// Idempotent. Anthropic needs no registration.
+func buildOpenClawExtraProviderConfig(ids []string) string {
+	if len(ids) == 0 {
 		return ""
 	}
-	return `python3 << 'PYEOF'
-import json, os
+	payload, _ := json.Marshal(ids) // a []string always marshals
+	return `ELASTICCLAW_SEED_MODELS_B64='` + base64.StdEncoding.EncodeToString(payload) + `' python3 << 'PYEOF'
+import base64, json, os, re
+ids = json.loads(base64.b64decode(os.environ['ELASTICCLAW_SEED_MODELS_B64']))
+pat = re.compile(r'[a-z0-9][a-z0-9-]*/[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}')
 path = os.path.expanduser('~/.openclaw/openclaw.json')
 os.makedirs(os.path.dirname(path), exist_ok=True)
 try:
@@ -168,11 +188,11 @@ agent_models = agent_defaults.get('models')
 if not isinstance(agent_models, dict):
     agent_models = {}
     agent_defaults['models'] = agent_models
-entry = agent_models.get('openai/*')
-if not isinstance(entry, dict):
-    entry = {}
-    agent_models['openai/*'] = entry
-entry['agentRuntime'] = {'id': 'openclaw'}
+for mid in ids:
+    if isinstance(mid, str) and pat.fullmatch(mid) and mid.startswith('openai/'):
+        agent_models[mid] = {'agentRuntime': {'id': 'openclaw'}}
+if agent_models.get('openai/*') == {'agentRuntime': {'id': 'openclaw'}}:
+    agent_models.pop('openai/*')
 with open(path, 'w') as f:
     json.dump(config, f, indent=2)
 print('OpenClaw extra providers registered: openai')
@@ -244,23 +264,25 @@ func joinShell(a, b string) string {
 }
 
 // openClawLLMBootstrap holds the OpenClaw LLM pieces of a claw's bootstrap.
-// RestoreReapply holds only the extra-provider snippets of ProviderConfig and
-// APIKeyAuthSync, rerun after a checkpoint overlay that the bridge does not
-// follow with its own snippet run; it is "" unless the claw has extras.
+// RestoreReapply holds only the extra snippets of ProviderConfig (stage model
+// seeding) and APIKeyAuthSync (extra auth blocks), rerun after a checkpoint
+// overlay that the bridge does not follow with its own snippet run; it is ""
+// unless the claw has extras or OpenAI stage ids to seed.
 type openClawLLMBootstrap struct {
 	Provider, ProviderConfig, APIKeyAuthSync, OAuthAuthSync, OnboardFlags, RestoreReapply string
 }
 
 // buildOpenClawLLMBootstrap builds the OpenClaw LLM pieces for a claw from the
-// hub keys, its key name, default model and stored provider set (nil for a
-// NULL column). Extra-provider snippets come first and today's builder output
-// last, so the initial key still decides the exit status (a failing extra
-// never aborts bootstrap). With at most one distinct provider every field is
-// exactly today's builder output and RestoreReapply is "".
-func buildOpenClawLLMBootstrap(keys []*types.LLMKeyConfig, llmKeyName, defaultModel string, providers []string) openClawLLMBootstrap {
+// hub keys, its key name, default model, stored provider set (nil for a NULL
+// column) and stored stage model ids (loadClawStageModelsRaw; nil for NULL).
+// Extra-provider snippets come first and today's builder output last, so the
+// initial key still decides the exit status (a failing extra never aborts
+// bootstrap). With at most one distinct provider and no OpenAI stage ids to
+// seed, every field is exactly today's builder output and RestoreReapply is "".
+func buildOpenClawLLMBootstrap(keys []*types.LLMKeyConfig, llmKeyName, defaultModel string, providers, stageModels []string) openClawLLMBootstrap {
 	active := resolveActiveProvider(keys, llmKeyName)
 	extras := extraLLMProviders(keys, llmKeyName, providers, active)
-	extraConfig := buildOpenClawExtraProviderConfig(seedOpenAIWildcard(providers, active, extras))
+	extraConfig := buildOpenClawExtraProviderConfig(openAIStageModelsToSeed(providers, active, extras, stageModels, defaultModel))
 	extraAuth := buildOpenClawExtraAPIKeyAuthSyncShell(keys, llmKeyName, extras)
 	return openClawLLMBootstrap{
 		Provider:       active,

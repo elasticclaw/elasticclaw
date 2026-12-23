@@ -2227,6 +2227,18 @@ func (s *Server) transitionResolvedPipelineStageWithContext(clawID string, stage
 	// User-visible stage progress in the transcript (dashboard only — does not
 	// queue a model turn). Makes workflow progress less of a black box.
 	s.publishHubNotice(clawID, fmt.Sprintf("[hub] ▶ Stage: %s", stageLabel))
+	// Switch the session model before on_enter, so its inject runs on the
+	// stage's model (or back on the default for a stage without one). Every
+	// outcome but superseded (a newer transition owns the claw) runs on_enter.
+	if !stage.Terminal && parsePipelineForContext(ctx).UsesStageModels() &&
+		s.clawStageModelsEnabled(clawID) && !s.workflowV2OwnsClaw(clawID) {
+		switchCtx, cancel := context.WithTimeout(context.Background(), 2*sessionModelWait)
+		out := s.applyStageModel(switchCtx, stageModelRequest{ClawID: clawID, StageID: stage.ID, Model: stage.Model})
+		cancel()
+		if out.Status == stageModelStatusSuperseded {
+			return true, false
+		}
+	}
 	injectDelivered, onEnterErr := s.runOnEnter(clawID, stage, ctx)
 	stageActionsSucceeded := onEnterErr == nil
 	var routedGateErr *routedRequiredGateError

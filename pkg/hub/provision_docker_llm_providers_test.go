@@ -69,8 +69,9 @@ func assertNoKeyValues(t *testing.T, env map[string]string, keys types.LLMKeysLi
 	}
 }
 
-// T-A3.8: a two-provider claw gets the extra registration in front of
-// today's snippets, and keys reach the container exactly as before (P3).
+// T-A3.8: a two-provider claw gets the extra registration (its stored OpenAI
+// stage ids seeded, no openai/* wildcard) in front of today's snippets, and
+// keys reach the container exactly as before (P3).
 func TestProvisionDockerRegistersExtraProviders(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -86,15 +87,18 @@ func TestProvisionDockerRegistersExtraProviders(t *testing.T) {
 			`["openai","anthropic"]`, "--profile-id anthropic:default"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, _ := newDockerLLMProvidersServer(t, tc.keys, tc.providers)
+			s, db := newDockerLLMProvidersServer(t, tc.keys, tc.providers)
+			if _, err := db.Exec(`UPDATE claws SET stage_models=? WHERE id='retry-claw'`, `["anthropic/claude-haiku-4-5","openai/gpt-5.4-mini"]`); err != nil {
+				t.Fatal(err)
+			}
 			env := provisionDockerEnv(t, s)
 
 			baseProvider := buildOpenClawProviderConfig(tc.keys, "")
 			baseAuth := buildOpenClawAPIKeyAuthSyncShell(tc.keys, "")
 			providerConfig := env["ELASTICCLAW_PROVIDER_CONFIG"]
 			authSync := env["ELASTICCLAW_API_KEY_AUTH_SYNC"]
-			if !strings.Contains(providerConfig, "'openai/*'") {
-				t.Fatalf("ELASTICCLAW_PROVIDER_CONFIG lacks the openai/* registration:\n%s", providerConfig)
+			if !strings.HasPrefix(providerConfig, buildOpenClawExtraProviderConfig([]string{"openai/gpt-5.4-mini"})+"\n") {
+				t.Fatalf("ELASTICCLAW_PROVIDER_CONFIG lacks the openai/gpt-5.4-mini seed snippet:\n%s", providerConfig)
 			}
 			if !strings.HasSuffix(providerConfig, baseProvider) || providerConfig == baseProvider {
 				t.Fatal("ELASTICCLAW_PROVIDER_CONFIG must be the extra snippet followed by today's provider config")
@@ -177,7 +181,7 @@ func TestProvisionStoredClawKeepsLLMProviders(t *testing.T) {
 	if got == nil {
 		t.Fatal("stored docker claw did not reach Docker container creation")
 	}
-	want := buildOpenClawLLMBootstrap(keys, "", got["OPENCLAW_DEFAULT_MODEL"], []string{"anthropic", "openai"})
+	want := buildOpenClawLLMBootstrap(keys, "", got["OPENCLAW_DEFAULT_MODEL"], []string{"anthropic", "openai"}, nil)
 	if got["ELASTICCLAW_PROVIDER_CONFIG"] != want.ProviderConfig || got["ELASTICCLAW_API_KEY_AUTH_SYNC"] != want.APIKeyAuthSync {
 		t.Fatal("restore did not register the same extras as at creation")
 	}

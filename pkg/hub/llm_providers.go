@@ -56,6 +56,35 @@ func loadClawLLMProvidersRaw(db *sql.DB, clawID string) []string {
 	return providers
 }
 
+// loadClawStageModelsRaw returns the claw's stored claws.stage_models ids:
+// nil for NULL (feature off), a missing row or invalid JSON (logged without
+// the value); otherwise a non-nil slice, empty for "[]". Every entry is
+// re-validated: non-strings, ids with surrounding whitespace and ids failing
+// types.ParseStageModel are dropped, so a forged row never reaches bootstrap.
+func loadClawStageModelsRaw(db *sql.DB, clawID string) []string {
+	var raw sql.NullString
+	if err := db.QueryRow(`SELECT stage_models FROM claws WHERE id=?`, clawID).Scan(&raw); err != nil || !raw.Valid {
+		return nil
+	}
+	var entries []any
+	if err := json.Unmarshal([]byte(raw.String), &entries); err != nil || entries == nil {
+		log.Printf("[llm-providers] claw %s: ignoring invalid stage_models value", shortID(clawID))
+		return nil
+	}
+	ids := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		id, ok := entry.(string)
+		if !ok || id != strings.TrimSpace(id) {
+			continue
+		}
+		if _, err := types.ParseStageModel(id); err != nil {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
 // clawLLMProvidersFromRow returns the provider set of a claw from columns
 // already selected, without touching the database: the stored array (filtered
 // like loadClawLLMProvidersRaw), or for NULL (and invalid JSON) the provider
@@ -116,17 +145,21 @@ func (s *Server) clawLLMProviders(clawID string) []string {
 }
 
 // clawLLMProvidersForCreate returns the value for claws.llm_providers ("" =
-// NULL) and the warnings to publish after the INSERT. The value is a JSON
-// array: the initial provider first, then the distinct providers of the
-// present models on non-terminal stages, sorted. It takes s.mu.RLock to read
-// s.hubCfg and releases it before returning; callers must not hold s.mu.
+// NULL), the value for claws.stage_models and the warnings to publish after
+// the INSERT. providersJSON is a JSON array: the initial provider first, then
+// the distinct providers of the present models on non-terminal stages,
+// sorted. stageModelsJSON is the JSON array of the distinct, sorted, exact
+// ids of those models that pass types.ParseStageModel; it is "[]" when there
+// are none, never NULL (NULL is reserved for claws without a creation path).
+// It takes s.mu.RLock to read s.hubCfg and releases it before returning;
+// callers must not hold s.mu.
 //
-// The value is a creation-time snapshot (see the llm_providers column in
-// db.go): only INSERT INTO claws writes it, so a later workflow edit never
-// changes the providers of an existing or live claw. Stage switching (Stage B,
-// AIEDEV-29) must read stage models from the run's pinned workflow and this
-// stored set, never from the live workflow.
-func (s *Server) clawLLMProvidersForCreate(defaultModel, llmKey string, stageModels []types.StageModelRef) (providersJSON string, warnings []string) {
+// Both values are creation-time snapshots (see the llm_providers and
+// stage_models columns in db.go): only INSERT INTO claws writes them, so a
+// later workflow edit never changes the providers or seeded stage ids of an
+// existing or live claw. Stage switching reads stage models from the run's
+// pinned workflow and these stored sets, never from the live workflow.
+func (s *Server) clawLLMProvidersForCreate(defaultModel, llmKey string, stageModels []types.StageModelRef) (providersJSON, stageModelsJSON string, warnings []string) {
 	s.mu.RLock()
 	cfg := s.hubCfg
 	s.mu.RUnlock()
@@ -134,7 +167,7 @@ func (s *Server) clawLLMProvidersForCreate(defaultModel, llmKey string, stageMod
 }
 
 // llmProvidersForCreate is clawLLMProvidersForCreate on a hub config snapshot.
-func llmProvidersForCreate(cfg *types.HubConfig, defaultModel, llmKey string, stageModels []types.StageModelRef) (providersJSON string, warnings []string) {
+func llmProvidersForCreate(cfg *types.HubConfig, defaultModel, llmKey string, stageModels []types.StageModelRef) (providersJSON, stageModelsJSON string, warnings []string) {
 	var keys []*types.LLMKeyConfig
 	if cfg != nil {
 		keys = cfg.LLMKeys
@@ -153,6 +186,7 @@ func llmProvidersForCreate(cfg *types.HubConfig, defaultModel, llmKey string, st
 	}
 
 	var stageProviders []string
+	stageIDs := []string{}
 	for _, ref := range stageModels {
 		if !ref.Present || ref.Terminal {
 			continue
@@ -162,11 +196,17 @@ func llmProvidersForCreate(cfg *types.HubConfig, defaultModel, llmKey string, st
 			log.Printf("[llm-providers] skipping invalid stage model in stage %q", ref.StageID)
 			continue
 		}
+		if id := strings.TrimSpace(ref.Model); !slices.Contains(stageIDs, id) {
+			stageIDs = append(stageIDs, id)
+		}
 		if provider != initial && !slices.Contains(stageProviders, provider) {
 			stageProviders = append(stageProviders, provider)
 		}
 	}
 	sort.Strings(stageProviders)
+	sort.Strings(stageIDs)
+	encodedIDs, _ := json.Marshal(stageIDs) // a []string always marshals
+	stageModelsJSON = string(encodedIDs)
 
 	var providers []string
 	if initial != "" {
@@ -174,14 +214,14 @@ func llmProvidersForCreate(cfg *types.HubConfig, defaultModel, llmKey string, st
 	}
 	providers = append(providers, stageProviders...)
 	if len(providers) == 0 {
-		return "", nil
+		return "", stageModelsJSON, nil
 	}
 	encoded, err := json.Marshal(providers)
 	if err != nil {
-		return "", nil
+		return "", stageModelsJSON, nil
 	}
 	if len(providers) < 2 {
-		return string(encoded), nil
+		return string(encoded), stageModelsJSON, nil
 	}
 	for _, p := range stageProviders {
 		if p == active {
@@ -192,7 +232,7 @@ func llmProvidersForCreate(cfg *types.HubConfig, defaultModel, llmKey string, st
 			warnings = append(warnings, fmt.Sprintf("[hub] Model provider %q from the workflow is not set up in this agent: %s", p, reason))
 		}
 	}
-	return string(encoded), warnings
+	return string(encoded), stageModelsJSON, warnings
 }
 
 // llmProviderWarningReason explains why the extra provider p of a

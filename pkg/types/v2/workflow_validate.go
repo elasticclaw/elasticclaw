@@ -749,6 +749,10 @@ func validateEffectsShape(path string, effects []map[string]interface{}) error {
 		if len(eff) != 1 {
 			return fmt.Errorf("%s[%d]: effect must have exactly one operation key", path, i)
 		}
+		if _, ok := eff[EffectSessionModelSwitch]; ok {
+			return fmt.Errorf("%s[%d].%s: effect operation %q is scheduled by the runtime from states.<state>.model and cannot be authored",
+				path, i, EffectSessionModelSwitch, EffectSessionModelSwitch)
+		}
 	}
 	return nil
 }

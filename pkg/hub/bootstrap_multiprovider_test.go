@@ -18,9 +18,9 @@ import (
 // extra, partially usable sets, the bundle run end to end, legacy profile
 // stripping and the bundle surviving the generated script.
 
-// openClawWildcardEntry is the openai/* runtime entry the extra provider
-// config writes.
-var openClawWildcardEntry = map[string]any{"agentRuntime": map[string]any{"id": "openclaw"}}
+// openClawRuntimeEntry is the OpenClaw-runtime entry the extra provider config
+// writes for each seeded id (and the exact shape of Stage A's openai/* entry).
+var openClawRuntimeEntry = map[string]any{"agentRuntime": map[string]any{"id": "openclaw"}}
 
 func codexMultiProviderKeys() types.LLMKeysList {
 	return types.LLMKeysList{
@@ -42,30 +42,35 @@ func envWithout(drop []string, extra ...string) []string {
 	return append(env, extra...)
 }
 
-func TestExtraLLMSeedOpenAIWildcard(t *testing.T) {
+func TestExtraLLMOpenAIStageModelsToSeed(t *testing.T) {
+	// The default model openai/gpt-5.5 is also a stage model: it is left out
+	// only when the active key is openai (the base builder writes its entry).
+	stageModels := []string{"anthropic/claude-haiku-4-5", "openai/gpt-5.4-mini", "openai/gpt-5.5"}
+	withDefault := []string{"openai/gpt-5.4-mini", "openai/gpt-5.5"}
+	withoutDefault := []string{"openai/gpt-5.4-mini"}
 	cases := []struct {
 		name      string
 		providers []string
 		active    string
 		extras    []string
-		want      bool
+		want      []string
 	}{
-		{"nil set", nil, "openai", nil, false},
-		{"single openai", []string{"openai"}, "openai", nil, false},
-		{"repeated openai", []string{"openai", "openai"}, "openai", nil, false},
-		{"openai extra", []string{"anthropic", "openai"}, "anthropic", []string{"openai"}, true},
-		{"openai in set without P2 key", []string{"anthropic", "openai"}, "anthropic", nil, false},
-		{"openai initial with anthropic extra", []string{"openai", "anthropic"}, "openai", []string{"anthropic"}, true},
-		{"openai initial with unusable anthropic", []string{"openai", "anthropic"}, "openai", nil, true},
-		{"codex initial with openai", []string{"codex", "openai"}, "codex", nil, false},
-		{"codex initial with openai and anthropic extra", []string{"codex", "openai", "anthropic"}, "codex", []string{"anthropic"}, false},
-		{"no openai in set", []string{"anthropic", "fireworks"}, "anthropic", nil, false},
-		{"openai active but not in set", []string{"anthropic", "fireworks"}, "openai", nil, false},
+		{"nil set", nil, "openai", nil, nil},
+		{"single openai", []string{"openai"}, "openai", nil, withoutDefault},
+		{"repeated openai", []string{"openai", "openai"}, "openai", nil, withoutDefault},
+		{"openai extra", []string{"anthropic", "openai"}, "anthropic", []string{"openai"}, withDefault},
+		{"openai in set without P2 key", []string{"anthropic", "openai"}, "anthropic", nil, nil},
+		{"openai initial with anthropic extra", []string{"openai", "anthropic"}, "openai", []string{"anthropic"}, withoutDefault},
+		{"openai initial with unusable anthropic", []string{"openai", "anthropic"}, "openai", nil, withoutDefault},
+		{"codex initial with openai", []string{"codex", "openai"}, "codex", nil, nil},
+		{"codex initial with openai and anthropic extra", []string{"codex", "openai", "anthropic"}, "codex", []string{"anthropic"}, nil},
+		{"no openai in set", []string{"anthropic", "fireworks"}, "anthropic", nil, nil},
+		{"openai active but not in set", []string{"anthropic", "fireworks"}, "openai", nil, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := seedOpenAIWildcard(tc.providers, tc.active, tc.extras); got != tc.want {
-				t.Fatalf("seedOpenAIWildcard(%q, %q, %q) = %v, want %v", tc.providers, tc.active, tc.extras, got, tc.want)
+			if got := openAIStageModelsToSeed(tc.providers, tc.active, tc.extras, stageModels, "openai/gpt-5.5"); !slices.Equal(got, tc.want) {
+				t.Fatalf("openAIStageModelsToSeed(%q, %q, %q) = %q, want %q", tc.providers, tc.active, tc.extras, got, tc.want)
 			}
 		})
 	}
@@ -147,7 +152,7 @@ func TestBootstrapBundleWithoutUsableExtraIsUnchanged(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			today := todayOpenClawLLMBootstrap(tc.keys, tc.keyName, tc.defaultModel)
-			if got := buildOpenClawLLMBootstrap(tc.keys, tc.keyName, tc.defaultModel, tc.providers); got != today {
+			if got := buildOpenClawLLMBootstrap(tc.keys, tc.keyName, tc.defaultModel, tc.providers, nil); got != today {
 				t.Fatalf("bundle differs from today's builders:\ngot  %+v\nwant %+v", got, today)
 			}
 		})
@@ -158,9 +163,9 @@ func TestBuildOpenClawLLMBootstrapPartialExtras(t *testing.T) {
 	t.Run("codex initial with anthropic extra", func(t *testing.T) {
 		keys := codexMultiProviderKeys()
 		today := todayOpenClawLLMBootstrap(keys, "codex-main", defaultCodexModel)
-		b := buildOpenClawLLMBootstrap(keys, "codex-main", defaultCodexModel, []string{"codex", "openai", "anthropic"})
+		b := buildOpenClawLLMBootstrap(keys, "codex-main", defaultCodexModel, []string{"codex", "openai", "anthropic"}, []string{"openai/gpt-5.4-mini"})
 		if b.ProviderConfig != today.ProviderConfig {
-			t.Fatalf("codex initial must not seed openai/*:\n%s", b.ProviderConfig)
+			t.Fatalf("codex initial must not seed openai/ stage ids:\n%s", b.ProviderConfig)
 		}
 		if today.APIKeyAuthSync != "" {
 			t.Fatalf("today's codex API-key auth sync is expected to be empty, got %q", today.APIKeyAuthSync)
@@ -173,15 +178,15 @@ func TestBuildOpenClawLLMBootstrapPartialExtras(t *testing.T) {
 			t.Fatalf("OAuthAuthSync, OnboardFlags or Provider changed: %+v", b)
 		}
 	})
-	t.Run("openai initial with unusable anthropic still seeds openai/*", func(t *testing.T) {
+	t.Run("openai initial with unusable anthropic still seeds its stage ids", func(t *testing.T) {
 		keys := types.LLMKeysList{
 			{Name: "openai-main", Provider: "openai", APIKey: "sk-test-openai", Default: true},
 			{Name: "anthropic-profile", Provider: "anthropic", AuthProfile: "claude-oauth"},
 		}
 		today := todayOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5")
-		b := buildOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5", []string{"openai", "anthropic"})
-		if b.ProviderConfig != buildOpenClawExtraProviderConfig(true)+"\n"+today.ProviderConfig {
-			t.Fatalf("ProviderConfig is not the wildcard snippet + today's snippet:\n%s", b.ProviderConfig)
+		b := buildOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5", []string{"openai", "anthropic"}, []string{"anthropic/claude-haiku-4-5", "openai/gpt-5.4-mini"})
+		if b.ProviderConfig != buildOpenClawExtraProviderConfig([]string{"openai/gpt-5.4-mini"})+"\n"+today.ProviderConfig {
+			t.Fatalf("ProviderConfig is not the seed snippet + today's snippet:\n%s", b.ProviderConfig)
 		}
 		if b.APIKeyAuthSync != today.APIKeyAuthSync {
 			t.Fatalf("APIKeyAuthSync = %q, want today's %q", b.APIKeyAuthSync, today.APIKeyAuthSync)
@@ -235,14 +240,14 @@ func agentDefaultsOf(t *testing.T, data []byte) map[string]any {
 
 // TestBootstrapMultiProviderProviderConfigEndToEnd runs the joined
 // ProviderConfig (extra snippet first, base snippet last) and checks that the
-// base patch keeps the wildcard, the default model and its own entry, and that
-// a rerun (checkpoint restore) leaves the file byte-identical.
+// base patch keeps the seeded ids, the default model and its own entry, and
+// that a rerun (checkpoint restore) leaves the file byte-identical.
 func TestBootstrapMultiProviderProviderConfigEndToEnd(t *testing.T) {
 	requireBashAndPython(t)
 	keys := multiProviderKeys()
 
 	t.Run("anthropic initial with openai extra", func(t *testing.T) {
-		snippet := buildOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}).ProviderConfig
+		snippet := buildOpenClawLLMBootstrap(keys, "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}, []string{"anthropic/claude-haiku-4-5", "openai/gpt-5.5"}).ProviderConfig
 		home := t.TempDir()
 		writeOpenClawConfig(t, home, map[string]any{"agents": map[string]any{"defaults": map[string]any{
 			"model":  "anthropic/claude-sonnet-4-6",
@@ -254,7 +259,7 @@ func TestBootstrapMultiProviderProviderConfigEndToEnd(t *testing.T) {
 		if defaults["model"] != "anthropic/claude-sonnet-4-6" {
 			t.Fatalf("default model = %v", defaults["model"])
 		}
-		want := map[string]any{"anthropic/claude-opus-5": map[string]any{}, "openai/*": openClawWildcardEntry}
+		want := map[string]any{"anthropic/claude-opus-5": map[string]any{}, "openai/gpt-5.5": openClawRuntimeEntry}
 		if !reflect.DeepEqual(defaults["models"], want) {
 			t.Fatalf("models = %#v, want %#v", defaults["models"], want)
 		}
@@ -263,7 +268,7 @@ func TestBootstrapMultiProviderProviderConfigEndToEnd(t *testing.T) {
 		}
 	})
 	t.Run("openai initial with anthropic extra", func(t *testing.T) {
-		snippet := buildOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5", []string{"openai", "anthropic"}).ProviderConfig
+		snippet := buildOpenClawLLMBootstrap(keys, "openai-main", "openai/gpt-5.5", []string{"openai", "anthropic"}, []string{"openai/gpt-5.4-mini", "openai/gpt-5.5"}).ProviderConfig
 		home := t.TempDir()
 		env := "OPENCLAW_DEFAULT_MODEL=openai/gpt-5.5"
 		first := runOpenClawConfig(t, snippet, home, env)
@@ -271,7 +276,7 @@ func TestBootstrapMultiProviderProviderConfigEndToEnd(t *testing.T) {
 		if defaults["model"] != "openai/gpt-5.5" {
 			t.Fatalf("default model = %v", defaults["model"])
 		}
-		want := map[string]any{"openai/*": openClawWildcardEntry, "openai/gpt-5.5": openClawWildcardEntry}
+		want := map[string]any{"openai/gpt-5.4-mini": openClawRuntimeEntry, "openai/gpt-5.5": openClawRuntimeEntry}
 		if !reflect.DeepEqual(defaults["models"], want) {
 			t.Fatalf("models = %#v, want %#v", defaults["models"], want)
 		}
@@ -283,7 +288,7 @@ func TestBootstrapMultiProviderProviderConfigEndToEnd(t *testing.T) {
 
 func TestBootstrapExtraProviderConfigExistingWildcard(t *testing.T) {
 	requireBashAndPython(t)
-	snippet := buildOpenClawExtraProviderConfig(true)
+	snippet := buildOpenClawExtraProviderConfig([]string{"openai/gpt-5.5"})
 	modelsAfter := func(t *testing.T, models map[string]any) (map[string]any, []byte, string) {
 		t.Helper()
 		home := t.TempDir()
@@ -293,22 +298,30 @@ func TestBootstrapExtraProviderConfigExistingWildcard(t *testing.T) {
 		return got, data, home
 	}
 
-	t.Run("runtime overwritten, other fields kept", func(t *testing.T) {
-		got, _, _ := modelsAfter(t, map[string]any{"openai/*": map[string]any{"alias": "gpt", "agentRuntime": map[string]any{"id": "codex"}}})
-		want := map[string]any{"openai/*": map[string]any{"alias": "gpt", "agentRuntime": map[string]any{"id": "openclaw"}}}
+	t.Run("Stage A wildcard removed, other entries kept", func(t *testing.T) {
+		got, _, _ := modelsAfter(t, map[string]any{"openai/*": openClawRuntimeEntry, "anthropic/claude-opus-5": map[string]any{}})
+		want := map[string]any{"openai/gpt-5.5": openClawRuntimeEntry, "anthropic/claude-opus-5": map[string]any{}}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("models = %#v, want %#v", got, want)
 		}
 	})
-	t.Run("non-dict entry replaced", func(t *testing.T) {
-		got, _, _ := modelsAfter(t, map[string]any{"openai/*": "bad", "anthropic/claude-opus-5": map[string]any{}})
-		want := map[string]any{"openai/*": openClawWildcardEntry, "anthropic/claude-opus-5": map[string]any{}}
+	t.Run("user-modified wildcard kept", func(t *testing.T) {
+		modified := map[string]any{"alias": "gpt", "agentRuntime": map[string]any{"id": "openclaw"}}
+		got, _, _ := modelsAfter(t, map[string]any{"openai/*": modified})
+		want := map[string]any{"openai/*": modified, "openai/gpt-5.5": openClawRuntimeEntry}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("models = %#v, want %#v", got, want)
+		}
+	})
+	t.Run("non-dict wildcard kept", func(t *testing.T) {
+		got, _, _ := modelsAfter(t, map[string]any{"openai/*": "bad"})
+		want := map[string]any{"openai/*": "bad", "openai/gpt-5.5": openClawRuntimeEntry}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("models = %#v, want %#v", got, want)
 		}
 	})
 	t.Run("rerun on an existing map is stable", func(t *testing.T) {
-		_, first, home := modelsAfter(t, map[string]any{"openai/gpt-5.5": openClawWildcardEntry})
+		_, first, home := modelsAfter(t, map[string]any{"openai/gpt-5.5": openClawRuntimeEntry})
 		if second := runOpenClawConfig(t, snippet, home); string(second) != string(first) {
 			t.Fatalf("rerun changed openclaw.json:\n%s\n---\n%s", first, second)
 		}
@@ -440,7 +453,7 @@ func TestBootstrapScriptCarriesMultiProviderSnippets(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("bash not in PATH")
 	}
-	b := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"})
+	b := buildOpenClawLLMBootstrap(multiProviderKeys(), "anthropic-main", "anthropic/claude-sonnet-4-6", []string{"anthropic", "openai"}, []string{"anthropic/claude-haiku-4-5", "openai/gpt-5.5"})
 	p := baseParams()
 	p.LLMProvider, p.ProviderConfig, p.APIKeyAuthSync, p.OAuthAuthSync, p.OnboardFlags = b.Provider, b.ProviderConfig, b.APIKeyAuthSync, b.OAuthAuthSync, b.OnboardFlags
 	script := GenerateReplicatedBootstrapScript(p)
