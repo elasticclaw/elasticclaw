@@ -275,7 +275,10 @@ type taskRunGeneralStat struct {
 }
 
 type taskRunGeneralStatsResponse struct {
+	// TicketToPr starts at issue creation, so it includes backlog time;
+	// FactoryTime starts at the ticket's first run.
 	TicketToPr    taskRunGeneralStat           `json:"ticketToPrMs"`
+	FactoryTime   taskRunGeneralStat           `json:"factoryTimeMs"`
 	PROpenToMerge taskRunGeneralStat           `json:"prOpenToMergeMs"`
 	AIImpl        taskRunGeneralStat           `json:"aiImplMs"`
 	Prior         *taskRunGeneralStatsResponse `json:"prior,omitempty"`
@@ -308,6 +311,10 @@ func (s *Server) handleTaskRunAnalyticsGeneralStats(w http.ResponseWriter, r *ht
 }
 
 func (s *Server) readTaskRunAnalyticsGeneralStats(filters taskRunAnalyticsFilters, bh BusinessHours) (taskRunGeneralStatsResponse, error) {
+	factoryTime, err := s.readTaskRunAnalyticsFactoryTime(filters)
+	if err != nil {
+		return taskRunGeneralStatsResponse{}, err
+	}
 	where, args := taskRunAnalyticsSummaryWhere(filters)
 	rows, err := s.db.Query(`SELECT issue_created_at, started_at, agent_started_at, pr_opened_at, ready_at, merged_at, run_kind FROM task_run_summaries `+where, args...)
 	if err != nil {
@@ -369,6 +376,7 @@ func (s *Server) readTaskRunAnalyticsGeneralStats(filters taskRunAnalyticsFilter
 	}
 	return taskRunGeneralStatsResponse{
 		TicketToPr:    taskRunGeneralStat{AvgMs: average(ticketSum, ticketN), Samples: ticketN, AuthoritativeSamples: &ticketAuthN},
+		FactoryTime:   factoryTime,
 		PROpenToMerge: taskRunGeneralStat{AvgMs: average(prSum, prN), Samples: prN},
 		AIImpl:        taskRunGeneralStat{AvgMs: average(aiSum, aiN), Samples: aiN},
 	}, nil
