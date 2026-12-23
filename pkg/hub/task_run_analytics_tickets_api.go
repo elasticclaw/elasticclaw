@@ -698,79 +698,119 @@ func (s *Server) buildTaskRunAnalyticsTicket(tenantID, issueID string, runs []ta
 	if includeStory {
 		ticket.Story = collapseTaskRunAnalyticsTicketStory(events)
 	}
-	firstStart := runs[0].StartedAt
-	var openedAt, mergedAt int64
-	for _, event := range events {
-		if event.Time > ticket.LastActivity {
-			ticket.LastActivity = event.Time
-		}
-		if event.EventType == "pr_opened" && openedAt == 0 {
-			openedAt = event.Time
-		}
-		if event.EventType == "pr_merged" && mergedAt == 0 {
-			mergedAt = event.Time
-		}
-	}
-	if ticket.LastActivity == 0 {
-		ticket.LastActivity = runs[len(runs)-1].StartedAt
-	}
-	// The pr_opened event is stamped at detection; GitHub's created_at on the
-	// PR row is authoritative when it is earlier. Merges recorded only on the
-	// PR row (dead-claw webhook, reconciler) emit no pr_merged event.
-	for _, pr := range ticket.PRs {
-		if pr.OpenedAt > 0 && (openedAt == 0 || pr.OpenedAt < openedAt) {
-			openedAt = pr.OpenedAt
-		}
-		if pr.Merged && pr.MergedAt > 0 && (mergedAt == 0 || pr.MergedAt < mergedAt) {
-			mergedAt = pr.MergedAt
-		}
-	}
-	// A replacement PR still open keeps the clock running even when an earlier
-	// closed PR already labels the ticket delivered.
-	// PRs left open by an abandoned run (taskRunOutcomeAbandoned) do not count.
-	waitingOnOpenPR := false
-	if mergedAt == 0 && ticket.MergedPRCount == 0 {
-		abandonedRuns := map[string]bool{}
-		for _, run := range ticket.Runs {
-			if taskRunOutcomeAbandoned(run.Outcome) {
-				abandonedRuns[run.RunID] = true
-			}
-		}
-		for _, pr := range ticket.PRs {
-			waitingOnOpenPR = waitingOnOpenPR || (pr.State == "open" && !abandonedRuns[pr.RunID])
-		}
-	}
-	// A run still in flight keeps the clock running through silent stalls,
-	// also when a retry follows a closed PR; failed tickets stop at their
-	// last activity. The reaper closes runs whose claws were deleted.
-	runInFlight := false
-	for _, run := range runs {
-		runInFlight = runInFlight || run.Status == taskRunStatusRunning
-	}
-	clockRunning := mergedAt == 0 && (waitingOnOpenPR || runInFlight)
-	ticket.ClockRunning, ticket.PROpenedAt = clockRunning, openedAt
-	// Queue time is separate: the lead window starts at the first run.
-	leadEnd := ticket.LastActivity
-	if mergedAt > 0 {
-		leadEnd = mergedAt
-	} else if clockRunning {
-		leadEnd = max(ticket.LastActivity, requestNow)
-	}
-	if firstStart > 0 && (len(events) > 0 || clockRunning) {
-		ticket.LeadTime = max(int64(0), leadEnd-firstStart)
-	}
-	// The factory owns the ticket from the first run until its first PR opens,
-	// stalls and retries included; from then on the ticket awaits merge.
-	ticket.FactoryTime = ticket.LeadTime
-	if openedAt > 0 {
-		ticket.FactoryTime = min(max(int64(0), openedAt-firstStart), ticket.LeadTime)
-	}
+	timing := taskRunAnalyticsTicketTimingForRuns(runs, prsByRun, eventsByRun, requestNow)
+	ticket.LastActivity, ticket.PROpenedAt, ticket.ClockRunning = timing.lastActivity, timing.prOpenedAt, timing.clockRunning
+	ticket.LeadTime, ticket.FactoryTime = timing.leadTime, timing.factoryTime
 	ticket.AwaitingMergeTime = ticket.LeadTime - ticket.FactoryTime
 
 	if ticket.ReportedAt > 0 {
-		ticket.TimeToFirstRun = firstStart - ticket.ReportedAt
+		ticket.TimeToFirstRun = timing.firstStart - ticket.ReportedAt
 	}
 	return ticket, nil
+}
+
+type taskRunAnalyticsTicketTiming struct {
+	firstStart   int64
+	lastActivity int64
+	prOpenedAt   int64
+	clockRunning bool
+	leadTime     int64
+	factoryTime  int64
+}
+
+// taskRunAnalyticsTicketTimingForRuns derives the timing of one ticket from its
+// runs, which must be ordered by start.
+func taskRunAnalyticsTicketTimingForRuns(runs []taskRunAnalyticsRunView, prsByRun map[string][]taskRunAnalyticsPRView, eventsByRun map[string][]taskRunAnalyticsEventView, requestNow int64) taskRunAnalyticsTicketTiming {
+	timing := taskRunAnalyticsTicketTiming{firstStart: runs[0].StartedAt}
+	earliest := func(current, candidate int64) int64 {
+		if candidate > 0 && (current == 0 || candidate < current) {
+			return candidate
+		}
+		return current
+	}
+	var mergedAt int64
+	hasEvents, hasMergedPR, hasLiveOpenPR, runInFlight := false, false, false, false
+	for _, run := range runs {
+		// A run still in flight keeps the clock running through silent stalls,
+		// also when a retry follows a closed PR; failed tickets stop at their
+		// last activity. The reaper closes runs whose claws were deleted.
+		runInFlight = runInFlight || run.Status == taskRunStatusRunning
+		for _, event := range eventsByRun[run.RunID] {
+			hasEvents = true
+			timing.lastActivity = max(timing.lastActivity, event.EventTime)
+			switch event.EventType {
+			case "pr_opened":
+				timing.prOpenedAt = earliest(timing.prOpenedAt, event.EventTime)
+			case "pr_merged":
+				mergedAt = earliest(mergedAt, event.EventTime)
+			}
+		}
+		// The pr_opened event is stamped at detection; GitHub's created_at on the
+		// PR row is authoritative when it is earlier. Merges recorded only on the
+		// PR row (dead-claw webhook, reconciler) emit no pr_merged event.
+		for _, pr := range prsByRun[run.RunID] {
+			timing.prOpenedAt = earliest(timing.prOpenedAt, pr.OpenedAt)
+			if pr.Merged {
+				hasMergedPR = true
+				mergedAt = earliest(mergedAt, pr.MergedAt)
+			}
+			// PRs left open by an abandoned run (taskRunOutcomeAbandoned) do not count.
+			hasLiveOpenPR = hasLiveOpenPR || (pr.State == "open" && !taskRunOutcomeAbandoned(run.Outcome))
+		}
+	}
+	if timing.lastActivity == 0 {
+		timing.lastActivity = runs[len(runs)-1].StartedAt
+	}
+	// A replacement PR still open keeps the clock running even when an earlier
+	// closed PR already labels the ticket delivered.
+	timing.clockRunning = mergedAt == 0 && ((hasLiveOpenPR && !hasMergedPR) || runInFlight)
+	// Queue time is separate: the lead window starts at the first run.
+	leadEnd := timing.lastActivity
+	if mergedAt > 0 {
+		leadEnd = mergedAt
+	} else if timing.clockRunning {
+		leadEnd = max(timing.lastActivity, requestNow)
+	}
+	// A PR recorded only on its row can be newer than the last event; opening it
+	// is activity too, so the lead window never ends before it.
+	leadEnd = max(leadEnd, timing.prOpenedAt)
+	if timing.firstStart > 0 && (hasEvents || timing.clockRunning || timing.prOpenedAt > 0) {
+		timing.leadTime = max(int64(0), leadEnd-timing.firstStart)
+	}
+	// The factory owns the ticket from the first run until its first PR opens,
+	// stalls and retries included; from then on the ticket awaits merge.
+	timing.factoryTime = timing.leadTime
+	if timing.prOpenedAt > 0 {
+		timing.factoryTime = min(max(int64(0), timing.prOpenedAt-timing.firstStart), timing.leadTime)
+	}
+	return timing
+}
+
+// readTaskRunAnalyticsFactoryTime averages the factory time of the tickets that
+// reached a PR. It aggregates in SQL so no run is materialized, and must keep
+// the same first-run and first-PR definitions as
+// taskRunAnalyticsTicketTimingForRuns. It is machine time, so it is wall-clock
+// and ignores business hours. Tickets whose PR pre-dates their first run are
+// skipped: the factory did not open that PR.
+func (s *Server) readTaskRunAnalyticsFactoryTime(filters taskRunAnalyticsFilters) (taskRunGeneralStat, error) {
+	where, args := taskRunAnalyticsSummaryWhere(filters)
+	var stat taskRunGeneralStat
+	err := s.db.QueryRow(`
+		WITH runs AS (
+			SELECT `+taskRunAnalyticsTicketKeySQL+` AS ticket_key, started_at,
+			       (SELECT MIN(p.opened_at) FROM task_run_prs p
+			         WHERE p.tenant_id=task_run_summaries.tenant_id AND p.run_id=task_run_summaries.run_id AND p.opened_at > 0) AS row_opened_at,
+			       (SELECT MIN(e.event_time) FROM task_run_events e
+			         WHERE e.tenant_id=task_run_summaries.tenant_id AND e.run_id=task_run_summaries.run_id AND e.event_type='pr_opened' AND e.event_time > 0) AS event_opened_at
+			  FROM task_run_summaries `+where+` AND run_kind <> 'maintenance' AND issue_id != ''
+		), tickets AS (
+			SELECT MIN(started_at) AS first_start,
+			       MIN(MIN(COALESCE(row_opened_at, event_opened_at), COALESCE(event_opened_at, row_opened_at))) AS pr_opened_at
+			  FROM runs GROUP BY ticket_key
+		)
+		SELECT SUM(pr_opened_at - first_start) / COUNT(*), COUNT(*)
+		  FROM tickets WHERE first_start > 0 AND pr_opened_at >= first_start`, args...).Scan(&stat.AvgMs, &stat.Samples)
+	return stat, err
 }
 
 // readTaskRunAnalyticsTriggerActorsForClaws resolves the trigger actors for a whole
