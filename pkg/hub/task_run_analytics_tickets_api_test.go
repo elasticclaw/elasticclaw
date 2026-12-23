@@ -961,3 +961,66 @@ func TestCloseOrphanedTaskRunSummaries(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskRunAnalyticsFactoryTimeKPIMatchesTicketRows(t *testing.T) {
+	s, db := newTaskRunAnalyticsAPITestServer(t)
+	// Friday 17:00 UTC: "weekend" spans two non-business days, which must count in full.
+	base := time.Date(2026, time.January, 2, 17, 0, 0, 0, time.UTC).UnixMilli()
+	const minute, hour = int64(60_000), int64(3_600_000)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// openedAfter is relative to the run's own start; 0 means no PR.
+	add := func(runID, issue string, startedAt, issueCreatedAt, openedAfter int64) {
+		t.Helper()
+		prCount := 0
+		if openedAfter != 0 {
+			prCount = 1
+		}
+		insertTaskRunAnalyticsAPIRun(t, db, apiRunFixture{RunID: runID, AttemptID: "a-" + runID, ClawID: "c-" + runID, TenantID: "test-tenant-id", OwnerType: taskRunOwnerWorkflow, Integration: "external", StartedAt: startedAt, IssueCreatedAt: issueCreatedAt, PRCount: prCount, OpenPRCount: prCount})
+		exec(`UPDATE task_run_summaries SET issue_id=? WHERE run_id=?`, issue, runID)
+		if openedAfter != 0 {
+			exec(`UPDATE task_run_prs SET opened_at=? WHERE run_id=?`, startedAt+openedAfter, runID)
+			exec(`UPDATE task_run_summaries SET pr_opened_at=? WHERE run_id=?`, startedAt+openedAfter, runID)
+		}
+	}
+	add("backlog", "ISSUE-backlog", base, base-60*24*hour, 30*minute)
+	add("retry-1", "ISSUE-retry", base, base-hour, 0)
+	add("retry-2", "ISSUE-retry", base+hour, base-hour, 30*minute)
+	add("weekend", "ISSUE-weekend", base, base-hour, 48*hour)
+	add("no-pr", "ISSUE-no-pr", base, base-hour, 0)
+
+	rr := requestTaskRunAnalyticsAPI(t, s, http.MethodGet, "/api/analytics/general-stats?tz=UTC", "test-token")
+	var stats taskRunGeneralStatsResponse
+	decodeTaskRunAnalyticsAPI(t, rr, &stats)
+	want := (30*minute + 90*minute + 48*hour) / 3
+	if stats.FactoryTime.AvgMs == nil || *stats.FactoryTime.AvgMs != want || stats.FactoryTime.Samples != 3 {
+		t.Fatalf("factory time = %s, want avg %d over 3 tickets", rr.Body.String(), want)
+	}
+	if stats.Prior == nil || stats.Prior.FactoryTime.AvgMs != nil || stats.Prior.FactoryTime.Samples != 0 {
+		t.Fatalf("prior factory time = %#v", stats.Prior)
+	}
+
+	var tickets taskRunAnalyticsTicketsResponse
+	decodeTaskRunAnalyticsAPI(t, requestTaskRunAnalyticsAPI(t, s, http.MethodGet, "/api/analytics/tickets", "test-token"), &tickets)
+	var sum, n int64
+	for _, ticket := range tickets.Tickets {
+		if ticket.PROpenedAt > 0 {
+			sum += ticket.FactoryTime
+			n++
+		}
+	}
+	if len(tickets.Tickets) != 4 || n != 3 || sum/n != want {
+		t.Fatalf("ticket rows average %d over %d of %d tickets, want %d", sum/max(n, 1), n, len(tickets.Tickets), want)
+	}
+
+	// A PR that pre-dates the ticket's first run was not opened by the factory.
+	add("predates", "ISSUE-predates", base, base-hour, -minute)
+	decodeTaskRunAnalyticsAPI(t, requestTaskRunAnalyticsAPI(t, s, http.MethodGet, "/api/analytics/general-stats", "test-token"), &stats)
+	if *stats.FactoryTime.AvgMs != want || stats.FactoryTime.Samples != 3 {
+		t.Fatalf("pre-dating PR changed factory time: %#v", stats.FactoryTime)
+	}
+}

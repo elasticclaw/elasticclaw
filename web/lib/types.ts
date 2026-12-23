@@ -271,6 +271,7 @@ export interface GeneralStatMetric {
 
 export interface GeneralStats {
   ticketToPrMs: GeneralStatMetric
+  factoryTimeMs: GeneralStatMetric
   prOpenToMergeMs: GeneralStatMetric
   aiImplMs: GeneralStatMetric
   prior?: GeneralStats
